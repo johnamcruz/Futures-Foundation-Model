@@ -149,6 +149,66 @@ Consumers:
   `fold_outcome` says whether that fold passed; `flow.fold_info` gives the train, validation and
   test dates, so a consumer can embed only days outside the fit window.
 
+## Probe Atlas (report-only; gates nothing)
+
+The repo's Probe Atlas measures what a flow checkpoint learned, against the Mask baseline, after a
+stage's dev folds finish. It never trains, selects or decides: its probe labels are built after the
+checkpoint exists and never feed training, checkpoint selection or a fold decision
+(`tests/test_chronos2_flow_cause_no_labels.py`, `tests/test_chronos2_flow_cause_atlas.py`). The code
+is `futures_foundation/finetune/classifiers/chronos2/flow_cause_atlas.py` and
+`scripts/chronos/chronos2_flow_cause_atlas.py`, outside the hashed `flow_cause` package, so it does
+not change a run's code identity. `scripts/chronos/chronos2_probe_atlas.py` accepts both report
+schemas (`CHRONOS2_STAGE_SCHEMAS`) and finds `<name>.report.json` beside the checkpoint.
+
+```bash
+PY=<venv>/bin/python
+COMMON=(--base-snapshot "$HF_HOME/hub/models--autogluon--chronos-2-small/snapshots/<revision>"
+        --data-dir <FFM data dir: 9x4 CSVs + manifests, NQ_1min.csv, derived/NQ>
+        --l1-parquet <nq_l2_parquet>
+        --labels <run>/probe_atlas/trend_lifecycle_labels_pre2026.npz)
+# one checkpoint
+"$PY" -I scripts/chronos/chronos2_flow_cause_atlas.py run "${COMMON[@]}" \
+  --checkpoint temp/chronos2_flow_cause/runs/<run-id>/stage_A/fold_2/checkpoints/chronos2_flow_cause_a_f2_s0 \
+  --out-dir temp/chronos2_flow_cause/atlas/<run-id>/stage_A/chronos2_flow_cause_a_f2_s0
+# automatically after a stage's dev folds: waits for the stage's development outcome (state.json)
+# and for the run to stop (lock.pid), then runs every exported fold 0-2 checkpoint
+nohup "$PY" -I scripts/chronos/chronos2_flow_cause_atlas.py after-folds "${COMMON[@]}" \
+  --run-id <run-id> --stage A --wait > temp/chronos2_flow_cause/atlas-<run-id>-A.out 2>&1 &
+```
+
+Outputs: `flow_atlas.json` and `FLOW_ATLAS.md` per checkpoint, plus the 9x4 atlas results and
+embedding caches (`atlas_9x4/`, `paired/`). Exit codes of `after-folds`: 0 done, 1 a checkpoint
+failed (`error.txt`), 3 not ready (without `--wait`).
+
+- Retention (non-flow streams): the ordinary 9x4 atlas runs through the flow checkpoint directory
+  and, independently, through the Mask directory under matched `real`, `shuffle` and `random`
+  controls (identical corpus, split, probe configuration, solver and seed). Non-NQ streams have no
+  flow, so the flow checkpoint's atlas there is the price embedding and must be bit-identical to the
+  Mask baseline under every control. That is the retention check, stated in the report.
+- Paired NQ probes: one fixed row set, the atlas corpus's NQ pivots on all four timeframes whose
+  decision close (bar open + timeframe) is a boundary of the stage's flow grid (A 09:35-16:00 ET,
+  C 10:30-15:30 ET) on a session the encoder embeds, joined to the flow boundary t by exact UTC
+  ms. On those exact rows: the Mask arm (the atlas's own window of that timeframe through the Mask
+  directory) and `z_joint` plus `z_flow` (A) or `z_hist` (C) (`--sources`). No timeframe is
+  excluded: every pivot close is a minute boundary; `z_joint`'s price side is the 1-min Mask
+  embedding. The atlas's own probe table and `_fit_probe` score every arm.
+- Windows: probes fit on rows closing 2021-05-03..2023-12-31 and are scored on 2024 (dev fold 2's
+  test year). 2025 is fold 3's one-shot window and is never read through a flow checkpoint here; a
+  checkpoint whose fit reaches 2024 (fold 3, final) is refused.
+- Statistics per probe: the atlas's AUC, per-stream and worst-stream AUC for each arm and control;
+  new here, the paired lift (arm minus Mask; real minus control) with a day-block bootstrap SE and
+  one-sided 5% bounds on identical rows. Flow-arm controls corrupt only the flow inputs (minute
+  order shuffled per row, or standard normals, with the atlas's key-derived seeds); the price side
+  of `z_joint` stays real, so a gain over the controls is the flow's.
+- Reading (report-only): measured probes are retention (vol regime, squeeze, vol surge, day
+  position, session) and forward magnitude, expansion and compression (`pred_fwd_large_move`,
+  `pred_vol_expand`, `pred_mv_*`, `pred_trend_h*`, `pred_expansion_h*`), per stream and worst
+  stream. Direction probes (`pred_fwd_direction`, `ret_structural_direction`, `pred_direction_h*`,
+  `pred_trend_direction_h*`) are reported and marked "not a success criterion". On NQ, `z_joint`
+  should be >= Mask on the measured probes with no worst-stream regression beyond the paired SE;
+  a claimed improvement needs lower bound > 0 over Mask and over the arm's shuffle and random
+  controls.
+
 ## Pass rules (frozen; contracts hold the exact text)
 
 Stage A fold: positive control (FLOW's predicted median r0 monotone in deciles of signed

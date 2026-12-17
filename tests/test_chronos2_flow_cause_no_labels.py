@@ -91,3 +91,15 @@ def test_hook_modules_import_reports_only_inside_report_methods():
         for n in top:
             names = {a.name for a in n.names} | {getattr(n, "module", "") or ""}
             assert not names & {"report", "report_temporal"}, module
+
+
+def test_training_and_selection_never_reach_the_probe_atlas():
+    """The atlas's probe labels are evaluation-only: no training/selection module reaches the atlas code."""
+    for module in TRAINING_AND_SELECTION:
+        if not (PKG / f"{module}.py").is_file():
+            continue
+        externals = {x[4:] for x in _closure(module) if x.startswith("ext:")}
+        assert not any("flow_cause_atlas" in e or "probe_atlas" in e for e in externals), module
+    for path in (ROOT / "futures_foundation/orchestration/flow_cause.py",
+                 ROOT / "futures_foundation/orchestration/flow_cause_cli.py"):
+        assert "flow_cause_atlas" not in path.read_text() and "probe_atlas" not in path.read_text(), path

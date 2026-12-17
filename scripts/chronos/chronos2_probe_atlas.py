@@ -30,7 +30,13 @@ CHRONOS2_STAGE_SCHEMAS = {
     "ffm_chronos2_volume_structure_ssl_v3": "volume_structure_ssl",
     "ffm_chronos2_balanced_kaufman_ssl_v1": "balanced_kaufman_ssl",
     "ffm_chronos2_forecast_direction_ssl_v1": "forecast_direction",
+    # flow-cause checkpoints (research/orderflow-cause-effect): the top-level adapter is a byte copy
+    # of the Mask adapter, so this OHLCV atlas measures the Mask embedding under the new identity;
+    # the flow side is probed by scripts/chronos/chronos2_flow_cause_atlas.py
+    "ffm_chronos2_flow_cause_masked_v1": "flow_cause_masked",
+    "ffm_chronos2_flow_cause_temporal_v1": "flow_cause_temporal",
 }
+FLOW_CAUSE_STAGES = {"flow_cause_masked", "flow_cause_temporal"}
 CHRONOS2_MODEL_ID = "autogluon/chronos-2-small"
 VOLUME_STRUCTURE_TRAINER_SCHEMA = (
     "ffm_chronos2_volume_structure_trainer_v4"
@@ -548,11 +554,14 @@ def _stage_identity(
         if allow_partial_timeframes:
             identity["allow_partial_timeframes"] = True
         return identity
-    report_path = (
-        Path(stage_report).expanduser()
-        if stage_report is not None
-        else checkpoint_path.parent / "report.json"
-    ).resolve()
+    if stage_report is not None:
+        report_path = Path(stage_report).expanduser().resolve()
+    else:
+        report_path = (checkpoint_path.parent / "report.json").resolve()
+        beside = checkpoint_path.with_name(checkpoint_path.name + ".report.json")
+        if not report_path.is_file() and beside.is_file():
+            # the Mask-format layout: <name>/ and <name>.report.json side by side
+            report_path = beside.resolve()
     if not report_path.is_file():
         raise SystemExit(
             f"Chronos-2 stage report does not exist: {report_path}")
@@ -578,6 +587,11 @@ def _stage_identity(
         specialized_contract = True
     parent_sha256 = parent.get("sha256") if isinstance(parent, dict) else None
     data_sha256 = report.get("data_identity_sha256")
+    if expected_stage in FLOW_CAUSE_STAGES and (
+        not isinstance(report.get("base_revision"), str)
+        or _HEX40.fullmatch(report["base_revision"]) is None
+    ):
+        specialized_contract = False
     if (
         expected_stage is None
         or not specialized_contract
@@ -622,6 +636,9 @@ def _stage_identity(
             } else None
         ),
     }
+    if expected_stage in FLOW_CAUSE_STAGES:
+        # the flow report pins the base by revision only (no weights/config hashes)
+        identity["base_revision"] = report["base_revision"]
     if allow_partial_timeframes:      # recorded only for the opt-in; the default identity is unchanged
         identity["stage_timeframes"] = list(config["timeframes"])
         identity["allow_partial_timeframes"] = True
@@ -685,10 +702,11 @@ def _validate_stage_base_identity(
     """Bind a Volume-SSL stage report to the supplied pinned base snapshot."""
     if stage_identity["base_revision"] is not None and (
         stage_identity["base_revision"] != base_identity["base_revision"]
-        or stage_identity["base_weights_sha256"]
-        != base_identity["base_weights_sha256"]
-        or stage_identity["base_config_sha256"]
-        != base_identity["base_config_sha256"]
+        or any(
+            stage_identity[field] is not None
+            and stage_identity[field] != base_identity[field]
+            for field in ("base_weights_sha256", "base_config_sha256")
+        )
     ):
         raise SystemExit(
             "Chronos-2 stage report base identity does not match "
