@@ -113,7 +113,8 @@ def probe_role(name: str, pos_rate: float | None = None) -> str:
     RTH-only rows) is reported, not measured.
     """
     if name.startswith("flow_"):
-        return "flow_probe"
+        degenerate = pos_rate is not None and not DEGENERATE_POS_RATE <= pos_rate <= 1 - DEGENERATE_POS_RATE
+        return "flow_probe_near_degenerate" if degenerate else "flow_probe"
     if "direction" in name:
         return "direction_not_success"
     if pos_rate is not None and not DEGENERATE_POS_RATE <= pos_rate <= 1 - DEGENERATE_POS_RATE:
@@ -516,6 +517,21 @@ def require_dev_outcome(checkpoint: Path, stage: str) -> str | None:
     return outcome
 
 
+def require_fold3_look(checkpoint: Path, stage: str) -> dict:
+    """Scoring 2025 flow needs the stage's fold-3 look already recorded complete for this run
+    (``<work>/fold3_ledger.json``); a checkpoint outside a run directory cannot be verified."""
+    parents = Path(checkpoint).resolve().parents
+    if len(parents) < 6 or not (parents[3] / "state.json").is_file():
+        raise ValueError("2025 flow can be scored only for a run-directory checkpoint after its fold-3 look")
+    run_dir = parents[3]
+    ledger_path = run_dir.parents[1] / "fold3_ledger.json"
+    looks = json.loads(ledger_path.read_text()).get("looks", []) if ledger_path.is_file() else []
+    for look in looks:
+        if look.get("stage") == stage and look.get("run_id") == run_dir.name and look.get("status") == "complete":
+            return look
+    raise ValueError(f"stage {stage} of run {run_dir.name} has no completed fold-3 look; 2025 stays unread")
+
+
 def dev_checkpoints(run_dir: Path, stage: str) -> list[tuple[Path, Path]]:
     out = []
     for fold in ("0", "1", "2"):
@@ -529,9 +545,9 @@ def dev_checkpoints(run_dir: Path, stage: str) -> list[tuple[Path, Path]]:
 
 # --------------------------------------------------------------------------------- NQ pool
 def build_nq_pool(atlas, stage: str, *, fit_window=PAIRED_FIT_WINDOW, eval_window=PAIRED_EVAL_WINDOW):
+    """The atlas's NQ pool restricted to the stage's flow grid, with the atlas's sampler and caps."""
     if fit_window[0] < FLOW_DATES[0] or eval_window[1] > FLOW_EVAL_WINDOW_THROUGH_2025_11[1]:
         raise ValueError(f"the NQ order-flow atlas is restricted to flow dates {FLOW_DATES}")
-    """The atlas's NQ pool restricted to the stage's flow grid, with the atlas's sampler and caps."""
     import pandas as pd
     if pd.Timestamp(fit_window[1], tz="UTC") != atlas.FIT_END:
         raise ValueError("paired fit window must end at the atlas fit end")
@@ -633,9 +649,10 @@ def embed_flow_rows(encoder, close_ms: np.ndarray, sources: tuple[str, ...], *, 
                     skipped.append({"day": day, "kind": type(error).__name__, "reason": repr(error)[:300]})
                 break
             except (OSError, RuntimeError, ValueError) as error:
-                if control == controls[0]:
-                    errors += 1
-                    skipped.append({"day": day, "kind": "error", "reason": repr(error)[:300]})
+                if control != controls[0]:
+                    raise RuntimeError(f"{day}: control {control} failed after {controls[0]} succeeded") from error
+                errors += 1
+                skipped.append({"day": day, "kind": "error", "reason": repr(error)[:300]})
                 break
             hit = join_rows(close_ms[idx], result["timestamps_ms"])
             ok = hit >= 0
@@ -662,6 +679,8 @@ def embed_flow_rows(encoder, close_ms: np.ndarray, sources: tuple[str, ...], *, 
         raise RuntimeError("controls changed which rows have a flow embedding")
     if not first.any() or any(out[c][s] is None for c in controls for s in sources):
         raise RuntimeError("no atlas row has a flow embedding")
+    if not flow_state:
+        raise RuntimeError("the encoder exposed no flow state for the flow probes")
     return {"embeddings": out, "matched": first, "z_price": z_price, "skipped_days": skipped,
             "flow_state": flow_state}
 
@@ -807,8 +826,22 @@ def _default(o):
     return str(o)
 
 
+def _probe_table(lines: list, probes: dict, arms: list) -> None:
+    lines += ["| probe | role | n | Mask | " + " | ".join(f"{a} | lift (SE)" for a in arms) + " |",
+              "|---|---|---|---|" + "---|---|" * len(arms)]
+    for name, p in probes.items():
+        if "skipped" in p:
+            lines.append(f"| {name} | {p['role']} | - | skipped | " + " | ".join("- | -" for _ in arms) + " |")
+            continue
+        cells = [f"{p['arms'][a]['auc']:.4f} | {p['vs_mask'][a]['lift']:+.4f} ({p['vs_mask'][a]['se']:.4f})"
+                 for a in arms]
+        lines.append(f"| {name} | {p['role']} | {p['n_eval']} | {p['arms']['mask']['auc']:.4f} | " + " | ".join(cells) + " |")
+    lines.append("")
+
+
 def markdown(report: dict) -> str:
     nq = report["nq_order_flow_atlas"]
+    arms = nq["arms"]
     lines = [f"# Flow-cause Probe Atlas: {report['checkpoint']['name']}", "",
              f"Stage {report['stage']}; written {report['written']}. Report-only: gates nothing.", "",
              "## 9x4 atlas: retention check (separate run)", ""]
@@ -818,32 +851,23 @@ def markdown(report: dict) -> str:
     lines += ["", "## NQ order-flow atlas (its own NQ-only run; not part of the 9x4 aggregate)", "",
               f"Subset: {json.dumps(nq['subset'], sort_keys=True)}", "",
               "Lift = arm AUC - Mask AUC on identical rows; SE = day-block bootstrap.", "",
-              "| probe | role | n | Mask | " + " | ".join(f"{a} | lift (SE)" for a in nq["arms"]) + " |",
-              "|---|---|---|---|" + "---|---|" * len(nq["arms"])]
-    for name, p in nq["probes"].items():
-        if "skipped" in p:
-            lines.append(f"| {name} | {p['role']} | - | skipped | " + " | ".join("- | -" for _ in nq["arms"]) + " |")
-            continue
-        cells = [f"{p['arms'][a]['auc']:.4f} | {p['vs_mask'][a]['lift']:+.4f} ({p['vs_mask'][a]['se']:.4f})"
-                 for a in nq["arms"]]
-        lines.append(f"| {name} | {p['role']} | {p['n_eval']} | {p['arms']['mask']['auc']:.4f} | " + " | ".join(cells) + " |")
-    lines += ["", "## Flow probes (separate; Mask = reference floor, no flow input)", "",
-              "| probe | n | Mask | " + " | ".join(f"{a} | lift (SE)" for a in nq["arms"]) + " |",
-              "|---|---|---|" + "---|---|" * len(nq["arms"])]
-    for name, p in (nq.get("flow_probes") or {}).get("probes", {}).items():
-        if "skipped" in p:
-            lines.append(f"| {name} | - | skipped | " + " | ".join("- | -" for _ in nq["arms"]) + " |")
-            continue
-        cells = [f"{p['arms'][a]['auc']:.4f} | {p['vs_mask'][a]['lift']:+.4f} ({p['vs_mask'][a]['se']:.4f})"
-                 for a in nq["arms"]]
-        lines.append(f"| {name} | {p['n_eval']} | {p['arms']['mask']['auc']:.4f} | " + " | ".join(cells) + " |")
-    lines += ["", f"## Verdicts (report-only; headline {nq['headline_stream']})", ""]
-    for arm, by_scope in nq["verdicts"].items():
-        for scope, v in by_scope.items():
-            lines.append(f"- {arm} [{scope}]: not worse than Mask = {v['not_worse_than_mask']}; improves (over Mask, "
-                         f"shuffle and random) = {v['improves'] or 'none'}")
+              f"### Headline: {nq['headline_stream']} only (probes fit on that stream alone)", ""]
+    _probe_table(lines, nq["headline_1min"]["probes"], arms)
+    lines += ["### Flow probes, NQ@1min (Mask = reference floor, no flow input)", ""]
+    _probe_table(lines, nq["headline_1min"]["flow_probes"], arms)
+    lines += ["### Secondary: pooled over the four NQ streams", ""]
+    _probe_table(lines, nq["pooled_nq"]["probes"], arms)
+    lines += ["### Flow probes, pooled NQ", ""]
+    _probe_table(lines, nq["flow_probes"]["probes"], arms)
+    lines += ["## Verdicts (report-only)", ""]
+    for section, by_arm in nq["verdicts"].items():
+        for arm, by_scope in by_arm.items():
+            for scope, v in by_scope.items():
+                lines.append(f"- {section} / {arm} [{scope}]: not worse than Mask = {v['not_worse_than_mask']}; "
+                             f"improves (over Mask, shuffle and random) = {v['improves'] or 'none'}")
     lines += ["", "## Notes", ""] + [f"- {n}" for n in report["notes"]]
     return "\n".join(lines) + "\n"
+
 
 def now() -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S")

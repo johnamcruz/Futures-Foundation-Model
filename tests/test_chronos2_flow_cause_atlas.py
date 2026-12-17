@@ -422,6 +422,7 @@ class _FakeEncoder:
         if day == self.masked_day:
             raise SessionMasked(day)
         t = pd.Timestamp(day + " 14:35", tz="UTC").value // 1_000_000 + 60_000 * np.arange(386)
+        self._built, self._grid0 = _built(), int(t[0]) - 60_000 * 95   # flow state for the flow probes
         shift = {"real": 0.0, "shuffle": 1.0, "random": 2.0}[self.control]
         z = (t[:, None] % 997).astype(np.float32) + shift
         return {"timestamps_ms": t, "z_price": np.repeat(z, 4, 1), "z_flow": np.repeat(z, 2, 1),
@@ -441,6 +442,7 @@ def test_flow_rows_join_per_control_and_masked_days_drop_for_every_control():
     assert real.shape == (3, 3) and np.isnan(real[1:]).all()
     assert np.allclose(shuffle[0] - real[0], 1.0)
     assert out["z_price"].shape == (3, 4)
+    assert np.isfinite(out["flow_state"]["delta"][0]) and np.isnan(out["flow_state"]["delta"][1:]).all()
 
 
 def test_paired_probes_score_every_arm_on_identical_rows(monkeypatch):
@@ -648,3 +650,71 @@ def test_flow_probes_never_enter_the_verdict():
     probe = {"role": "flow_probe", "arms": {"mask": {}, "z_joint": {}}, "vs_mask": {"z_joint": {"lift": -.3, "lower": -.4}},
              "worst_stream_se": {}, "vs_controls": {}, "per_stream_lift": {}}
     assert fa.verdict({"f": probe}, "z_joint")["measured_probes"] == []
+
+
+# ------------------------------------------------------------------- review round 2 fixes
+def test_scoring_2025_flow_needs_a_completed_fold3_look(tmp_path):
+    work = tmp_path / "work"
+    run = work / "runs" / "r1"
+    ckpt = run / "stage_A" / "fold_2" / "checkpoints" / "chronos2_flow_cause_a_f2_s0"
+    ckpt.mkdir(parents=True)
+    with pytest.raises(ValueError):
+        fa.require_fold3_look(tmp_path / "loose" / "ckpt", "A")          # outside a run: unverifiable
+    (run / "state.json").write_text("{}")
+    with pytest.raises(ValueError):
+        fa.require_fold3_look(ckpt, "A")                                  # no ledger
+    ledger = {"looks": [{"key": "A:x", "stage": "A", "run_id": "r1", "status": "started"}]}
+    (work / "fold3_ledger.json").write_text(json.dumps(ledger))
+    with pytest.raises(ValueError):
+        fa.require_fold3_look(ckpt, "A")                                  # look not complete
+    ledger["looks"][0]["status"] = "complete"
+    (work / "fold3_ledger.json").write_text(json.dumps(ledger))
+    assert fa.require_fold3_look(ckpt, "A")["run_id"] == "r1"
+    with pytest.raises(ValueError):
+        fa.require_fold3_look(ckpt, "C")
+
+
+def test_after_folds_rerun_keeps_a_retention_failure(tmp_path, monkeypatch):
+    cli = _load("chronos2_flow_cause_atlas_cli2", ROOT / "scripts" / "chronos" / "chronos2_flow_cause_atlas.py")
+    run = tmp_path / "runs" / "r1"
+    ckpt = run / "stage_A" / "fold_0" / "checkpoints" / "chronos2_flow_cause_a_f0_s0"
+    ckpt.mkdir(parents=True)
+    (ckpt.parent / f"{ckpt.name}.report.json").write_text("{}")
+    (run / "state.json").write_text(json.dumps({"units": {"A/0/decision": {"outcome": "FAIL"}}}))
+    out = tmp_path / "atlas" / "r1" / "stage_A" / ckpt.name
+    out.mkdir(parents=True)
+    (out / "flow_atlas.json").write_text(json.dumps({"status": "RETENTION_FAILED"}))
+    common = ["--base-snapshot", "b", "--data-dir", "d", "--l1-parquet", "p", "--labels", "l.npz"]
+    args = cli.parser().parse_args(["after-folds", *common, "--run-id", "r1", "--stage", "A", "--work-dir", str(tmp_path)])
+    monkeypatch.setattr(cli, "run", lambda *a: pytest.fail("must not rerun"))
+    assert cli.after_folds(args) == 1
+
+
+def test_flow_probes_flag_near_degenerate_rates():
+    assert fa.probe_role("flow_ret_large_print", pos_rate=0.99) == "flow_probe_near_degenerate"
+    assert fa.probe_role("flow_ret_large_print", pos_rate=0.4) == "flow_probe"
+
+
+def test_a_failure_on_a_later_control_raises_at_once():
+    class LaterFails(_FakeEncoder):
+        def embed_day(self, day, **kwargs):
+            if self.control == "shuffle":
+                raise ValueError("boom")
+            return super().embed_day(day, **kwargs)
+    close = np.asarray([pd.Timestamp("2024-02-05 15:00", tz="UTC").value // 1_000_000], np.int64)
+    with pytest.raises(RuntimeError, match="control shuffle failed"):
+        fa.embed_flow_rows(LaterFails(None), close, ("z_joint",), controls=fa.CONTROLS, embed_day_kwargs={},
+                           log=lambda *_: None)
+
+
+def test_markdown_renders_headline_and_pooled_sections():
+    probe = {"role": "measured", "n_eval": 10, "arms": {"mask": {"auc": .5}, "z_joint": {"auc": .6}},
+             "vs_mask": {"z_joint": {"lift": .1, "se": .01}}}
+    verdict_row = {"not_worse_than_mask": True, "improves": []}
+    nq = {"arms": ["z_joint"], "subset": {"streams": ["NQ@1min"]}, "headline_stream": "NQ@1min",
+          "headline_1min": {"probes": {"p": probe}, "flow_probes": {"f": {"role": "flow_probe", "skipped": "x"}}},
+          "pooled_nq": {"probes": {"p": probe}}, "flow_probes": {"probes": {}},
+          "verdicts": {"headline_1min": {"z_joint": {"pooled": verdict_row}}}}
+    text = fa.markdown({"checkpoint": {"name": "c"}, "stage": "A", "written": "now", "retention": {},
+                        "nq_order_flow_atlas": nq, "notes": ["n"]})
+    assert "Headline: NQ@1min only" in text and "Secondary: pooled" in text and "| f | flow_probe |" in text

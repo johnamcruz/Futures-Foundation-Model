@@ -125,9 +125,25 @@ def nq_order_flow_atlas(args, ckpt: Path, report_path: Path, stage: str, sources
     flow_probes = fa.flow_probe_table(state, fields["forward_return"], close_ms, train, evaluate)
     flow_result = fa.paired_probes(atlas, flow_probes, train, evaluate, arms, fields["stream"],
                                    fa.et_days(close_ms), draws=args.draws)
+    # headline: NQ@1min rows only, probes refit on that stream alone (like-for-like 1-min comparison)
+    keys_1m, fields_1m, close_1m = fa.subset_pool(keys, fields, close_ms, one)
+    arms_1m = {a: {c: m[one] for c, m in by_c.items()} for a, by_c in arms.items()}
+    probes_1m, train_1m, eval_1m = fa.capture_probes(atlas, bars, keys_1m, fields_1m, eval_window=eval_window)
+    state_1m = {k: v[one] for k, v in state.items()}
+    days_1m = fa.et_days(close_1m)
+    headline = {
+        "stream": fa.HEADLINE_STREAM,
+        **fa.paired_probes(atlas, probes_1m, train_1m, eval_1m, arms_1m, fields_1m["stream"], days_1m, draws=args.draws),
+        "flow_probes": fa.paired_probes(atlas, fa.flow_probe_table(state_1m, fields_1m["forward_return"], close_1m,
+                                                                   train_1m, eval_1m),
+                                        train_1m, eval_1m, arms_1m, fields_1m["stream"], days_1m,
+                                        draws=args.draws)["probes"],
+    }
     kept = {s: {"fit": int((train & (fields["stream"] == s)).sum()), "eval": int((evaluate & (fields["stream"] == s)).sum())}
             for s in sorted(set(fields["stream"]))}
-    return {**result, "arms": [*sources, "z_price"],
+    return {"headline_1min": headline, "pooled_nq": result, "probes": result["probes"],
+            "verdicts": {"headline_1min": headline["verdicts"], "pooled_nq": result["verdicts"]},
+            "headline_stream": fa.HEADLINE_STREAM, "arms": [*sources, "z_price"],
             "flow_probes": {"probes": flow_result["probes"],
                             "note": "flow probes: generic causal retention/prediction probes from the flow at t; "
                                     "thresholds and time-of-day normals from fit rows only; evaluation-only. The "
@@ -149,13 +165,14 @@ def run(args, ckpt: Path, report_path: Path | None, out: Path) -> dict:
     eval_window = fa.FLOW_EVAL_WINDOW_THROUGH_2025_11 if args.eval_through_2025_11 else fa.PAIRED_EVAL_WINDOW
     fa.check_fit_window(report, eval_window, fold3_acknowledged=args.eval_through_2025_11)
     dev_outcome = None if args.allow_before_dev_outcome else fa.require_dev_outcome(ckpt, stage)
+    fold3_look = fa.require_fold3_look(ckpt, stage) if args.eval_through_2025_11 else None
     payload = {"schema": fa.REPORT_SCHEMA, "stage": stage, "sources": list(sources), "written": fa.now(),
                "checkpoint": {"name": ckpt.name, "path": str(ckpt), "sha256": report["checkpoint"]["sha256"],
                               "report_sha256": fa._sha(report_path), "fold_outcome": report.get("fold_outcome"),
                               "fold_info": (report.get("flow") or {}).get("fold_info")},
                "mask_checkpoint": str(args.mask_checkpoint),
                "adapter_byte_identity": fa.adapter_byte_identity(ckpt, args.mask_checkpoint),
-               "dev_outcome_at_run": dev_outcome,
+               "dev_outcome_at_run": dev_outcome, "fold3_look": fold3_look,
                "nq_windows": {"fit": fa.PAIRED_FIT_WINDOW, "eval": eval_window,
                               "reads_fold3_window": bool(args.eval_through_2025_11)},
                "report_only": True}
@@ -236,6 +253,8 @@ def after_folds(args) -> int:
     for ckpt, report in fa.dev_checkpoints(run_dir, args.stage):
         out = args.work_dir / "atlas" / args.run_id / f"stage_{args.stage}" / ckpt.name
         if (out / "flow_atlas.json").is_file():
+            if json.loads((out / "flow_atlas.json").read_text()).get("status") != "ok":
+                failures += 1                                   # an earlier RETENTION_FAILED stays a failure
             continue
         args.allow_before_dev_outcome = False
         try:

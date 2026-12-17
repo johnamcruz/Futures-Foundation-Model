@@ -181,7 +181,7 @@ nohup "$PY" -I scripts/chronos/chronos2_flow_cause_atlas.py after-folds "${COMMO
 Outputs per checkpoint: `flow_atlas.json` and `FLOW_ATLAS.md`, the 9x4 atlas results and caches
 (`atlas_9x4/`) and the NQ order-flow atlas's Mask caches (`nq_order_flow/`). Exit codes: `run` 0,
 2 when the retention check failed; `after-folds` 0 done, 1 a checkpoint failed or failed retention
-(`error.txt`), 3 not ready (without `--wait`).
+(`error.txt`; an earlier failed report still counts on a rerun), 3 not ready (without `--wait`).
 
 Two separate atlas runs, never pooled:
 
@@ -204,10 +204,14 @@ Two separate atlas runs, never pooled:
   `random`, and `z_price` (the encoder's 1-min Mask embedding at t) as a matched 1-min baseline.
   The flow vector is joined to the pivot by exact UTC ms (decision close = bar open + timeframe).
   Its AUCs and worst stream (over the four NQ streams) are reported as the NQ order-flow atlas,
-  never in the 9x4 aggregate or its worst-stream numbers. NQ@1min is the headline stream.
+  never in the 9x4 aggregate or its worst-stream numbers. The headline is a second run on the
+  NQ@1min rows alone (probes refit on that stream: a like-for-like 1-min comparison); the run
+  pooled over the four NQ streams is secondary.
 - Windows: probes fit on rows closing 2021-05-03..2023-12-31. Scored by default on 2024 (dev fold
   2's test year). `--eval-through-2025-11` scores 2024-01..2025-11, which reads fold 3's one-shot
-  window through a flow checkpoint; it is off by default and recorded in the report. A checkpoint
+  window through a flow checkpoint; it is off by default, recorded in the report, and refused
+  unless `<work>/fold3_ledger.json` records that stage's fold-3 look as complete for the same run
+  (so it can never come before the one-shot look). A checkpoint
   whose fit reaches its eval rows (fold 3, final) is refused.
 - Statistics per probe: the atlas's AUC, per-stream and worst-stream AUC for each arm and control;
   new here, the paired lift (arm minus Mask; real minus control), pooled and per stream, with a
@@ -222,7 +226,8 @@ Two separate atlas runs, never pooled:
   forward move (the atlas's |forward_return|) after high effort and after an effort/result
   mismatch (high effort, small range). All from minutes that closed by t; every threshold and
   normal from the fit rows only. The Mask arm has no flow input: its flow-retention AUC is the
-  reference floor, not a finding. Flow probes are not in the verdicts.
+  reference floor, not a finding. Flow probes are not in the verdicts; one whose positive rate is
+  within 5% of 0 or 1 is flagged `flow_probe_near_degenerate`.
 - Reading (report-only): measured probes are retention (vol regime, squeeze, vol surge, day
   position, session; a probe whose positive rate on the subset is within 5% of 0 or 1, such as the
   session probe on RTH rows, is reported only) and forward magnitude, expansion and compression
