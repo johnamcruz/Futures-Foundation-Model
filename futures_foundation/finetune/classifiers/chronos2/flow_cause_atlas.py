@@ -563,6 +563,69 @@ def subset_description(stage: str, counts: dict, kept: dict, skipped_days: list,
     }
 
 
+LABEL_END = "2026-01-01"                       # the atlas corpus end (chronos2_probe_atlas.py)
+LABEL_SOURCES = ("scripts/generate_trend_labels.py", "scripts/trend_lifecycle.py",
+                 "futures_foundation/primitives/detection.py", "futures_foundation/pipeline/_primitives.py")
+
+
+def _source_hash(data_dir: Path, ticker: str, timeframe: str) -> str:
+    csv = Path(data_dir) / f"{ticker}_{timeframe}.csv"
+    manifest = csv.with_suffix(".csv.manifest.json")
+    if manifest.is_file():
+        value = json.loads(manifest.read_text()).get("output_sha256")
+        if value:
+            return str(value)
+    return _sha(csv)
+
+
+def nq_labels_key(root: Path, data_dir: Path) -> dict:
+    """Identity of the NQ atlas corpus: generator code, NQ source data and the label end."""
+    import futures_foundation.primitives.detection  # noqa: F401  (CPU only: numpy)
+    identity = {
+        "schema": "ffm_flow_atlas_nq_labels_v1", "tickers": [FLOW_TICKER], "label_end": LABEL_END,
+        "timeframes": ["1min", "3min", "5min", "15min"],
+        "sources": {f"{FLOW_TICKER}@{tf}": _source_hash(data_dir, FLOW_TICKER, tf) for tf in ("1min", "3min", "5min", "15min")},
+        "code": {name: _sha(Path(root) / name) for name in LABEL_SOURCES},
+    }
+    identity["key"] = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    return identity
+
+
+def ensure_nq_labels(root: Path, data_dir: Path, cache_dir: Path) -> Path:
+    """The atlas's own label generator restricted to the four NQ streams, cached by identity (CPU only).
+
+    ``scripts/generate_trend_labels.py`` labels each stream independently, so its NQ rows are the
+    9x4 corpus's NQ rows (tests/test_chronos2_flow_cause_atlas.py checks this on a fixture).
+    """
+    import importlib.util
+    identity = nq_labels_key(root, data_dir)
+    target = Path(cache_dir) / f"nq_trend_lifecycle_labels_{identity['key'][:16]}.npz"
+    if target.is_file() and target.with_suffix(".json").is_file():
+        if json.loads(target.with_suffix(".json").read_text()).get("key") == identity["key"]:
+            return target
+    target.parent.mkdir(parents=True, exist_ok=True)
+    partial = target.with_name(target.stem + f".partial-{os.getpid()}.npz")
+    saved = {k: os.environ.get(k) for k in ("FFM_ROOT", "DATA_DIR", "TREND_LABELS", "TREND_LABEL_END")}
+    os.environ.update({"FFM_ROOT": str(root), "DATA_DIR": str(data_dir), "TREND_LABELS": str(partial),
+                       "TREND_LABEL_END": LABEL_END})
+    try:
+        spec = importlib.util.spec_from_file_location(f"flow_atlas_trend_labels_{os.getpid()}",
+                                                      Path(root) / "scripts" / "generate_trend_labels.py")
+        generator = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(generator)
+        generator.TICKERS = (FLOW_TICKER,)
+        generator.main()
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+    os.replace(partial, target)
+    write_json(target.with_suffix(".json"), {**identity, "sha256": _sha(target)})
+    return target
+
+
 def subset_pool(keys, fields, close_ms, keep: np.ndarray):
     keep = np.asarray(keep, bool)
     return ([k for k, m in zip(keys, keep) if m], {k: v[keep] for k, v in fields.items()}, close_ms[keep])

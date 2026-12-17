@@ -647,3 +647,52 @@ def test_markdown_renders_headline_and_pooled_sections():
     text = fa.markdown({"checkpoint": {"name": "c"}, "stage": "A", "written": "now",
                         "nq_order_flow_atlas": nq, "notes": ["n"]})
     assert "Headline: NQ@1min only" in text and "Secondary: pooled" in text and "| f | flow_probe |" in text
+
+
+# --------------------------------------------------------- self-built NQ atlas corpus (CPU)
+def _write_fixture_csvs(data_dir: Path, n: int = 900) -> None:
+    data_dir.mkdir(parents=True, exist_ok=True)
+    for k, ticker in enumerate(("ES", "NQ", "RTY", "YM", "GC", "SI", "CL", "ZB", "ZN")):
+        for tf in ("1min", "3min", "5min", "15min"):
+            rng = np.random.default_rng(hash((ticker, tf)) % 2**32)
+            close = 100 + k + np.cumsum(rng.normal(0, 1, n))
+            frame = pd.DataFrame({
+                "datetime": pd.date_range("2024-03-04 14:30", periods=n, freq=tf, tz="UTC"),
+                "open": close + rng.normal(0, .2, n), "high": close + rng.random(n) + .3,
+                "low": close - rng.random(n) - .3, "close": close, "volume": rng.integers(1, 500, n)})
+            frame.to_csv(data_dir / f"{ticker}_{tf}.csv", index=False)
+
+
+def test_self_built_nq_corpus_equals_the_9x4_generator_on_nq_rows(tmp_path, monkeypatch):
+    data = tmp_path / "data"
+    _write_fixture_csvs(data)
+    full = tmp_path / "full.npz"
+    for key, value in {"FFM_ROOT": str(ROOT), "DATA_DIR": str(data), "TREND_LABELS": str(full),
+                       "TREND_LABEL_END": "2026-01-01"}.items():
+        monkeypatch.setenv(key, value)
+    _load("generate_trend_labels_9x4", ROOT / "scripts" / "generate_trend_labels.py").main()   # the 9x4 run
+    nq_path = fa.ensure_nq_labels(ROOT, data, tmp_path / "cache")
+    a, b = np.load(full), np.load(nq_path)
+    nq = a["ticker"].astype(str) == "NQ"
+    assert nq.sum() > 0 and set(b["ticker"].astype(str)) == {"NQ"}
+    assert sorted(a.files) == sorted(b.files)
+    for name in a.files:
+        assert np.array_equal(a[name][nq], b[name]), name                # no definition drift
+    stamp = nq_path.stat().st_mtime_ns
+    assert fa.ensure_nq_labels(ROOT, data, tmp_path / "cache") == nq_path and nq_path.stat().st_mtime_ns == stamp
+    frame = pd.read_csv(data / "NQ_5min.csv")
+    frame.loc[10, "close"] += 1.0
+    frame.to_csv(data / "NQ_5min.csv", index=False)
+    assert fa.ensure_nq_labels(ROOT, data, tmp_path / "cache") != nq_path   # keyed by the source data
+
+
+def test_nq_corpus_build_is_cpu_only(tmp_path):
+    import subprocess
+    data = tmp_path / "data"
+    _write_fixture_csvs(data, n=300)
+    code = ("import sys; from pathlib import Path; "
+            "from futures_foundation.finetune.classifiers.chronos2 import flow_cause_atlas as fa; "
+            f"fa.ensure_nq_labels(Path({str(ROOT)!r}), Path({str(data)!r}), Path({str(tmp_path / 'c')!r})); "
+            "print('torch' in sys.modules)")
+    out = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True, check=True)
+    assert out.stdout.strip().splitlines()[-1] == "False"

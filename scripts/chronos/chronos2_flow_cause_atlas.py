@@ -126,9 +126,10 @@ def nq_order_flow_atlas(args, ckpt: Path, report_path: Path, stage: str, sources
 
 def run(args, ckpt: Path, report_path: Path | None, out: Path) -> dict:
     from futures_foundation.finetune.classifiers.chronos2.flow_cause import artifact
-    if not Path(args.labels).is_file():
-        raise SystemExit(f"atlas lifecycle corpus missing: {args.labels} (scripts/generate_trend_labels.py, "
-                         "as scripts/chronos/chronos2_probe_atlas.py generates it)")
+    if args.labels is None or not Path(args.labels).is_file():
+        # self-sufficient: the atlas generator on the four NQ streams, cached by source/code identity (CPU)
+        args.labels = fa.ensure_nq_labels(ROOT, args.data_dir, args.labels_cache)
+        print(f"[flow-atlas] NQ atlas corpus -> {args.labels}", flush=True)
     report_path = report_path or ckpt.with_name(ckpt.name + ".report.json")
     report = artifact.verify_checkpoint(ckpt, report_path)
     stage = "A" if report["stage"] == "flow_cause_masked" else "C"
@@ -183,7 +184,9 @@ def parser() -> argparse.ArgumentParser:
         q.add_argument("--data-dir", type=Path, required=True, help="atlas data dir (NQ CSVs and manifests)")
         q.add_argument("--flow-data-dir", type=Path, help="dir with NQ_1min.csv and derived/NQ (default --data-dir)")
         q.add_argument("--l1-parquet", type=Path, required=True)
-        q.add_argument("--labels", type=Path, required=True, help="the atlas's pre-2026 lifecycle corpus (.npz)")
+        q.add_argument("--labels", type=Path, help="the atlas's pre-2026 lifecycle corpus (.npz); when missing the "
+                       "NQ-only corpus is generated and cached under --labels-cache")
+        q.add_argument("--labels-cache", type=Path, default=DEFAULT_WORK / "atlas_labels")
         q.add_argument("--mask-checkpoint", type=Path, default=ROOT / "checkpoints" / "chronos2_mask_full")
         q.add_argument("--sources", help="comma list; default z_joint plus z_flow (A) or z_hist (C)")
         q.add_argument("--device", choices=("mps", "cuda", "cpu"), default="mps")

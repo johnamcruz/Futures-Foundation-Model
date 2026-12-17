@@ -166,7 +166,7 @@ PY=<venv>/bin/python
 COMMON=(--base-snapshot "$HF_HOME/hub/models--autogluon--chronos-2-small/snapshots/<revision>"
         --data-dir <FFM data dir: NQ_{1,3,5,15}min.csv + manifests, derived/NQ>
         --l1-parquet <nq_l2_parquet>
-        --labels <run>/probe_atlas/trend_lifecycle_labels_pre2026.npz)
+        [--labels <existing atlas lifecycle corpus .npz>])
 # one checkpoint (inside a run directory it refuses until the stage's
 # development outcome exists and the run has stopped; --allow-before-dev-outcome overrides)
 "$PY" -I scripts/chronos/chronos2_flow_cause_atlas.py run "${COMMON[@]}" \
@@ -181,6 +181,12 @@ nohup "$PY" -I scripts/chronos/chronos2_flow_cause_atlas.py after-folds "${COMMO
 Outputs per checkpoint: `flow_atlas.json`, `FLOW_ATLAS.md` and the Mask arm's caches
 (`nq_order_flow/`). Exit codes: `run` 0; `after-folds` 0 done, 1 a checkpoint failed
 (`error.txt`), 3 not ready (without `--wait`).
+
+Labels: without `--labels` (or when the file is missing) the atlas builds its own corpus with the
+atlas's generator, `scripts/generate_trend_labels.py`, restricted to the four NQ streams (CPU only),
+cached under `temp/chronos2_flow_cause/atlas_labels/` (`--labels-cache`) and keyed by the NQ source
+hashes, the generator code and the label end. The generator labels each stream independently, so
+these rows equal the 9x4 corpus's NQ rows (a fixture test checks it).
 
 Only the NQ order-flow atlas runs. Price-side retention is not measured by an atlas run: the
 checkpoint's top-level adapter is a frozen byte copy of the Mask adapter, and retention is
