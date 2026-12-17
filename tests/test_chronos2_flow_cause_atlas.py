@@ -2,7 +2,7 @@
 
 Covers the schema registry, the embedding-source plumbing on the synthetic fixtures (decision
 windows, the exact-ms join, flow-input controls, the atlas's own probe table and solver, paired
-statistics), the non-flow retention check (bit identity), the fit-window guard and the
+statistics), the fit-window guard and the
 after-folds readiness rule.
 """
 from __future__ import annotations
@@ -250,6 +250,9 @@ def test_probe_table_is_captured_from_the_atlas_itself(monkeypatch):
 def test_probe_roles_mark_direction_as_not_a_success_criterion():
     for name in ("pred_fwd_direction", "ret_structural_direction", "pred_direction_h20", "pred_trend_direction_h5"):
         assert fa.probe_role(name) == "direction_not_success"
+    assert fa.probe_role("ret_ny_session", pos_rate=0.99) == "reported_near_degenerate"
+    assert fa.probe_role("pred_fwd_direction", pos_rate=0.99) == "direction_not_success"
+    assert fa.probe_role("ret_ny_session", pos_rate=0.5) == "measured"
     for name in ("ret_vol_regime", "ret_squeeze", "ret_vol_surge", "ret_day_position", "ret_ny_session",
                  "pred_vol_expand", "pred_mv_trend_expansion", "pred_mv_noisy_expansion", "pred_mv_compression",
                  "pred_fwd_large_move", "pred_expansion_h10", "pred_trend_h20", "pred_mv_trend_weakening"):
@@ -305,50 +308,6 @@ def test_verdict_needs_no_regression_and_gains_over_both_controls():
     assert fa.verdict({"p": probe, "d": direction}, "z_joint")["not_worse_than_mask"]
 
 
-# ----------------------------------------------------------------------------- retention check
-def test_non_flow_streams_must_be_bit_identical():
-    rng = np.random.default_rng(0)
-    streams = np.asarray(["ES@1min", "NQ@1min", "GC@15min", "NQ@3min"] * 5)
-    mask = rng.normal(size=(20, 8)).astype(np.float16)
-    ok = fa.compare_retention(mask.copy(), mask, streams)
-    assert ok["non_flow_bit_identical"] and ok["non_flow_rows"] == 10 and ok["flow_stream_rows"] == 10
-    flow_row = mask.copy()
-    flow_row[1, 0] += np.float16(0.5)                                    # an NQ row: reported, not the check
-    r = fa.compare_retention(flow_row, mask, streams)
-    assert r["non_flow_bit_identical"] and not r["flow_streams_bit_identical"]
-    perturbed = mask.copy()
-    perturbed[2, 3] = np.nextafter(perturbed[2, 3], np.float16(9))        # one ulp on GC
-    bad = fa.compare_retention(perturbed, mask, streams)
-    assert not bad["non_flow_bit_identical"] and bad["differing_streams"] == ["GC@15min"]
-    with pytest.raises(ValueError):
-        fa.compare_retention(mask[:3], mask, streams)
-
-
-def test_retention_plan_embeds_through_two_different_directories(tmp_path):
-    flow, _ = _flow_checkpoint(tmp_path)
-    mask = tmp_path / "mask"
-    mask.mkdir()
-    plan = fa.retention_plan(flow, mask, controls=("real", "shuffle", "random"))
-    assert [p["control"] for p in plan] == ["real", "real", "shuffle", "shuffle", "random", "random"]
-    for control in ("real", "shuffle", "random"):
-        pair = [p for p in plan if p["control"] == control]
-        assert {p["checkpoint"] for p in pair} == {str(flow.resolve()), str(mask.resolve())}
-        assert len({p["name"] for p in pair}) == 2
-    with pytest.raises(ValueError):
-        fa.retention_plan(flow, flow, controls=("real",))
-
-
-def test_adapter_files_must_be_byte_copies_of_the_mask(tmp_path):
-    flow, _ = _flow_checkpoint(tmp_path)
-    mask = tmp_path / "mask"
-    mask.mkdir()
-    for name in ("adapter_config.json", "adapter_model.safetensors"):
-        (mask / name).write_bytes((flow / name).read_bytes())
-    assert fa.adapter_byte_identity(flow, mask)["identical"]
-    (mask / "adapter_model.safetensors").write_bytes(b"perturbed")
-    assert not fa.adapter_byte_identity(flow, mask)["identical"]
-
-
 # ---------------------------------------------------------------- fit window, folds, no labels
 def test_checkpoints_whose_fit_reaches_the_paired_eval_window_are_refused():
     window = ("2024-01-01", "2025-01-01")
@@ -358,8 +317,10 @@ def test_checkpoints_whose_fit_reaches_the_paired_eval_window_are_refused():
                             window)
     with pytest.raises(ValueError):
         fa.check_fit_window({"flow": {}}, window)                         # unknown fit window: fail closed
+    late = {"flow": {"fold_info": {"validation_last": "2023-12-29"}}}
     with pytest.raises(ValueError):
-        fa.check_fit_window({"flow": {"fold_info": {"validation_last": "2023-12-29"}}}, ("2025-01-01", "2026-01-01"))
+        fa.check_fit_window(late, fa.FLOW_EVAL_WINDOW_THROUGH_2025_11)    # fold 3's window needs the acknowledgement
+    fa.check_fit_window(late, fa.FLOW_EVAL_WINDOW_THROUGH_2025_11, fold3_acknowledged=True)
 
 
 def test_paired_eval_window_stays_out_of_fold_3():
@@ -417,6 +378,7 @@ class _FakeEncoder:
         if day == self.masked_day:
             raise SessionMasked(day)
         t = pd.Timestamp(day + " 14:35", tz="UTC").value // 1_000_000 + 60_000 * np.arange(386)
+        self._built, self._grid0 = _built(), int(t[0]) - 60_000 * 95   # flow state for the flow probes
         shift = {"real": 0.0, "shuffle": 1.0, "random": 2.0}[self.control]
         z = (t[:, None] % 997).astype(np.float32) + shift
         return {"timestamps_ms": t, "z_price": np.repeat(z, 4, 1), "z_flow": np.repeat(z, 2, 1),
@@ -431,11 +393,12 @@ def test_flow_rows_join_per_control_and_masked_days_drop_for_every_control():
     out = fa.embed_flow_rows(enc, close, ("z_joint", "z_flow"), controls=fa.CONTROLS, embed_day_kwargs={},
                              log=lambda *_: None)
     assert out["matched"].tolist() == [True, False, False]
-    assert out["skipped_days"] == [{"day": "2024-02-06", "reason": "SessionMasked('2024-02-06')"}]
+    assert out["skipped_days"] == [{"day": "2024-02-06", "kind": "SessionMasked", "reason": "SessionMasked('2024-02-06')"}]
     real, shuffle = out["embeddings"]["real"]["z_joint"], out["embeddings"]["shuffle"]["z_joint"]
     assert real.shape == (3, 3) and np.isnan(real[1:]).all()
     assert np.allclose(shuffle[0] - real[0], 1.0)
     assert out["z_price"].shape == (3, 4)
+    assert np.isfinite(out["flow_state"]["delta"][0]) and np.isnan(out["flow_state"]["delta"][1:]).all()
 
 
 def test_paired_probes_score_every_arm_on_identical_rows(monkeypatch):
@@ -456,8 +419,11 @@ def test_paired_probes_score_every_arm_on_identical_rows(monkeypatch):
     assert vol["vs_mask"]["z_joint"]["lift"] > 0.1 and vol["vs_controls"]["z_joint"]["shuffle"]["lower"] > 0
     assert set(vol["controls"]["mask"]) == {"shuffle", "random"}
     assert out["probes"]["pred_fwd_direction"]["role"] == "direction_not_success"
-    assert "ret_vol_regime" in out["verdicts"]["z_joint"]["improves"]
-    assert "pred_fwd_direction" not in out["verdicts"]["z_joint"]["measured_probes"]
+    pooled = out["verdicts"]["z_joint"]["pooled"]
+    assert "ret_vol_regime" in pooled["improves"]
+    assert "pred_fwd_direction" not in pooled["measured_probes"]
+    assert set(out["verdicts"]["z_joint"]) >= {"pooled", "NQ@1min"} and out["headline_stream"] == "NQ@1min"
+    assert set(vol["per_stream_controls"]["z_joint"]) == set(vol["per_stream_lift"]["z_joint"])
     assert set(vol["per_stream_lift"]["z_joint"]) <= {f"NQ@{tf}" for tf in ("1min", "3min", "5min", "15min")}
 
 
@@ -478,3 +444,255 @@ def test_cli_after_folds_is_not_ready_while_folds_run(tmp_path, monkeypatch, cap
     assert cli.after_folds(args) == 0 and called == []                    # no exported checkpoints
     ns = cli.parser().parse_args(["run", *common, "--checkpoint", "c", "--out-dir", "o"])
     assert ns.device == "mps" and ns.sources is None and ns.mask_checkpoint.name == "chronos2_mask_full"
+
+
+# ------------------------------------------------------------------- review round 1 fixes
+def test_non_flow_strict_base_identity_is_kept_for_other_stages():
+    wrapper = _wrapper()
+    base = {"base_revision": REVISION, "base_weights_sha256": "w" * 64, "base_config_sha256": "c" * 64}
+    nulls = {"base_revision": REVISION, "base_weights_sha256": None, "base_config_sha256": None}
+    with pytest.raises(SystemExit):
+        wrapper._validate_stage_base_identity(nulls, base)               # e.g. forecast_direction: still refused
+    wrapper._validate_stage_base_identity({**nulls, "base_revision_only": True}, base)
+
+
+def test_stage_c_shuffle_permutes_window_order_and_random_corrupts_orient():
+    builder, _ = make_builder_c(make_corpus())
+    rows = builder.tab.rows["train"]
+    index = np.arange(3)
+    batch = builder.batch("train", index, "FLOW-history")
+    keys = [f"0|{x}" for x in rows["t"][index]]
+    shuffled = fa.corrupt_flow_batch(batch, "shuffle", keys)
+    windows_real = [sorted(map(lambda a: a.tobytes(), np.sort(batch["tok"][r * 12:(r + 1) * 12], axis=1)))
+                    for r in range(3)]
+    windows_shuf = [sorted(map(lambda a: a.tobytes(), np.sort(shuffled["tok"][r * 12:(r + 1) * 12], axis=1)))
+                    for r in range(3)]
+    assert windows_real == windows_shuf                                   # same windows, per row
+    first_minutes_real = np.round(batch["tok"][0:12, :, 0].sum(1), 4)
+    first_minutes_shuf = np.round(shuffled["tok"][0:12, :, 0].sum(1), 4)
+    assert sorted(first_minutes_real) == sorted(first_minutes_shuf)
+    assert not np.array_equal(first_minutes_real, first_minutes_shuf)     # window order changed
+    assert np.array_equal(shuffled["orient"], batch["orient"])            # order-invariant: kept
+    rnd = fa.corrupt_flow_batch(batch, "random", keys)
+    assert not np.array_equal(rnd["orient"], batch["orient"])
+    assert np.array_equal(rnd["wgeom"], batch["wgeom"]) and np.array_equal(rnd["price"], batch["price"])
+
+
+def test_run_waits_for_the_dev_outcome_inside_a_run_directory(tmp_path):
+    run = tmp_path / "runs" / "r1"
+    ckpt = run / "stage_A" / "fold_1" / "checkpoints" / "chronos2_flow_cause_a_f1_s0"
+    ckpt.mkdir(parents=True)
+    assert fa.require_dev_outcome(tmp_path / "x" / "y" / "z" / "w" / "ckpt", "A") is None   # not in a run
+    (run / "state.json").write_text(json.dumps({"units": {"A/0/decision": {"outcome": "PASS"}}}))
+    with pytest.raises(ValueError):
+        fa.require_dev_outcome(ckpt, "A")
+    (run / "state.json").write_text(json.dumps({"units": {"A/1/decision": {"outcome": "FAIL"}}}))
+    assert fa.require_dev_outcome(ckpt, "A") == "FAIL"
+    (run / "lock.pid").write_text(str(os.getpid()))
+    with pytest.raises(ValueError):
+        fa.require_dev_outcome(ckpt, "A")
+
+
+def test_dev_folds_finished_matches_the_orchestrator(tmp_path):
+    from futures_foundation.orchestration.flow_cause import Runner
+    cases = [{}, {"A/pre_fold_stop": {"outcome": "STOP", "reasons": []}},
+             {"A/0/decision": {"outcome": "PASS"}, "A/1/decision": {"outcome": "INCONCLUSIVE"}},
+             {f"A/{k}/decision": {"outcome": "PASS"} for k in "012"},
+             {**{f"A/{k}/decision": {"outcome": "PASS"} for k in "012"}, "A/retention_after": {"ok": False}},
+             {**{f"A/{k}/decision": {"outcome": "PASS"} for k in "012"}, "A/retention_after": {"ok": True}}]
+    for units in cases:
+        runner = Runner.__new__(Runner)
+        runner.state = {"units": units}
+        assert fa.dev_folds_finished({"units": units}, "A") == runner.dev_outcome("A"), units
+
+
+def test_systematic_embedding_errors_raise_instead_of_shrinking_rows():
+    class Broken(_FakeEncoder):
+        def embed_day(self, day, **kwargs):
+            raise ValueError("parity bug")
+    close = np.asarray([pd.Timestamp("2024-02-05 15:00", tz="UTC").value // 1_000_000], np.int64)
+    with pytest.raises(RuntimeError):
+        fa.embed_flow_rows(Broken(None), close, ("z_joint",), controls=fa.CONTROLS, embed_day_kwargs={},
+                           log=lambda *_: None)
+    with pytest.raises(RuntimeError):                                     # every day masked: no rows at all
+        fa.embed_flow_rows(_FakeEncoder("2024-02-05"), close, ("z_joint",), controls=fa.CONTROLS,
+                           embed_day_kwargs={}, log=lambda *_: None)
+
+
+def test_subset_description_states_streams_dates_and_dropped_rows():
+    counts = {"NQ@1min": {"fit": 100, "eval": 50}, "NQ@15min": {"fit": 40, "eval": 20}}
+    kept = {"NQ@1min": {"fit": 90, "eval": 45}, "NQ@15min": {"fit": 40, "eval": 19}}
+    d = fa.subset_description("A", counts, kept, [{"day": "x", "kind": "SessionMasked"}], fa.PAIRED_EVAL_WINDOW)
+    assert d["streams"] == ["NQ@15min", "NQ@1min"] and d["timeframes"] == ["1min", "15min"]
+    assert d["flow_dates"] == ["2021-05-03", "2025-11-30"] and d["excluded_timeframes"] == []
+    assert d["rows_dropped_no_flow"]["NQ@1min"] == {"fit": 10, "eval": 5} and d["rows_dropped_total"] == 16
+    assert d["skipped_day_kinds"] == {"SessionMasked": 1}
+
+
+def test_no_flow_cause_module_reads_atlas_code_or_outputs():
+    pkg = ROOT / "futures_foundation/finetune/classifiers/chronos2/flow_cause"
+    for path in list(pkg.glob("*.py")) + [ROOT / "futures_foundation/orchestration/flow_cause.py",
+                                         ROOT / "futures_foundation/orchestration/flow_cause_cli.py"]:
+        text = path.read_text().lower()
+        assert "probe_atlas" not in text and "atlas" not in text, path
+
+
+# ------------------------------------------------------------------------------- flow probes
+def _built(n_minutes=480, seed=0):
+    from futures_foundation.finetune.classifiers.chronos2.flow_cause.features import SC, SCALAR_NAMES, SIZE_FINE_EDGES
+    rng = np.random.default_rng(seed)
+    scal = np.zeros((n_minutes, len(SCALAR_NAMES)))
+    scal[:, SC["bv"]], scal[:, SC["sv"]] = rng.integers(10, 100, n_minutes), rng.integers(10, 100, n_minutes)
+    sizes = np.zeros((n_minutes, 2, len(SIZE_FINE_EDGES)))
+    price = 100 + np.cumsum(rng.normal(size=n_minutes))
+    csv = np.stack([price, price + 1, price - 1, price, scal[:, 0] + scal[:, 1]], 1)
+    return {"scal": scal, "sizes": sizes, "present": np.ones(n_minutes, bool), "csv": csv}
+
+
+def test_flow_state_reads_only_minutes_closed_by_t():
+    built = _built()
+    grid0 = 1_700_000_000_000
+    t = grid0 + 60_000 * 100                                             # boundary after minute 99
+    base = fa.flow_state_at(built, grid0, np.asarray([t]))
+    built["scal"][100:, :] = 1e6                                         # minute 100 onwards: the future
+    built["sizes"][100:, :, -1] = 9
+    assert {k: v.tolist() for k, v in fa.flow_state_at(built, grid0, np.asarray([t])).items()} == \
+        {k: v.tolist() for k, v in base.items()}
+    built["sizes"][99, 0, -1] = 1                                         # a 200-lot print in minute 99 counts
+    assert fa.flow_state_at(built, grid0, np.asarray([t]))["large_prints"][0] == 1
+    built["present"][90] = False                                          # a missing minute: no state
+    assert np.isnan(fa.flow_state_at(built, grid0, np.asarray([t]))["delta"][0])
+    s = fa.flow_state_at(_built(), grid0, np.asarray([t]))
+    assert -1 <= s["delta"][0] <= 1 and 0 <= s["one_sided"][0] <= 1
+
+
+def test_flow_probe_thresholds_come_from_fit_rows_only():
+    rng = np.random.default_rng(1)
+    n = 3000
+    close = (pd.Timestamp("2023-03-01 15:00", tz="UTC").value // 1_000_000
+             + 60_000 * rng.integers(0, 360, n)).astype(np.int64)
+    state = {"delta": rng.uniform(-1, 1, n), "volume": rng.uniform(100, 1000, n), "one_sided": rng.random(n),
+             "large_prints": rng.integers(0, 3, n).astype(float), "range": rng.uniform(1, 10, n)}
+    fwd = rng.normal(size=n)
+    train = np.arange(n) < 2000
+    evaluate = ~train
+    probes = fa.flow_probe_table(state, fwd, close, train, evaluate)
+    names = [p["name"] for p in probes]
+    assert names[:5] == ["flow_ret_delta_upper_tercile", "flow_ret_delta_lower_tercile", "flow_ret_aggressive_volume",
+                         "flow_ret_large_print", "flow_ret_one_sided"]
+    assert all(fa.probe_role(x) == "flow_probe" for x in names)
+    shifted = {k: v.copy() for k, v in state.items()}
+    shifted["delta"][evaluate] += 5                                      # eval rows cannot move a threshold
+    again = fa.flow_probe_table(shifted, fwd, close, train, evaluate)
+    assert np.array_equal(again[0]["labels"][train], probes[0]["labels"][train])
+    assert again[0]["labels"][evaluate].all()
+    mismatch = next(p for p in probes if p["name"] == "flow_pred_move_after_effort_result_mismatch")
+    effort = next(p for p in probes if p["name"] == "flow_pred_move_after_effort")
+    assert mismatch["valid"].sum() < effort["valid"].sum() and (mismatch["valid"] <= effort["valid"]).all()
+
+
+def test_flow_probes_never_enter_the_verdict():
+    probe = {"role": "flow_probe", "arms": {"mask": {}, "z_joint": {}}, "vs_mask": {"z_joint": {"lift": -.3, "lower": -.4}},
+             "worst_stream_se": {}, "vs_controls": {}, "per_stream_lift": {}}
+    assert fa.verdict({"f": probe}, "z_joint")["measured_probes"] == []
+
+
+# ------------------------------------------------------------------- review round 2 fixes
+def test_scoring_2025_flow_needs_a_completed_fold3_look(tmp_path):
+    work = tmp_path / "work"
+    run = work / "runs" / "r1"
+    ckpt = run / "stage_A" / "fold_2" / "checkpoints" / "chronos2_flow_cause_a_f2_s0"
+    ckpt.mkdir(parents=True)
+    with pytest.raises(ValueError):
+        fa.require_fold3_look(tmp_path / "loose" / "ckpt", "A")          # outside a run: unverifiable
+    (run / "state.json").write_text("{}")
+    with pytest.raises(ValueError):
+        fa.require_fold3_look(ckpt, "A")                                  # no ledger
+    ledger = {"looks": [{"key": "A:x", "stage": "A", "run_id": "r1", "status": "started"}]}
+    (work / "fold3_ledger.json").write_text(json.dumps(ledger))
+    with pytest.raises(ValueError):
+        fa.require_fold3_look(ckpt, "A")                                  # look not complete
+    ledger["looks"][0]["status"] = "complete"
+    (work / "fold3_ledger.json").write_text(json.dumps(ledger))
+    assert fa.require_fold3_look(ckpt, "A")["run_id"] == "r1"
+    with pytest.raises(ValueError):
+        fa.require_fold3_look(ckpt, "C")
+
+
+def test_flow_probes_flag_near_degenerate_rates():
+    assert fa.probe_role("flow_ret_large_print", pos_rate=0.99) == "flow_probe_near_degenerate"
+    assert fa.probe_role("flow_ret_large_print", pos_rate=0.4) == "flow_probe"
+
+
+def test_a_failure_on_a_later_control_raises_at_once():
+    class LaterFails(_FakeEncoder):
+        def embed_day(self, day, **kwargs):
+            if self.control == "shuffle":
+                raise ValueError("boom")
+            return super().embed_day(day, **kwargs)
+    close = np.asarray([pd.Timestamp("2024-02-05 15:00", tz="UTC").value // 1_000_000], np.int64)
+    with pytest.raises(RuntimeError, match="control shuffle failed"):
+        fa.embed_flow_rows(LaterFails(None), close, ("z_joint",), controls=fa.CONTROLS, embed_day_kwargs={},
+                           log=lambda *_: None)
+
+
+def test_markdown_renders_headline_and_pooled_sections():
+    probe = {"role": "measured", "n_eval": 10, "arms": {"mask": {"auc": .5}, "z_joint": {"auc": .6}},
+             "vs_mask": {"z_joint": {"lift": .1, "se": .01}}}
+    verdict_row = {"not_worse_than_mask": True, "improves": []}
+    nq = {"arms": ["z_joint"], "subset": {"streams": ["NQ@1min"]}, "headline_stream": "NQ@1min",
+          "headline_1min": {"probes": {"p": probe}, "flow_probes": {"f": {"role": "flow_probe", "skipped": "x"}}},
+          "pooled_nq": {"probes": {"p": probe}}, "flow_probes": {"probes": {}},
+          "verdicts": {"headline_1min": {"z_joint": {"pooled": verdict_row}}}}
+    text = fa.markdown({"checkpoint": {"name": "c"}, "stage": "A", "written": "now",
+                        "nq_order_flow_atlas": nq, "notes": ["n"]})
+    assert "Headline: NQ@1min only" in text and "Secondary: pooled" in text and "| f | flow_probe |" in text
+
+
+# --------------------------------------------------------- self-built NQ atlas corpus (CPU)
+def _write_fixture_csvs(data_dir: Path, n: int = 900) -> None:
+    data_dir.mkdir(parents=True, exist_ok=True)
+    for k, ticker in enumerate(("ES", "NQ", "RTY", "YM", "GC", "SI", "CL", "ZB", "ZN")):
+        for tf in ("1min", "3min", "5min", "15min"):
+            rng = np.random.default_rng(hash((ticker, tf)) % 2**32)
+            close = 100 + k + np.cumsum(rng.normal(0, 1, n))
+            frame = pd.DataFrame({
+                "datetime": pd.date_range("2024-03-04 14:30", periods=n, freq=tf, tz="UTC"),
+                "open": close + rng.normal(0, .2, n), "high": close + rng.random(n) + .3,
+                "low": close - rng.random(n) - .3, "close": close, "volume": rng.integers(1, 500, n)})
+            frame.to_csv(data_dir / f"{ticker}_{tf}.csv", index=False)
+
+
+def test_self_built_nq_corpus_equals_the_9x4_generator_on_nq_rows(tmp_path, monkeypatch):
+    data = tmp_path / "data"
+    _write_fixture_csvs(data)
+    full = tmp_path / "full.npz"
+    for key, value in {"FFM_ROOT": str(ROOT), "DATA_DIR": str(data), "TREND_LABELS": str(full),
+                       "TREND_LABEL_END": "2026-01-01"}.items():
+        monkeypatch.setenv(key, value)
+    _load("generate_trend_labels_9x4", ROOT / "scripts" / "generate_trend_labels.py").main()   # the 9x4 run
+    nq_path = fa.ensure_nq_labels(ROOT, data, tmp_path / "cache")
+    a, b = np.load(full), np.load(nq_path)
+    nq = a["ticker"].astype(str) == "NQ"
+    assert nq.sum() > 0 and set(b["ticker"].astype(str)) == {"NQ"}
+    assert sorted(a.files) == sorted(b.files)
+    for name in a.files:
+        assert np.array_equal(a[name][nq], b[name]), name                # no definition drift
+    stamp = nq_path.stat().st_mtime_ns
+    assert fa.ensure_nq_labels(ROOT, data, tmp_path / "cache") == nq_path and nq_path.stat().st_mtime_ns == stamp
+    frame = pd.read_csv(data / "NQ_5min.csv")
+    frame.loc[10, "close"] += 1.0
+    frame.to_csv(data / "NQ_5min.csv", index=False)
+    assert fa.ensure_nq_labels(ROOT, data, tmp_path / "cache") != nq_path   # keyed by the source data
+
+
+def test_nq_corpus_build_is_cpu_only(tmp_path):
+    import subprocess
+    data = tmp_path / "data"
+    _write_fixture_csvs(data, n=300)
+    code = ("import sys; from pathlib import Path; "
+            "from futures_foundation.finetune.classifiers.chronos2 import flow_cause_atlas as fa; "
+            f"fa.ensure_nq_labels(Path({str(ROOT)!r}), Path({str(data)!r}), Path({str(tmp_path / 'c')!r})); "
+            "print('torch' in sys.modules)")
+    out = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True, check=True)
+    assert out.stdout.strip().splitlines()[-1] == "False"

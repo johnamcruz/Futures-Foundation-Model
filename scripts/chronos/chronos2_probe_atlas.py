@@ -639,6 +639,7 @@ def _stage_identity(
     if expected_stage in FLOW_CAUSE_STAGES:
         # the flow report pins the base by revision only (no weights/config hashes)
         identity["base_revision"] = report["base_revision"]
+        identity["base_revision_only"] = True
     if allow_partial_timeframes:      # recorded only for the opt-in; the default identity is unchanged
         identity["stage_timeframes"] = list(config["timeframes"])
         identity["allow_partial_timeframes"] = True
@@ -700,12 +701,16 @@ def _validate_stage_base_identity(
     base_identity: dict,
 ) -> None:
     """Bind a Volume-SSL stage report to the supplied pinned base snapshot."""
+    # only a flow-cause identity is revision-only; every other stage keeps the strict comparison
+    compared = (
+        () if stage_identity.get("base_revision_only")
+        else ("base_weights_sha256", "base_config_sha256")
+    )
     if stage_identity["base_revision"] is not None and (
         stage_identity["base_revision"] != base_identity["base_revision"]
         or any(
-            stage_identity[field] is not None
-            and stage_identity[field] != base_identity[field]
-            for field in ("base_weights_sha256", "base_config_sha256")
+            stage_identity[field] != base_identity[field]
+            for field in compared
         )
     ):
         raise SystemExit(
