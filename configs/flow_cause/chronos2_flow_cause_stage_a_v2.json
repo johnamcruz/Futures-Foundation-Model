@@ -221,7 +221,9 @@
         "after SCALAR seed k: a departure slice with n >= min_slice_n has FLOW seed k below SCALAR seed k (point < 0)"
       ],
       "reported_not_stopping": "the interim 90% interval of each check (its upper bound below 0 alone does not imply a non-pass, so it does not stop)",
-      "folds": "fold 0, then 1, then 2; the stage stops at the first fold that is not PASS; the summary reports runs trained vs planned and hours saved (upper bound from the smoke)"
+      "folds": "fold 0, then 1, then 2; the stage stops at the first fold that is not PASS; the summary reports runs trained vs planned and hours saved (upper bound from the smoke)",
+      "v1_inconclusive": "a fold that fail-fast stops is outcome STOP (exit 2) with no metrics.json; under v1 the same fold would have been FAIL or INCONCLUSIVE (exit 3), which is not determinable after a stop: INCONCLUSIVE needs the fold's all-seed bootstrap SE (power at SESOI), which fail-fast does not train for. decision.json records 'v1_outcome' and the interim seed-level SE. Fold 3 never stops early, so its outcome keeps the v1 labels",
+      "scope": "development folds 0-2 only; fold 3 (the one-shot look) and final always run the full v2 plan"
     }
   },
   "reports_after_decision": [

@@ -227,14 +227,21 @@ orchestrator.
   n >= `min_slice_n`). The interim 90% interval is recorded; an upper bound below 0 with a
   non-negative point does not stop on its own. The v1 early stops stay (non-converged LIN, FLOW
   readout not improved).
+- Fail-fast applies to development folds 0-2 only. Fold 3 (the one-shot look) and the final run always
+  train their full v2 plan, so a stage C look always has stage A's warm-start encoders.
+- Lost label: a fold that fail-fast stops is STOP (exit 2) with no `metrics.json`. Under v1 it would
+  have been FAIL or INCONCLUSIVE (exit 3); which one cannot be known after a stop, because INCONCLUSIVE
+  needs the fold's all-seed bootstrap SE (power at SESOI). `decision.json` records `v1_outcome` and the
+  interim seed-level SE.
 - A stopped fold is outcome STOP ("fail-fast: ..."), ends the stage (folds run 0, 1, 2 and the stage
   stops at the first non-PASS), and writes a REPORT.md with the reason, the interim numbers, the
   learning curves so far (every run writes `history.json` after each epoch) and the compute account.
 - Per run (unchanged from v1): best validation SSL loss on the fit-internal validation tail, patience 3
   epochs, within `max_epochs` and the smoke-frozen budget.
-- Compute: each fold decision and the stage `summary.json`/`SUMMARY.md` report runs trained vs planned
-  (v2 order; the v1 order's count beside it), flow-encoder runs skipped, and hours saved (upper bound:
-  skipped flow runs x the smoke's per-run estimate).
+- Compute (fail-fast contracts only): each started fold's decision and the stage `summary.json`/`SUMMARY.md`
+  report runs trained against what v1 would have trained in that fold, and the flow-encoder runs saved x
+  the smoke's per-run estimate (an upper bound). Folds never started are not counted, as v1 also stops at
+  the first non-PASS.
 - Code identity: any change under `flow_cause/` or the orchestrator changes `code_sha256`, so a run id
   started on older code is refused (`check_code`); start a new run id.
 

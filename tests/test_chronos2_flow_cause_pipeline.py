@@ -162,3 +162,48 @@ def test_checkpoint_export_roundtrip_and_mask_compatibility(tmp_path):
                                        normalizer=builder.tab.norm, tables=tables,
                                        incumbent=ROOT / "checkpoints/chronos2_mask_full", report_fields={})
     assert again["checkpoint"]["sha256"] == report["checkpoint"]["sha256"]
+
+
+@pytest.mark.parametrize("stage", ["A", "C"])
+def test_v2_fail_fast_plan_end_to_end(tmp_path, stage):
+    """Contract v2 on CPU: train exactly the fail-fast plan (secondary arms on seed 0 only), then the real
+    fold metrics (single-seed controls paired via ``replicate``), the decision, layer 2 and the report."""
+    from functools import partial
+    from futures_foundation.finetune.classifiers.chronos2.flow_cause import decision, evaluate, fail_fast, report
+    from futures_foundation.finetune.classifiers.chronos2.flow_cause import report_temporal
+    from futures_foundation.finetune.classifiers.chronos2.flow_cause import temporal as tc
+    from futures_foundation.finetune.classifiers.chronos2.flow_cause.stage_a import StageAHooks
+    from futures_foundation.finetune.classifiers.chronos2.flow_cause.stage_c import StageCHooks
+    from futures_foundation.finetune.classifiers.chronos2.flow_cause.temporal_model import StageCFamily
+    from futures_foundation.finetune.classifiers.chronos2.flow_cause.train import train_arm
+    contract = _contract(f"chronos2_flow_cause_stage_{stage.lower()}_v2.json")
+    contract["evaluation"]["collapse"]["effective_rank_min"] = 1
+    contract["evaluation"]["min_slice_n"] = 5
+    if stage == "A":
+        b, _ = make_builder(make_corpus())
+        hooks, trainer = StageAHooks, train_arm
+    else:
+        b, _ = make_builder_c(make_corpus())
+        hooks, trainer = StageCHooks, partial(train_arm, family=StageCFamily)
+    b.tab.zw = np.concatenate([b.tab.zw, np.zeros(b.tab.zw.shape[:2] + (120,), np.float32)], -1)
+    factory = _factory()
+    runs = fail_fast.plan(contract, hooks)
+    assert {s for a, s in runs if a not in (hooks.timing_arm, hooks.scalar_arm)} == {0}
+    for arm, seed in runs:
+        trainer(arm=arm, seed=seed, builder=b, out_dir=tmp_path / f"{arm}_seed{seed}", budget=BUDGET,
+                weights=contract["objective"]["weights"], device="cpu", backbone_factory=factory, identity="t")
+        assert (tmp_path / f"{arm}_seed{seed}" / "history.json").is_file() or arm == hooks.lin_arm
+    assert not (tmp_path / f"PROXY{'' if stage == 'A' else '-history'}_seed1").exists()
+    if stage == "A":
+        metrics = evaluate.fold_metrics(tmp_path, b, contract)
+        result = decision.stage_a_fold(metrics, {})
+        rep = report.stage_a_report(tmp_path, b, contract, metrics, result, set(), None)
+        md = report.markdown_fold("A", "t", metrics, result, rep)
+    else:
+        metrics = tc.fold_metrics_c(tmp_path, b, contract)
+        result = decision.stage_c_fold(metrics, {})
+        rep = report_temporal.stage_c_report(tmp_path, b, contract, metrics, result)
+        md = report_temporal.markdown_c("t", metrics, result, rep)
+    assert "error" not in rep["layer2"], rep["layer2"].get("error")
+    assert md.splitlines()[2].startswith("## Did it learn the relationship?")
+    assert result["outcome"] in {"PASS", "FAIL", "INCONCLUSIVE", "STOP"}

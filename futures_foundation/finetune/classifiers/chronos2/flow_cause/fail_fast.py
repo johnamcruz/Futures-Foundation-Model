@@ -51,9 +51,20 @@ def plan(contract: dict, hooks) -> list[tuple[str, int]]:
     return order
 
 
-def v1_plan_size(contract: dict, hooks) -> int:
+def v1_plan(contract: dict, hooks) -> list[tuple[str, int]]:
+    """The v1 run list (every arm on every seed, the deterministic LIN once): the compute baseline."""
     seeds = contract["training"]["seeds"]
-    return sum(1 for seed in seeds for arm in hooks.arms if not (hooks.deterministic(arm) and seed != seeds[0]))
+    return [(arm, seed) for seed in seeds for arm in hooks.arms if not (hooks.deterministic(arm) and seed != seeds[0])]
+
+
+def v1_plan_size(contract: dict, hooks) -> int:
+    return len(v1_plan(contract, hooks))
+
+
+def stops_apply(contract: dict, fold_id: str) -> bool:
+    """Fail-fast stops apply to development folds only: fold 3 is the one-shot look and always runs its
+    full plan (a stopped A look would leave stage C's look without its warm-start encoders)."""
+    return enabled(contract) and str(fold_id) not in ("3", "final")
 
 
 def before_training(contract: dict, hooks, builder) -> list[str]:
@@ -70,7 +81,7 @@ def before_training(contract: dict, hooks, builder) -> list[str]:
 
 def _skill(cand, ctrl, days, draws) -> dict:
     t = paired_skill([cand], [ctrl], days, draws=draws)
-    return {k: t[k] for k in ("point", "lower", "upper")}
+    return {k: t[k] for k in ("point", "lower", "upper", "se")}
 
 
 def after_run(contract: dict, hooks, fold_dir, builder, arm: str, seed: int) -> tuple[list[str], dict]:
@@ -114,12 +125,13 @@ def after_run(contract: dict, hooks, fold_dir, builder, arm: str, seed: int) -> 
     return reasons, numbers
 
 
-def compute_account(plan_runs: list, done: set, flow_arms, hours_per_flow_run: float | None) -> dict:
-    """Runs trained vs planned (v2 order) and an upper bound of the hours saved."""
-    skipped = [(a, s) for a, s in plan_runs if (a, s) not in done]
-    flow_skipped = [(a, s) for a, s in skipped if a in flow_arms]
-    return {"planned": len(plan_runs), "trained": len(plan_runs) - len(skipped),
-            "skipped": [f"{a} seed {s}" for a, s in skipped],
-            "flow_runs_skipped": len(flow_skipped),
-            "hours_saved_upper": None if hours_per_flow_run is None else float(len(flow_skipped) * hours_per_flow_run)}
+def compute_account(v1_runs: list, v2_runs: list, done: set, flow_arms, hours_per_flow_run: float | None) -> dict:
+    """One started fold: runs trained, against the v1 plan (what v1 would have trained in this fold)
+    and the v2 plan; hours saved = v1 flow-encoder runs not trained x the smoke's per-run upper estimate."""
+    saved = [(a, s) for a, s in v1_runs if (a, s) not in done]
+    flow_saved = [(a, s) for a, s in saved if a in flow_arms]
+    return {"v1_planned": len(v1_runs), "v2_planned": len(v2_runs), "trained": len(done),
+            "not_trained_vs_v1": [f"{a} seed {s}" for a, s in saved],
+            "flow_runs_saved": len(flow_saved),
+            "hours_saved_upper": None if hours_per_flow_run is None else float(len(flow_saved) * hours_per_flow_run)}
 

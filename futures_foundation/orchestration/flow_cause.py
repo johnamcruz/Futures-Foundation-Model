@@ -512,11 +512,10 @@ class Runner:
                 if folds[fold_id]["outcome"] != "PASS":
                     raise GateStop(folds[fold_id]["outcome"],
                                    [f"fold {fold_id}: {r}" for r in folds[fold_id]["reasons"]],
-                                   extra={"folds": folds,
-                                          "compute": self.compute_account(contract, hooks, dev_folds)})
+                                   extra={"folds": folds} | self.compute_account(contract, hooks, dev_folds))
             self.retention_after(contract)
             return self._finish(stage_dir, stage, "PASS", ["folds 0-2 passed"],
-                                {"folds": folds, "compute": self.compute_account(contract, hooks, dev_folds)})
+                                {"folds": folds} | self.compute_account(contract, hooks, dev_folds))
         except GateStop as stop:
             if stop.terminal_before_folds and not getattr(self, "_in_folds", False):
                 # the measured smoke budget gate: terminal for this stage in this run id
@@ -545,8 +544,9 @@ class Runner:
         _atomic_json(fold_dir / "fold_info.json", info)
         (fold_dir / "normalizer.json").write_text(norm.to_json())
         runs = ff.plan(contract, hooks)
+        stops = ff.stops_apply(contract, fold_id)           # dev folds only; fold 3 runs its full plan
         interim = {}
-        early = (ff.before_training(contract, hooks, builder) or [None])[0]
+        early = (ff.before_training(contract, hooks, builder) or [None])[0] if stops else None
         for arm, seed in ([] if early else runs):
             summary = self.train_unit(contract, stage_dir, fold_id, arm, seed, builder, budget, info,
                                       warm=hooks.warm(self, contract, fold_id, arm, seed), trainer=hooks.trainer)
@@ -555,18 +555,25 @@ class Runner:
             elif arm == hooks.timing_arm and summary.get("representation_not_improved"):
                 early = (f"{arm} seed {seed}: native readout did not improve over init (fold {fold_id}); "
                          "fail closed (N5)")
-            else:
+            elif stops:
                 reasons, numbers = ff.after_run(contract, hooks, fold_dir, builder, arm, seed)
                 interim.update(numbers)
                 early = "; ".join(reasons) or None
             if early:
                 break
         if early:
-            decision = {"outcome": "STOP", "reasons": [early], "fail_fast": early.startswith("fail-fast"),
-                        "interim": interim, "compute": self.fold_compute(contract, hooks, fold_id)}
+            decision = {"outcome": "STOP", "reasons": [early]}
+            if ff.enabled(contract):
+                decision.update({"fail_fast": early.startswith("fail-fast"), "interim": interim,
+                                 "compute": self.fold_compute(contract, hooks, fold_id)})
+                if decision["fail_fast"]:
+                    decision["v1_outcome"] = ("FAIL or INCONCLUSIVE, not determinable: INCONCLUSIVE needs the "
+                                              "fold's all-seed bootstrap SE (power at SESOI), which fail-fast "
+                                              "does not train for; the interim 'se' is seed-level only")
             _atomic_json(fold_dir / "decision.json", decision)
-            result = {"outcome": "STOP", "reasons": decision["reasons"], "info": info,
-                      "compute": decision["compute"]}
+            result = {"outcome": "STOP", "reasons": decision["reasons"], "info": info}
+            if "compute" in decision:
+                result["compute"] = decision["compute"]
             self.mark(unit, result)
             self._stopped_report(stage, fold_id, fold_dir, contract, decision, hooks)
             self.log(f"stage {stage} fold {fold_id}: STOP {decision['reasons']}")
@@ -576,12 +583,14 @@ class Runner:
                    for arm in hooks.arms for seed in contract["training"]["seeds"]
                    if (fold_dir / f"{arm}_seed{seed}" / "report.json").is_file()}
         decision = hooks.decide(metrics, reports)
-        decision["interim"] = interim
-        decision["compute"] = self.fold_compute(contract, hooks, fold_id)
+        if ff.enabled(contract):
+            decision["interim"] = interim
+            decision["compute"] = self.fold_compute(contract, hooks, fold_id)
         _atomic_json(fold_dir / "metrics.json", metrics)
         _atomic_json(fold_dir / "decision.json", decision)
-        result = {"outcome": decision["outcome"], "reasons": decision["reasons"], "info": info,
-                  "compute": decision["compute"]}
+        result = {"outcome": decision["outcome"], "reasons": decision["reasons"], "info": info}
+        if "compute" in decision:
+            result["compute"] = decision["compute"]
         self.mark(unit, result)
         # evaluation-only reports, strictly after the decision is written; they gate nothing
         try:
@@ -599,21 +608,23 @@ class Runner:
     # ------------------------------------------------------------ fail-fast
     def fold_compute(self, contract, hooks, fold_id: str) -> dict:
         stage = contract["stage"]
-        runs = ff.plan(contract, hooks)
-        done = {(a, s) for a, s in runs if self.done(f"{stage}/{fold_id}/{a}/{s}") is not None}
+        v1 = ff.v1_plan(contract, hooks)
+        done = {(a, s) for a, s in v1 if self.done(f"{stage}/{fold_id}/{a}/{s}") is not None}
         hours = (self.done(f"smoke_{stage}") or {}).get("estimated_hours_per_flow_run_upper")
-        out = ff.compute_account(runs, done, hooks.flow_arms, hours)
-        out["v1_runs_planned"] = ff.v1_plan_size(contract, hooks)
-        return out
+        return ff.compute_account(v1, ff.plan(contract, hooks), done, hooks.flow_arms, hours)
 
     def compute_account(self, contract, hooks, dev_folds) -> dict:
-        """Stage compute: runs trained and skipped per dev fold (folds never started count in full)."""
-        folds = {k: self.fold_compute(contract, hooks, k) for k in dev_folds}
-        total = {key: sum(f[key] for f in folds.values()) for key in ("planned", "trained", "flow_runs_skipped",
-                                                                       "v1_runs_planned")}
+        """Stage compute (fail-fast contracts only): the folds that started, each against what v1 would
+        have trained in it. Folds never started are not counted (v1 also stops at the first non-PASS)."""
+        if not ff.enabled(contract):
+            return {}
+        stage = contract["stage"]
+        folds = {k: self.fold_compute(contract, hooks, k) for k in dev_folds
+                 if self.done(f"{stage}/{k}/decision") is not None}
+        total = {key: sum(f[key] for f in folds.values()) for key in ("v1_planned", "trained", "flow_runs_saved")}
         hours = [f["hours_saved_upper"] for f in folds.values()]
         total["hours_saved_upper"] = None if any(h is None for h in hours) else float(sum(hours))
-        return {"folds": folds, "total": total}
+        return {"compute": {"folds": folds, "total": total}}
 
     def _stopped_report(self, stage, fold_id, fold_dir: Path, contract, decision, hooks) -> None:
         """REPORT.md for a fold stopped before its evaluation: the reason, compute and the learning
@@ -629,18 +640,21 @@ class Runner:
                                           candidate=names["candidate"]) if curves["per_seed"] else None
             _atomic_json(fold_dir / "report.json", {"decision": decision,
                                                     "layer2": {"stopped": True, "learning_curves": curves}})
-            c = decision["compute"]
+            c = decision.get("compute")
             lines = [f"# Stage {stage}, fold {fold_id}: STOP", "",
                      "## Did it learn the relationship? (layer 2; report only, gates nothing)", "",
                      "- The fold stopped before its evaluation, so items 1-4 and 6 were not computed.",
                      f"- 5. Learning curves so far: {rl.learning_curves_line(curves, names['candidate'])}"
                      f" Plot: {png or 'not written'}.", "", "## Decision", ""]
             lines += [f"- {r}" for r in decision["reasons"]]
-            lines += ["", "## Compute", "",
-                      f"- trained {c['trained']} of {c['planned']} planned runs (v1 order: {c['v1_runs_planned']}); "
-                      f"skipped {len(c['skipped'])}: {', '.join(c['skipped']) or 'none'}",
-                      f"- flow-encoder runs skipped: {c['flow_runs_skipped']}, about "
-                      f"{_hours(c['hours_saved_upper'])} saved (upper bound from the smoke's per-run estimate)", ""]
+            if decision.get("v1_outcome"):
+                lines.append(f"- under v1 this fold would have been: {decision['v1_outcome']}")
+            if c:
+                lines += ["", "## Compute", "",
+                          f"- trained {c['trained']} runs; v1 would have trained {c['v1_planned']} in this fold "
+                          f"(v2 plan {c['v2_planned']}); not trained vs v1: {', '.join(c['not_trained_vs_v1']) or 'none'}",
+                          f"- flow-encoder runs saved vs v1: {c['flow_runs_saved']}, about "
+                          f"{_hours(c['hours_saved_upper'])} (upper bound from the smoke's per-run estimate)", ""]
             if decision.get("interim"):
                 lines += ["## Interim numbers (fail-fast)", "", "```", json.dumps(decision["interim"], indent=1,
                                                                                 default=float), "```", ""]
@@ -726,10 +740,10 @@ class Runner:
         total = (extra.get("compute") or {}).get("total")
         if total:
             lines += ["", "## Compute (fail-fast)", "",
-                      f"- trained {total['trained']} of {total['planned']} planned runs over folds 0-2 "
-                      f"(v1 order would plan {total['v1_runs_planned']}); flow-encoder runs skipped: "
-                      f"{total['flow_runs_skipped']}, about {_hours(total['hours_saved_upper'])} saved "
-                      "(upper bound from the smoke's per-run estimate)", ""]
+                      f"- over the folds that started: trained {total['trained']} runs where v1 would have trained "
+                      f"{total['v1_planned']}; flow-encoder runs saved: {total['flow_runs_saved']}, about "
+                      f"{_hours(total['hours_saved_upper'])} (upper bound from the smoke's per-run estimate; "
+                      "folds never started are not counted, as v1 also stops at the first non-PASS)", ""]
         for fold_id, fold in (extra.get("folds") or {}).items():
             lines.append(f"- fold {fold_id}: {fold['outcome']} (see fold_{fold_id}/REPORT.md)")
         (stage_dir / "SUMMARY.md").write_text("\n".join(lines) + "\n")

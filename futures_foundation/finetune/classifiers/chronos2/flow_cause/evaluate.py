@@ -137,6 +137,25 @@ def matched_pairs(builder, pred_flow, pred_ctrl, cfg: dict, seed: int = 0) -> di
     return out
 
 
+def primary_and_slices(loss_flow: list, loss_lin: list, loss_scalar: list, days, rows: dict, norm, ev: dict):
+    """The pass rule's primary tests (FLOW over LIN and over SCALAR) and N3 departure slices
+    (FLOW over SCALAR), from per-seed per-row losses on the test rows (torch-free)."""
+    draws = ev["bootstrap_draws"]
+    primary = {name: classify(paired_skill(loss_flow, ctrl, days, draws=draws), ev["sesoi"][name], ev["power_min"])
+               for name, ctrl in (("LIN", loss_lin), ("SCALAR", loss_scalar))}
+    slices = {}
+    for name, sel in departure_slices(rows, norm).items():
+        n = int(sel.sum())
+        if n < ev["min_slice_n"]:
+            slices[name] = {"n": n, "outcome": "INSUFFICIENT"}
+            continue
+        test = paired_skill([x[sel] for x in loss_flow], [x[sel] for x in loss_scalar], days[sel], draws=draws)
+        slices[name] = {**test, "n": n,
+                        "outcome": "PASS" if test["lower"] > 0 and test["all_seeds_positive"] else "FAIL",
+                        "realized_share": float(sel.mean())}
+    return primary, slices
+
+
 def fold_metrics(run_dir: Path, builder, contract: dict) -> dict:
     ev = contract["evaluation"]
     seeds = contract["training"]["seeds"]
@@ -149,24 +168,9 @@ def fold_metrics(run_dir: Path, builder, contract: dict) -> dict:
     loss = {arm: replicate(_losses(p, y), len(seeds)) for arm, p in preds.items()}
     loss["LIN"] = [pinball_rows(lin["test_q"], y)] * len(seeds)
     draws = ev["bootstrap_draws"]
-    primary = {
-        name: classify(paired_skill(loss["FLOW"], loss[name], days, draws=draws),
-                       ev["sesoi"][name], ev["power_min"])
-        for name in ("LIN", "SCALAR")
-    }
+    primary, slices = primary_and_slices(loss["FLOW"], loss["LIN"], loss["SCALAR"], days, rows, norm, ev)
     median_flow = np.mean([p["test_q"][:, 6] for p in preds["FLOW"]], 0)
     control = positive_control(median_flow, rows["A"], rows["V"], norm, ev["positive_control_spearman"])
-    slices = {}
-    for name, sel in departure_slices(rows, norm).items():
-        n = int(sel.sum())
-        if n < ev["min_slice_n"]:
-            slices[name] = {"n": n, "outcome": "INSUFFICIENT"}
-            continue
-        test = paired_skill([x[sel] for x in loss["FLOW"]], [x[sel] for x in loss["SCALAR"]],
-                            days[sel], draws=draws)
-        slices[name] = {**test, "n": n,
-                        "outcome": "PASS" if test["lower"] > 0 and test["all_seeds_positive"] else "FAIL",
-                        "realized_share": float(sel.mean())}
     readout = paired_skill(readout_losses(run_dir, "FLOW", seeds, builder),
                            readout_losses(run_dir, "SCALAR", seeds, builder), days, draws=draws)
     readout["outcome"] = "PASS" if readout["lower"] > 0 and readout["all_seeds_positive"] else "FAIL"
