@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""Order-flow cause -> price-action effect SSL: unattended stage runner.
+
+Commands (all resumable; re-run the same command to resume):
+  run --stage A|C       preflight, caches, smoke, folds 0-2, decision, reports
+  run-all               A, then C if A passed; B is design pending and refused
+  fold3                 one look at fold 3 (2025) for every frozen stage whose dev folds passed
+  final --stage A|C     all-data run with the frozen procedure (after fold 3 passed)
+
+Exit codes: 0 PASS, 2 FAIL/STOP, 3 INCONCLUSIVE, 4 refused, 1 error.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import sys
+
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from futures_foundation.orchestration.flow_cause import EXIT, Runner, default_paths  # noqa: E402
+from futures_foundation.orchestration.flow_cause_cli import (  # noqa: E402
+    fold3, final, hooks_for, run_all,
+)
+
+
+def parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("command", choices=("run", "run-all", "fold3", "final"))
+    p.add_argument("--stage", choices=("A", "B", "C"))
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--work-dir", type=Path)
+    p.add_argument("--data-dir", type=Path, help="FFM data dir (NQ_1min.csv, derived/NQ)")
+    p.add_argument("--l1-parquet", type=Path, help="raw L1/L2 parquet root (nq_l2_parquet)")
+    p.add_argument("--base-snapshot", type=Path)
+    p.add_argument("--device", default="mps", choices=("mps", "cpu", "cuda"))
+    p.add_argument("--workers", type=int, default=6)
+    p.add_argument("--preflight-only", action="store_true")
+    p.add_argument("--smoke-only", action="store_true")
+    p.add_argument("--quick", action="store_true",
+                   help="proof-of-pipeline smoke with a tiny budget; never use for a real run id")
+    return p
+
+
+def main() -> int:
+    args = parser().parse_args()
+    os.environ.setdefault("HF_HUB_OFFLINE", "1")
+    paths = default_paths(ROOT, args.work_dir, args.data_dir, args.l1_parquet, args.base_snapshot)
+    runner = Runner(paths, args.run_id, device=args.device, quick=args.quick, workers=args.workers)
+    if args.quick and not args.run_id.startswith("quick"):
+        print("--quick needs a run id starting with 'quick' so a real run never inherits its budget")
+        return EXIT["REFUSED"]
+    from futures_foundation.orchestration.flow_cause import Refused  # noqa: E402
+    try:
+        runner.lock()
+    except Refused as refused:
+        print(json.dumps({"run_id": args.run_id, "outcome": "REFUSED", "reason": str(refused)}))
+        return EXIT["REFUSED"]
+    try:
+        if args.command == "run":
+            if not args.stage:
+                raise SystemExit("--stage is required")
+            outcome = runner.run_stage(args.stage, hooks_for(args.stage),
+                                       smoke_only=args.smoke_only, preflight_only=args.preflight_only)
+        elif args.command == "run-all":
+            outcome = run_all(runner)
+        elif args.command == "fold3":
+            outcome = fold3(runner)
+        else:
+            outcome = final(runner, args.stage)
+    except Exception as error:  # noqa: BLE001 - unattended: always leave a record
+        import traceback
+        runner.log(traceback.format_exc())
+        (runner.run_dir / "ERROR.txt").write_text(traceback.format_exc())
+        print(json.dumps({"run_id": args.run_id, "outcome": "ERROR", "reason": repr(error)}))
+        return EXIT["ERROR"]
+    finally:
+        runner.unlock()
+    print(json.dumps({"run_id": args.run_id, "outcome": outcome}))
+    return EXIT[outcome]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
