@@ -425,7 +425,14 @@ and `artifact.export_checkpoint(config_extra=...)`.
     because they are signed trade aggression by print size: the same cause channel as the kept bv/sv
     (whose delta is the gate's baseline), and the v2 footprint hypothesis. The gate is for inputs that
     can carry the move as an effect: book consumption behind the touch, snapshots, the span's price
-    range, and a price-located trade ladder. FLOW keeps the sizes too, so FLOWD vs FLOW is unaffected.
+    range, and a price-located trade ladder. FLOW keeps the sizes too, so FLOWD vs FLOW and FLOWD vs
+    DEPTH_SHUF are unaffected.
+    For the record:
+    - FLOWD's gating comparisons against SCALAR, LIN, LIN_OFI_DEPTH_P and PRICE can include this
+      +0.026, because none of them sees print sizes.
+    - The cause-vs-effect line was drawn after the pre-registered gate. That gate itself zeroed the
+      hidden 5-second buy/sell aggressor volumes (also trade aggression), as part of the depth touch
+      series.
     With the geometry zeroed, the GEOM arm is the head on Zw(t-s) and the context price (the name is
     kept from v2).
   - Other forward-view checks: `test_hidden_span_price_never_reaches_forward_inputs` (shift the
