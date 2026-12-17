@@ -1,0 +1,190 @@
+{
+  "schema": "ffm_chronos2_flow_cause_contract_v1",
+  "name": "chronos2_flow_cause_stage_c_v1",
+  "stage": "C",
+  "status": "frozen",
+  "design": "DESIGN-OPTIONS v2.1 section 3.12 + v2.2 decisions (DESIGN-REVIEW-2 C-1..C-5, S-1)",
+  "hypothesis": "The past 60 minutes of NQ order flow (12 windows of 5 minutes, each encoded by stage A's F) explain the later response along or against the built-up pressure side (d_15), beyond linear build-up (LIN-history) and beyond the scalar flow encoder (SCALAR-history). Claims say 'explains'; d_h is the response along/against the built-up pressure, never an up/down call, and m_h is always reported beside it.",
+  "self_supervised": "Targets are the series' own later price windows relative to the pressure side and magnitude, and the frozen embedding's change. No label, state or setup class enters training, selection or the pass rule.",
+  "universe": {
+    "ticker": "NQ",
+    "timeframe": "1min",
+    "session": "RTH decisions 10:30-15:30 ET",
+    "data_start": "2021-05-03",
+    "data_end": "2025-11-30"
+  },
+  "observation": {
+    "price": "frozen Mask REG of the 256 1-min bars closing at or before t",
+    "flow": "the 60 minutes before t as 12 windows of 5 minutes (raw minute channels plus each window's order-free ladder centred on its own vwap)",
+    "orientation_every_arm": "pressure side s(t) = sign of the 60-minute summed delta; its size log1p|sum delta| standardized on train",
+    "shared_price_inputs_every_arm": "log sigma_t in ticks; each window's vwap/high/low offset from the vwap of minute t-1 and each window's geometry, sigma units (flow store prices, one source)",
+    "targets_after_t_only": "close_{t+h} for h in 5, 15, 30 inside the same RTH session; Z(t+15)"
+  },
+  "parent": {
+    "tree_sha256": "de8dc18eedbb975c06847938365befa5fe0d527ec9d5ff8a96628c5ce3fe9547",
+    "adapter_sha256": "a5d31166f7cd36b3eb7f7d1242dd07d65c3eddda94d8c478e77a2e11307c1104",
+    "base_model": "autogluon/chronos-2-small",
+    "base_revision": "ddec01313e50b6bc58ebaa92ede81bc24a3d9f9a",
+    "warm_start": "stage A's F of the same fold and seed (C-2), never stage B's",
+    "retention_reference": "configs/flow_cause/retention_reference.json"
+  },
+  "features": {
+    "whiten_dim": 128,
+    "channels": "as stage A, refit on stage C's own training rows per fold"
+  },
+  "objective": {
+    "targets": [
+      "d5",
+      "d15",
+      "d30",
+      "m5",
+      "m15",
+      "m30"
+    ],
+    "quantiles": [
+      0.01,
+      0.05,
+      0.1,
+      0.2,
+      0.3,
+      0.4,
+      0.5,
+      0.6,
+      0.7,
+      0.8,
+      0.9,
+      0.95,
+      0.99
+    ],
+    "weights": {
+      "pinball": 1.0,
+      "dz": 0.5,
+      "vicreg_var": 0.1,
+      "vicreg_cov": 0.01,
+      "vicreg_std_target": 1.0
+    }
+  },
+  "model": {
+    "window_encoder": "stage A's F (new LoRA 'flow' continues training)",
+    "temporal": "causal Transformer, 2 layers, d 128, 4 heads, over 12 window tokens -> z_hist",
+    "head": "g(Z, orientation, price) + tanh(alpha) f(..., z_hist); temporary"
+  },
+  "training": {
+    "seeds": [
+      0,
+      1,
+      2
+    ],
+    "batch_size": 128,
+    "learning_rate": 0.0003,
+    "weight_decay": 0.01,
+    "max_epochs": 12,
+    "patience": 3,
+    "val_fraction": 0.1,
+    "val_rows": 6000,
+    "readout_rows": 8000,
+    "budget_hours_per_run": 1.0,
+    "steps_per_epoch_bounds": [
+      50,
+      3000
+    ],
+    "budget": "measured by stage C's own smoke (its encoder sees 12 windows per row)",
+    "lin": "LIN-history trains on the first 90% of train rows and selects on the chronological last 10% (held-out plateau); a non-converged LIN-history STOPs the fold",
+    "selection": "best validation SSL loss; native readout of d_15 from z_hist must improve over init (fail closed for FLOW-history)",
+    "readout": "ridge on standardized [price-side, z] -> the SSL target, penalty chosen from (1e-4, 1e-3, 1e-2, 1e-1, 1, 10) x n on the chronological last 20% of the fit rows, then refit on all fit rows; scored on the validation tail (selection check) and on the test block (S6); a FLOW run whose readout does not improve over its starting point (stage A's encoder after the warm start, with an untrained temporal module) STOPs the fold right after that run",
+    "backbone_mode": "the frozen Chronos backbone stays in eval mode (no dropout) while LoRA and the input modules train"
+  },
+  "splits": {
+    "purge_trading_days": 5,
+    "folds": [
+      {
+        "id": "0",
+        "fit_start": "2021-05-03",
+        "fit_end": "2021-12-31",
+        "test_start": "2022-01-01",
+        "test_end": "2022-12-31",
+        "role": "dev"
+      },
+      {
+        "id": "1",
+        "fit_start": "2021-05-03",
+        "fit_end": "2022-12-31",
+        "test_start": "2023-01-01",
+        "test_end": "2023-12-31",
+        "role": "dev"
+      },
+      {
+        "id": "2",
+        "fit_start": "2021-05-03",
+        "fit_end": "2023-12-31",
+        "test_start": "2024-01-01",
+        "test_end": "2024-12-31",
+        "role": "dev"
+      },
+      {
+        "id": "3",
+        "fit_start": "2021-05-03",
+        "fit_end": "2024-12-31",
+        "test_start": "2025-01-01",
+        "test_end": "2025-11-30",
+        "role": "confirm_once",
+        "report_split": "2025-07-14"
+      },
+      {
+        "id": "final",
+        "fit_start": "2021-05-03",
+        "fit_end": "2025-11-30",
+        "role": "final_no_evaluation"
+      }
+    ],
+    "eval_stride_minutes": 15,
+    "train_stride_minutes": 1,
+    "d30_evaluation": "rows spaced 30 minutes (effective n reported)"
+  },
+  "arms": {
+    "FLOW-history": "Z(t), orientation, price, z_hist from F(full flow) per window",
+    "SCALAR-history": "as FLOW-history with F without ladders and print sizes",
+    "LIN-history": "linear quantile regression per target: Z(t), orientation, price, per-window log1p sum bv and sv (12 x 2), raw cumulative delta, sign*sqrt|delta|, delta/N_slot, log1p cumulative volume and N_slot, sigma ticks",
+    "PRICE-history": "Z(t), orientation, price and a same-size temporal module over per-window price summaries (range, net move, close location); trained from scratch; not price-only because it gets the orientation",
+    "PROXY-history": "as FLOW-history with every window's flow built from its OHLCV, buy/sell split by close location",
+    "SHUF-history": "as FLOW-history with session-deranged flow (same weekday, same block); price inputs stay real",
+    "ORACLE-history": "Z(t), orientation, price and the next 15 bars' OHLCV (dZ_15 ceiling only)"
+  },
+  "evaluation": {
+    "alpha_one_sided": 0.05,
+    "bootstrap_draws": 2000,
+    "sesoi": {
+      "LIN-history": 0.02,
+      "SCALAR-history": 0.01
+    },
+    "power_min": 0.8,
+    "positive_control_spearman": 0.9,
+    "positive_control": "C-1: FLOW-history's predicted median m_15 rises across quintiles of recent 15-minute volume vs N_slot and of recent 15-minute range vs sigma (fit-fold cutpoints); Spearman >= 0.9 for both",
+    "location_only": "C-3: explained variance of realized d_15 by the predicted median and its squared-error skill, FLOW-history vs SCALAR-history and vs LIN-history; reported beside pinball",
+    "collapse": {
+      "effective_rank_min": 16,
+      "std_min": 0.1,
+      "std_frac": 0.9
+    },
+    "holm_family": [
+      "S1_d5_vs_LIN",
+      "S2_d30_vs_LIN",
+      "S3_d15_vs_PRICE",
+      "S4_d15_vs_PROXY",
+      "S5_d15_vs_SHUF",
+      "S6_m15_vs_LIN",
+      "S7_dz15_vs_SCALAR"
+    ]
+  },
+  "decision": {
+    "fold_pass": "positive control ok; no z_hist collapse; FLOW-history native readout improved; d_15 FLOW-history over LIN-history and over SCALAR-history with lower bound > 0 and every seed positive; readout of d_15 from frozen z_hist FLOW over SCALAR lower bound > 0",
+    "inconclusive": "as stage A: stops the stage, never a pass",
+    "stage": "PASS only if folds 0, 1 and 2 all PASS",
+    "runs_only_if": "stage A passed folds 0-2 in the same run id",
+    "early_stop": "a FLOW-history run whose readout did not improve STOPs the fold right after that run; a non-converged LIN-history STOPs the fold right after it"
+  },
+  "reports_after_decision": [
+    "build-up slice grid (realized outcomes; gates nothing)",
+    "pressure quintiles in flat-history windows (C-1 result)"
+  ]
+}

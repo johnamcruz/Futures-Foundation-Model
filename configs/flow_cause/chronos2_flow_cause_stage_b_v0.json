@@ -1,0 +1,24 @@
+{
+  "schema": "ffm_chronos2_flow_cause_contract_v1",
+  "name": "chronos2_flow_cause_stage_b_v0",
+  "stage": "B",
+  "status": "design_pending",
+  "design": "DESIGN-OPTIONS v2.1 section 3.11; not buildable as specified (DESIGN-REVIEW-2 B-1, B-2)",
+  "hypothesis": "Pending redesign: an anchor that shares nothing with the candidate except through the response, with the negative supply shown on fit data before any training.",
+  "self_supervised": "Positives are the same window's synchronized flow and price, from the data alone; no outcome threshold chooses a negative.",
+  "universe": {"ticker": "NQ"},
+  "observation": {},
+  "objective": {"loss": "stage A loss + 0.5 x InfoNCE over K matched negatives", "temperature": 0.1, "projection_dim": 64},
+  "training": {},
+  "splits": {},
+  "arms": {},
+  "evaluation": {},
+  "decision": {"status": "refused until a redesigned contract is frozen"},
+  "redesign_notes": {
+    "B-1": "the specified matches (geom +-2 ticks, delta sign and deciles, Z cosine top 1%, LIN prediction) leave ~0.02-0.09 negatives per anchor before the LIN filter; K = 8 cannot be supplied",
+    "B-2": "anchor and candidate share exact geometry and volume; matching to +-2 ticks / deciles leaves the shortcut",
+    "B-3": "PROXY-B check: upper 95% bound below 1/9 plus a declared margin; PROXY-B must first train on an unmatched task it can solve; run it on the validation tail before any test block",
+    "B-4": "A-cont must train with the same masked-context passes and no contrastive loss, or not be reported on retrieval",
+    "fold3": "after fold 3 is used by stages A and C, stage B has no untouched fold; it needs new L1 after 2025-11"
+  }
+}
