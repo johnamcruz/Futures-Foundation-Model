@@ -1,4 +1,4 @@
-"""Probe Atlas for flow-cause checkpoints: paired NQ flow probes plus the non-flow retention check.
+"""Probe Atlas for flow-cause checkpoints: the NQ order-flow atlas plus the 9x4 retention check.
 
 Evaluation only. The atlas's probe labels are built here, after a checkpoint exists, and never
 feed training, checkpoint selection or a fold decision. This module lives outside the hashed
@@ -12,7 +12,13 @@ Two sections, never pooled (a 2560-d price row and a 256-d ``z_joint`` row canno
    the flow checkpoint directory (its top-level adapter is a byte copy of the Mask adapter) and
    once through the Mask checkpoint directory, each embedded independently. Every non-NQ row
    must be bit-identical. NQ rows are reported too; on the OHLCV path they are also the Mask's.
-2. Paired NQ flow probes. One fixed row set: atlas corpus rows on the four NQ streams whose
+   This is a loader/determinism check at float16: the atlas exposes only the top-level adapter,
+   so ``flow/`` cannot reach either run. It runs the stock 9x4 atlas (2025 eval rows included),
+   which reads OHLCV only; no flow input is read for 2025.
+2. The NQ order-flow atlas: its own NQ-only atlas run, never mixed into the 9x4 aggregate or its
+   worst-stream numbers. Corpus: the four NQ streams (every NQ timeframe maps onto the 1-min flow
+   windows), rows whose pivot closes between 2021-05-03 and 2025-11-30 (where flow exists). One
+   fixed row set: atlas corpus rows on the four NQ streams whose
    decision close (pivot bar open + timeframe, UTC ms) is a decision boundary of the stage's
    flow grid on a session the flow encoder embeds. For those exact rows the Mask arm is the
    atlas's own window embedding through the Mask directory, and the flow arms are ``z_joint``
@@ -20,10 +26,24 @@ Two sections, never pooled (a 2560-d price row and a 256-d ``z_joint`` row canno
    masks come from the atlas's own probe table, computed once; every arm is fitted by the
    atlas's own ``_fit_probe`` (solver, seed, subsample, thresholds unchanged).
 
+Rows whose flow is missing or masked (roll mismatch, L1 gap or parity, RTH clock, incomplete
+minutes) are dropped for every arm identically and counted per stream.
+
 Windows: probes fit on rows closing in [2021-05-03, 2024-01-01) (flow starts 2021-05-03; the
-atlas fit end) and are scored on [2024-01-01, 2025-01-01): the dev-fold-2 test year, already a
-development surface. 2025 is fold 3's one-shot window and is never read through a flow
-checkpoint here; a checkpoint whose fit window reaches 2024 (fold 3, final) is refused.
+atlas fit end). Scored by default on [2024-01-01, 2025-01-01): the dev-fold-2 test year, already
+a development surface. Scoring through 2025-11-30 reads fold 3's one-shot window through a flow
+checkpoint and needs an explicit acknowledgement (``--eval-through-2025-11``); a checkpoint whose
+fit window reaches its eval rows (fold 3, final) is refused. ``run`` on a checkpoint inside a
+run directory waits for that stage's development outcome (no atlas number before the decisions).
+
+Flow probes (NQ order-flow atlas only, reported separately as "flow probes"): generic, causal
+probes in the atlas's retention/prediction style built from the flow at each row's boundary t
+(minutes that closed by t): retention of the recent signed delta (upper and lower tercile),
+aggressive volume against its time-of-day normal, large-print presence and one-sidedness of the
+last five minutes; prediction, magnitude only, of a large forward move (the atlas's
+|forward_return|) after high effort and after an effort/result mismatch (high effort, small
+range). Every threshold and normal comes from the fit rows only. The Mask arm has no flow input,
+so its score on the flow-retention probes is the reference floor, not a finding.
 
 Statistics: the atlas's AUC, per-stream AUC and worst-stream AUC per arm and control. New here
 (the atlas has no SE): the paired lift (arm AUC - Mask AUC, or real - control on the same arm)
@@ -33,8 +53,13 @@ Controls: ``real`` / ``shuffle`` / ``random`` with the atlas's rules. The Mask a
 the atlas's own OHLCV-window control. A flow arm's control corrupts only the flow inputs (minute
 tokens and ladders) with the same key-derived seed rule: ``shuffle`` permutes the minute order
 per row, keeping each minute's token and ladder together (order-free aggregate ladders kept);
-``random`` replaces them with standard normals. The price side of ``z_joint`` stays real, so a
-flow arm's gain over its controls is the flow's contribution.
+``random`` replaces them with standard normals. Stage C rows hold 12 five-minute windows:
+``shuffle`` also permutes the window order per row (minutes within each window and the windows
+themselves; ``orient``, the 60-minute summed pressure, is order-invariant and kept), and
+``random`` also replaces ``orient``. The price side of ``z_joint`` (and stage A's shared
+vwap/high/low inputs) stays real, so a flow arm's gain over its controls is the flow's.
+``z_price`` (the encoder's own 1-min Mask embedding at t) is reported beside the atlas-window
+Mask arm as a matched 1-min baseline; NQ@1min is the headline stream.
 """
 from __future__ import annotations
 
@@ -51,7 +76,14 @@ FLOW_TICKER = "NQ"
 CONTROLS = ("real", "shuffle", "random")
 PAIRED_FIT_WINDOW = ("2021-05-03", "2024-01-01")
 PAIRED_EVAL_WINDOW = ("2024-01-01", "2025-01-01")
+FLOW_EVAL_WINDOW_THROUGH_2025_11 = ("2024-01-01", "2025-12-01")
+FLOW_DATES = ("2021-05-03", "2025-11-30")
 FOLD3_START = "2025-01-01"
+HEADLINE_STREAM = "NQ@1min"
+DEGENERATE_POS_RATE = 0.05
+FLOW_WINDOW, FLOW_RECENT = 15, 5               # minutes closed by t
+LARGE_PRINT_MIN = 50                           # contracts: SIZE_FINE_EDGES bins from 50 up
+TOD_BUCKET_MINUTES = 30
 REPORT_SCHEMA = "ffm_chronos2_flow_cause_atlas_v1"
 ADAPTER_FILES = ("adapter_config.json", "adapter_model.safetensors")
 RETENTION_PROBES = ("ret_vol_regime", "ret_squeeze", "ret_vol_surge", "ret_day_position", "ret_ny_session")
@@ -74,10 +106,18 @@ def parse_sources(text: str | None, stage: str) -> tuple[str, ...]:
     return chosen
 
 
-def probe_role(name: str) -> str:
-    """Coordinator rule: direction probes are reported but are not a success criterion."""
+def probe_role(name: str, pos_rate: float | None = None) -> str:
+    """Coordinator rule: direction probes are reported but are not a success criterion.
+
+    A probe whose positive rate on this subset is within 5% of 0 or 1 (e.g. the session probe on
+    RTH-only rows) is reported, not measured.
+    """
+    if name.startswith("flow_"):
+        return "flow_probe"
     if "direction" in name:
         return "direction_not_success"
+    if pos_rate is not None and not DEGENERATE_POS_RATE <= pos_rate <= 1 - DEGENERATE_POS_RATE:
+        return "reported_near_degenerate"
     if name in RETENTION_PROBES or name.startswith(MEASURED_PREFIXES):
         return "measured"
     return "reported"
@@ -143,6 +183,17 @@ def corrupt_flow_batch(batch: dict, control: str, keys: list[str]) -> dict:
         raise ValueError("flow batch does not divide into its rows")
     per = len(tok) // len(keys)
     width = tok.shape[1]
+    if per > 1 and control == "shuffle":           # stage C: permute each row's window order too
+        for r, key in enumerate(keys):
+            order = np.random.default_rng(_seed(f"{key}|windows", control)).permutation(per)
+            block = slice(r * per, (r + 1) * per)
+            tok[block], lad[block] = tok[block][order], lad[block][order]
+    if "orient" in batch and control == "random":   # flow-derived pressure side and size
+        orient = np.array(batch["orient"], copy=True)
+        for r, key in enumerate(keys):
+            orient[r] = np.random.default_rng(_seed(f"{key}|orient", control)).standard_normal(
+                orient.shape[1:]).astype(orient.dtype)
+        out["orient"] = orient
     for i in range(len(tok)):
         rng = np.random.default_rng(_seed(f"{keys[i // per]}|{i % per}", control))
         if control == "shuffle":
@@ -187,9 +238,9 @@ def controlled_encoder_class():
                 self._memo = (day, super()._price_embeddings(bars, day))
             return self._memo[1]
 
-        def _embed_built(self, day, *args, **kwargs):
-            self._day = day
-            return super()._embed_built(day, *args, **kwargs)
+        def _embed_built(self, day, built, grid0, *args, **kwargs):
+            self._day, self._built, self._grid0 = day, built, grid0      # flow state for the flow probes
+            return super()._embed_built(day, built, grid0, *args, **kwargs)
 
         def _rows_a(self, *args):
             builder, rows = super()._rows_a(*args)
@@ -313,36 +364,47 @@ def paired_lift(y, p_a, p_b, days, *, draws: int = 2000, seed: int = 0, alpha: f
         diffs.append(weighted_auc(y, p_a, w) - weighted_auc(y, p_b, w))
     diffs = np.concatenate(diffs)
     diffs = diffs[np.isfinite(diffs)]
+    if len(diffs) < 2:
+        raise ValueError("bootstrap produced no finite AUC differences (one class on every draw)")
     return {"lift": round(point, 6), "se": round(float(diffs.std(ddof=1)), 6),
             "lower": round(float(np.quantile(diffs, alpha)), 6), "upper": round(float(np.quantile(diffs, 1 - alpha)), 6),
             "n_rows": int(len(y)), "n_days": n_days, "draws": int(len(diffs))}
 
 
-def verdict(probes: dict, arm: str) -> dict:
-    """Report-only reading of the coordinator's rule for one flow arm (gates nothing)."""
+def verdict(probes: dict, arm: str, stream: str | None = None) -> dict:
+    """Report-only reading of the coordinator's rule for one flow arm (gates nothing).
+
+    Pooled (``stream`` None): pooled AUC >= Mask and the NQ worst-stream AUC no lower than Mask's
+    beyond the paired SE on Mask's worst stream (a missing SE counts as 0). Per stream: that
+    stream's paired lift >= 0. A claimed improvement needs the one-sided 5% lower bound > 0 over
+    Mask and over the arm's own shuffle and random controls (pooled or on that stream).
+    """
     measured = {name: p for name, p in probes.items() if p["role"] == "measured" and arm in p["vs_mask"]}
+    if stream is not None:
+        measured = {n: p for n, p in measured.items() if stream in p["per_stream_lift"].get(arm, {})}
     regressions, improves = [], []
     for name, p in measured.items():
-        lift = p["vs_mask"][arm]
-        worst_delta = p["arms"][arm]["worst_stream_auc"] - p["arms"]["mask"]["worst_stream_auc"] \
-            if p["arms"][arm].get("worst_stream_auc") is not None and p["arms"]["mask"].get("worst_stream_auc") is not None \
-            else None
-        if lift["lift"] < 0 or (worst_delta is not None and worst_delta < -p["worst_stream_se"][arm]):
-            regressions.append({"probe": name, "lift": lift["lift"], "worst_stream_delta": worst_delta,
-                                "worst_stream_se": p["worst_stream_se"][arm]})
-        controls = p["vs_controls"].get(arm, {})
+        if stream is None:
+            lift, controls = p["vs_mask"][arm], p["vs_controls"].get(arm, {})
+            mine, base = p["arms"][arm].get("worst_stream_auc"), p["arms"]["mask"].get("worst_stream_auc")
+            worst_delta = None if mine is None or base is None else round(mine - base, 4)
+            se = p["worst_stream_se"].get(arm) or 0.0
+            worse = lift["lift"] < 0 or (worst_delta is not None and worst_delta < -se)
+            detail = {"worst_stream_delta": worst_delta, "worst_stream_se": se}
+        else:
+            lift = p["per_stream_lift"][arm][stream]
+            controls = p["per_stream_controls"].get(arm, {}).get(stream, {})
+            worse, detail = lift["lift"] < 0, {}
+        if worse:
+            regressions.append({"probe": name, "lift": lift["lift"], "se": lift["se"], **detail})
         if lift["lower"] > 0 and all(controls.get(c, {}).get("lower", -1) > 0 for c in ("shuffle", "random")):
             improves.append(name)
     return {
-        "arm": arm, "measured_probes": sorted(measured),
+        "arm": arm, "stream": stream or "pooled NQ", "measured_probes": sorted(measured),
         "not_worse_than_mask": not regressions and bool(measured), "regressions": regressions,
         "improves": sorted(improves),
-        "rule": "measured probes only: pooled AUC >= Mask and worst-stream AUC no lower than Mask's beyond the "
-                "paired SE on Mask's worst stream; a claimed improvement needs the one-sided 5% lower bound > 0 "
-                "over Mask AND over the same arm's shuffle and random controls. Direction probes are reported, "
-                "not a success criterion. Report-only: gates nothing.",
+        "rule": "measured probes only; direction probes are reported, not a success criterion; report-only",
     }
-
 
 # ----------------------------------------------------------------------------------- retention
 def compare_retention(candidate: np.ndarray, mask: np.ndarray, streams: np.ndarray) -> dict:
@@ -355,12 +417,19 @@ def compare_retention(candidate: np.ndarray, mask: np.ndarray, streams: np.ndarr
     equal = (flat_c == flat_m).all(1)
     flow = np.asarray([s.split("@")[0] == FLOW_TICKER for s in streams])
     return {
-        "non_flow_bit_identical": bool(equal[~flow].all()),
+        "non_flow_bit_identical": bool((~flow).any() and equal[~flow].all()),
         "flow_streams_bit_identical": bool(equal[flow].all()),
         "non_flow_rows": int((~flow).sum()), "flow_stream_rows": int(flow.sum()),
         "differing_streams": sorted(set(streams[~flow & ~equal])),
         "differing_flow_streams": sorted(set(streams[flow & ~equal])),
     }
+
+
+def check_cache_pool(identity_path: Path, pool_sha256: str) -> None:
+    """Bind an atlas embedding cache to the pool whose stream labels are compared."""
+    identity = json.loads(Path(identity_path).read_text())
+    if identity.get("pool_sha256") != pool_sha256:
+        raise ValueError(f"atlas cache {identity_path} was built on a different pool")
 
 
 def retention_plan(flow_checkpoint: Path, mask_checkpoint: Path, *, controls=CONTROLS) -> list[dict]:
@@ -385,10 +454,10 @@ def adapter_byte_identity(flow_checkpoint: Path, mask_checkpoint: Path) -> dict:
 
 
 # ------------------------------------------------------------------------- windows and folds
-def check_fit_window(report: dict, eval_window: tuple[str, str]) -> None:
-    """Refuse a checkpoint whose fit reaches the paired eval rows, and any read of fold 3's window."""
-    if eval_window[1] > FOLD3_START:
-        raise ValueError("the paired eval window may not reach fold 3's one-shot window (2025)")
+def check_fit_window(report: dict, eval_window: tuple[str, str], *, fold3_acknowledged: bool = False) -> None:
+    """Refuse a checkpoint whose fit reaches the eval rows, and an unacknowledged read of fold 3's window."""
+    if eval_window[1] > FOLD3_START and not fold3_acknowledged:
+        raise ValueError("the eval window reaches fold 3's one-shot window (2025); pass the explicit acknowledgement")
     info = (report.get("flow") or {}).get("fold_info") or {}
     last = [info[k] for k in ("train_last", "validation_last") if info.get(k)]
     if not last:
@@ -432,6 +501,21 @@ def run_locked(run_dir: Path) -> bool:
     return True
 
 
+def require_dev_outcome(checkpoint: Path, stage: str) -> str | None:
+    """A checkpoint inside ``<work>/runs/<id>/stage_X/fold_k/checkpoints/`` is scored only after the
+    stage's development outcome exists and the run has stopped. Outside a run directory: None."""
+    parents = Path(checkpoint).resolve().parents
+    run_dir = parents[3] if len(parents) > 3 else parents[-1]
+    state_path = run_dir / "state.json"
+    if not state_path.is_file():
+        return None
+    outcome = dev_folds_finished(json.loads(state_path.read_text()), stage)
+    if outcome is None or run_locked(run_dir):
+        raise ValueError(f"stage {stage} of {run_dir.name} has no development outcome yet (or is running); "
+                         "the atlas runs after the fold decisions")
+    return outcome
+
+
 def dev_checkpoints(run_dir: Path, stage: str) -> list[tuple[Path, Path]]:
     out = []
     for fold in ("0", "1", "2"):
@@ -445,6 +529,8 @@ def dev_checkpoints(run_dir: Path, stage: str) -> list[tuple[Path, Path]]:
 
 # --------------------------------------------------------------------------------- NQ pool
 def build_nq_pool(atlas, stage: str, *, fit_window=PAIRED_FIT_WINDOW, eval_window=PAIRED_EVAL_WINDOW):
+    if fit_window[0] < FLOW_DATES[0] or eval_window[1] > FLOW_EVAL_WINDOW_THROUGH_2025_11[1]:
+        raise ValueError(f"the NQ order-flow atlas is restricted to flow dates {FLOW_DATES}")
     """The atlas's NQ pool restricted to the stage's flow grid, with the atlas's sampler and caps."""
     import pandas as pd
     if pd.Timestamp(fit_window[1], tz="UTC") != atlas.FIT_END:
@@ -496,6 +582,24 @@ def build_nq_pool(atlas, stage: str, *, fit_window=PAIRED_FIT_WINDOW, eval_windo
     return bars_by_stream, keys, {k: np.asarray(v) for k, v in rows.items()}, np.asarray(close_all, np.int64), counts
 
 
+def subset_description(stage: str, counts: dict, kept: dict, skipped_days: list, eval_window) -> dict:
+    """The NQ order-flow atlas subset, stated in every report."""
+    dropped = {s: {"fit": counts[s]["fit"] - kept.get(s, {}).get("fit", 0),
+                   "eval": counts[s]["eval"] - kept.get(s, {}).get("eval", 0)} for s in counts}
+    kinds: dict = {}
+    for item in skipped_days:
+        kinds[item.get("kind", "error")] = kinds.get(item.get("kind", "error"), 0) + 1
+    return {
+        "streams": sorted(counts), "timeframes": sorted({s.split("@")[1] for s in counts}, key=lambda t: int(t[:-3])),
+        "excluded_timeframes": [], "flow_dates": list(FLOW_DATES),
+        "decision_grid_et": "09:35-16:00" if stage == "A" else "10:30-15:30",
+        "fit_window": list(PAIRED_FIT_WINDOW), "eval_window": list(eval_window),
+        "rows_sampled": counts, "rows_with_flow": kept, "rows_dropped_no_flow": dropped,
+        "rows_dropped_total": int(sum(v["fit"] + v["eval"] for v in dropped.values())),
+        "skipped_days": len(skipped_days), "skipped_day_kinds": kinds,
+    }
+
+
 def subset_pool(keys, fields, close_ms, keep: np.ndarray):
     keep = np.asarray(keep, bool)
     return ([k for k, m in zip(keys, keep) if m], {k: v[keep] for k, v in fields.items()}, close_ms[keep])
@@ -503,23 +607,35 @@ def subset_pool(keys, fields, close_ms, keep: np.ndarray):
 
 # ------------------------------------------------------------------------------ flow embedding
 def embed_flow_rows(encoder, close_ms: np.ndarray, sources: tuple[str, ...], *, controls, embed_day_kwargs: dict,
-                    log=print) -> dict:
-    """Flow embeddings at each atlas close for every control; unmatched rows stay NaN."""
+                    log=print, max_error_share: float = 0.05) -> dict:
+    """Flow embeddings at each atlas close for every control; unmatched rows stay NaN.
+
+    A masked session (``SessionMasked``) or a day without flow files drops its rows; any other
+    error drops the day too but is counted, and more than ``max_error_share`` of days failing
+    that way raises (a systematic fault must not silently shrink the row set).
+    """
     from .flow_cause.inference import SessionMasked
     days = et_days(close_ms)
+    unique_days = sorted(set(days))
     out = {c: {s: None for s in sources} for c in controls}
     matched = {c: np.zeros(len(close_ms), bool) for c in controls}
     z_price = None
-    skipped = []
-    for k, day in enumerate(sorted(set(days))):
+    flow_state: dict = {}
+    skipped, errors = [], 0
+    for k, day in enumerate(unique_days):
         idx = np.flatnonzero(days == day)
         for control in controls:
             encoder.control = control
             try:
                 result = encoder.embed_day(day, **embed_day_kwargs)
-            except (SessionMasked, OSError, RuntimeError, ValueError) as error:
+            except (SessionMasked, FileNotFoundError) as error:
                 if control == controls[0]:
-                    skipped.append({"day": day, "reason": repr(error)[:300]})
+                    skipped.append({"day": day, "kind": type(error).__name__, "reason": repr(error)[:300]})
+                break
+            except (OSError, RuntimeError, ValueError) as error:
+                if control == controls[0]:
+                    errors += 1
+                    skipped.append({"day": day, "kind": "error", "reason": repr(error)[:300]})
                 break
             hit = join_rows(close_ms[idx], result["timestamps_ms"])
             ok = hit >= 0
@@ -528,23 +644,108 @@ def embed_flow_rows(encoder, close_ms: np.ndarray, sources: tuple[str, ...], *, 
                 if out[control][source] is None:
                     out[control][source] = np.full((len(close_ms), block.shape[1]), np.nan, np.float32)
                 out[control][source][idx[ok]] = block[hit[ok]]
+            if control == "real" and getattr(encoder, "_built", None) is not None:
+                state = flow_state_at(encoder._built, encoder._grid0, close_ms[idx[ok]])
+                for key, values in state.items():
+                    flow_state.setdefault(key, np.full(len(close_ms), np.nan))[idx[ok]] = values
             if control == "real":
                 if z_price is None:
                     z_price = np.full((len(close_ms), result["z_price"].shape[1]), np.nan, np.float32)
                 z_price[idx[ok]] = result["z_price"][hit[ok]]
             matched[control][idx[ok]] = True
         if k % 25 == 0:
-            log(f"[flow-atlas] embedded {k + 1}/{len(set(days))} days")
+            log(f"[flow-atlas] embedded {k + 1}/{len(unique_days)} days")
+    if errors > max_error_share * max(len(unique_days), 1):
+        raise RuntimeError(f"{errors} of {len(unique_days)} days failed with errors other than a masked session")
     first = matched[controls[0]]
     if any(not np.array_equal(matched[c], first) for c in controls):
         raise RuntimeError("controls changed which rows have a flow embedding")
-    return {"embeddings": out, "matched": first, "z_price": z_price, "skipped_days": skipped}
+    if not first.any() or any(out[c][s] is None for c in controls for s in sources):
+        raise RuntimeError("no atlas row has a flow embedding")
+    return {"embeddings": out, "matched": first, "z_price": z_price, "skipped_days": skipped,
+            "flow_state": flow_state}
 
+
+# --------------------------------------------------------------------------------- flow probes
+def flow_state_at(built: dict, grid0: int, t_ms: np.ndarray) -> dict:
+    """Flow state from the minutes that closed by each boundary t (grid minute m opens at grid0 + 60 s m)."""
+    from .flow_cause.features import SC, SIZE_FINE_EDGES
+    t = (np.asarray(t_ms, np.int64) - int(grid0)) // 60_000
+    scal, sizes = np.asarray(built["scal"], float), np.asarray(built["sizes"], float)
+    present, csv = np.asarray(built["present"], bool), np.asarray(built["csv"], float)
+    large = np.asarray(SIZE_FINE_EDGES) >= LARGE_PRINT_MIN
+    out = {k: np.full(len(t), np.nan) for k in ("delta", "volume", "one_sided", "large_prints", "range")}
+    for i, end in enumerate(t):
+        if end < FLOW_WINDOW or end > len(scal):
+            continue
+        w, r = slice(end - FLOW_WINDOW, end), slice(end - FLOW_RECENT, end)
+        if not present[w].all():
+            continue
+        bv, sv = scal[w, SC["bv"]], scal[w, SC["sv"]]
+        total = bv.sum() + sv.sum()
+        recent = scal[r, SC["bv"]].sum() + scal[r, SC["sv"]].sum()
+        out["delta"][i] = (bv.sum() - sv.sum()) / total if total > 0 else np.nan
+        out["volume"][i] = total
+        out["one_sided"][i] = abs(scal[r, SC["bv"]].sum() - scal[r, SC["sv"]].sum()) / recent if recent > 0 else np.nan
+        out["large_prints"][i] = sizes[w][:, :, large].sum()
+        out["range"][i] = np.nanmax(csv[w, 1]) - np.nanmin(csv[w, 2])
+    return out
+
+
+def _tod_normal(values, bucket, fit):
+    """Each row's value over the fit-row median of its time-of-day bucket (fit rows only)."""
+    out = np.full(len(values), np.nan)
+    for b in np.unique(bucket):
+        sel = fit & (bucket == b) & np.isfinite(values)
+        if sel.sum() >= 20:
+            med = np.median(values[sel])
+            if med > 0:
+                rows = bucket == b
+                out[rows] = values[rows] / med
+    return out
+
+
+def flow_probe_table(state: dict, forward_return: np.ndarray, close_ms: np.ndarray, train: np.ndarray,
+                     evaluate: np.ndarray) -> list[dict]:
+    """The flow probes in the atlas's probe format; thresholds and normals from the fit rows only."""
+    import pandas as pd
+    fit = np.asarray(train, bool)
+    et = pd.DatetimeIndex(pd.to_datetime(np.asarray(close_ms, np.int64), unit="ms", utc=True)).tz_convert(
+        "America/New_York")
+    bucket = (et.hour.to_numpy() * 60 + et.minute.to_numpy()) // TOD_BUCKET_MINUTES
+    effort = _tod_normal(state["volume"], bucket, fit)
+    result = _tod_normal(state["range"], bucket, fit)
+    move = np.abs(np.asarray(forward_return, float))
+
+    def q(values, level, rows=None):
+        sel = fit & np.isfinite(values) & (rows if rows is not None else True)
+        return float(np.quantile(values[sel], level)) if sel.any() else np.nan
+
+    fin = np.isfinite
+    high_effort = fin(effort) & (effort >= q(effort, 2 / 3))
+    mismatch = high_effort & fin(result) & (result <= q(result, 1 / 3, high_effort))
+    common = fin(move)
+    table = [
+        ("flow_ret_delta_upper_tercile", "flow_retention", state["delta"] >= q(state["delta"], 2 / 3), fin(state["delta"])),
+        ("flow_ret_delta_lower_tercile", "flow_retention", state["delta"] <= q(state["delta"], 1 / 3), fin(state["delta"])),
+        ("flow_ret_aggressive_volume", "flow_retention", effort >= q(effort, 2 / 3), fin(effort)),
+        ("flow_ret_large_print", "flow_retention", state["large_prints"] > 0, fin(state["large_prints"])),
+        ("flow_ret_one_sided", "flow_retention", state["one_sided"] >= q(state["one_sided"], 2 / 3), fin(state["one_sided"])),
+        ("flow_pred_move_after_effort", "flow_prediction", move > q(move, 0.5, high_effort), common & high_effort),
+        ("flow_pred_move_after_effort_result_mismatch", "flow_prediction", move > q(move, 0.5, common),
+         common & mismatch),
+    ]
+    return [{"name": n, "family": f, "labels": np.nan_to_num(np.asarray(lab, float)) > 0, "valid": np.asarray(v, bool),
+             "train": fit, "evaluate": np.asarray(evaluate, bool)} for n, f, lab, v in table]
 
 # ----------------------------------------------------------------------------- paired probes
 def paired_probes(atlas, probes, train, evaluate, arms: dict, streams, days, *, draws: int = 2000) -> dict:
-    """``arms[arm][control]`` -> embedding matrix on the identical pool rows. ``mask`` is the baseline."""
-    flow_arms = [a for a in arms if a != "mask"]
+    """``arms[arm][control]`` -> embedding matrix on the identical pool rows. ``mask`` is the baseline.
+
+    Every non-mask arm (the flow sources and the ``z_price`` 1-min baseline) gets its paired lift
+    over Mask pooled and per stream, and real-minus-control lifts pooled and per stream.
+    """
+    others = [a for a in arms if a != "mask"]
     report = {}
     for probe in probes:
         fitted = {arm: {c: fit_probe(atlas, probe, train, evaluate, emb, streams) for c, emb in by_c.items()}
@@ -556,34 +757,41 @@ def paired_probes(atlas, probes, train, evaluate, arms: dict, streams, days, *, 
         base = fitted["mask"]["real"]
         y, rows = base["y"], base["rows"]
         row_days, row_streams = np.asarray(days)[rows], np.asarray(streams)[rows]
-        entry = {"role": probe_role(probe["name"]), "family": probe["family"], "n_eval": int(len(rows)),
-                 "pos_rate": base["atlas"]["pos_rate"],
+        per_stream_rows = {s: row_streams == s for s in sorted(set(row_streams))}
+        per_stream_rows = {s: m for s, m in per_stream_rows.items() if m.sum() >= 100 and 0 < y[m].mean() < 1}
+        entry = {"role": probe_role(probe["name"], base["atlas"]["pos_rate"]), "family": probe["family"],
+                 "n_eval": int(len(rows)), "pos_rate": base["atlas"]["pos_rate"],
                  "arms": {arm: fitted[arm]["real"]["atlas"] for arm in arms},
                  "controls": {arm: {c: fitted[arm][c]["atlas"] for c in fitted[arm] if c != "real"} for arm in arms},
-                 "vs_mask": {}, "vs_controls": {}, "worst_stream_se": {}, "per_stream_lift": {}}
+                 "vs_mask": {}, "vs_controls": {}, "per_stream_controls": {}, "worst_stream_se": {},
+                 "per_stream_lift": {}}
         worst = base["atlas"].get("per_stream_auc") or {}
         worst_stream = min(worst, key=worst.get) if worst else None
         for arm in arms:
             real = fitted[arm]["real"]
             if not np.array_equal(real["rows"], rows):
                 raise RuntimeError(f"{probe['name']}: arm {arm} scored different rows")
+            ctrl = [c for c in fitted[arm] if c != "real"]
             entry["vs_controls"][arm] = {c: paired_lift(y, real["prob"], fitted[arm][c]["prob"], row_days, draws=draws)
-                                         for c in fitted[arm] if c != "real"}
+                                         for c in ctrl}
+            entry["per_stream_controls"][arm] = {
+                s: {c: paired_lift(y[m], real["prob"][m], fitted[arm][c]["prob"][m], row_days[m], draws=draws)
+                    for c in ctrl} for s, m in per_stream_rows.items()}
             if arm == "mask":
                 continue
             entry["vs_mask"][arm] = paired_lift(y, real["prob"], base["prob"], row_days, draws=draws)
-            per = {}
-            for stream in sorted(set(row_streams)):
-                sel = row_streams == stream
-                if sel.sum() >= 100 and 0 < y[sel].mean() < 1:
-                    per[stream] = paired_lift(y[sel], real["prob"][sel], base["prob"][sel], row_days[sel], draws=draws)
+            per = {s: paired_lift(y[m], real["prob"][m], base["prob"][m], row_days[m], draws=draws)
+                   for s, m in per_stream_rows.items()}
             entry["per_stream_lift"][arm] = per
-            entry["worst_stream_se"][arm] = (per.get(worst_stream) or {}).get("se", 0.0)
+            entry["worst_stream_se"][arm] = (per.get(worst_stream) or {}).get("se")
         entry["worst_stream_mask"] = worst_stream
         report[probe["name"]] = entry
-    return {"probes": report, "verdicts": {arm: verdict({k: v for k, v in report.items() if "skipped" not in v}, arm)
-                                           for arm in flow_arms}}
-
+    scored = {k: v for k, v in report.items() if "skipped" not in v}
+    stream_names = sorted(set(np.asarray(streams)))
+    return {"probes": report,
+            "verdicts": {arm: {"pooled": verdict(scored, arm),
+                               **{s: verdict(scored, arm, s) for s in stream_names}} for arm in others},
+            "headline_stream": HEADLINE_STREAM}
 
 def write_json(path: Path, payload: dict) -> None:
     path = Path(path)
@@ -600,29 +808,42 @@ def _default(o):
 
 
 def markdown(report: dict) -> str:
+    nq = report["nq_order_flow_atlas"]
     lines = [f"# Flow-cause Probe Atlas: {report['checkpoint']['name']}", "",
              f"Stage {report['stage']}; written {report['written']}. Report-only: gates nothing.", "",
-             "## Retention (non-flow streams)", ""]
+             "## 9x4 atlas: retention check (separate run)", ""]
     for control, check in (report.get("retention") or {}).get("per_control", {}).items():
         lines.append(f"- {control}: non-NQ bit-identical to Mask = {check['non_flow_bit_identical']} "
                      f"({check['non_flow_rows']} rows); NQ rows identical = {check['flow_streams_bit_identical']}")
-    lines += ["", "## Paired NQ probes (same rows; lift = arm AUC - Mask AUC; SE day-block bootstrap)", "",
-              "| probe | role | n | Mask | " + " | ".join(f"{a} | lift (SE)" for a in report["sources"]) + " |",
-              "|---|---|---|---|" + "---|---|" * len(report["sources"])]
-    for name, p in report["paired"]["probes"].items():
+    lines += ["", "## NQ order-flow atlas (its own NQ-only run; not part of the 9x4 aggregate)", "",
+              f"Subset: {json.dumps(nq['subset'], sort_keys=True)}", "",
+              "Lift = arm AUC - Mask AUC on identical rows; SE = day-block bootstrap.", "",
+              "| probe | role | n | Mask | " + " | ".join(f"{a} | lift (SE)" for a in nq["arms"]) + " |",
+              "|---|---|---|---|" + "---|---|" * len(nq["arms"])]
+    for name, p in nq["probes"].items():
         if "skipped" in p:
-            lines.append(f"| {name} | {p['role']} | - | skipped | " + " | ".join("- | -" for _ in report["sources"]) + " |")
+            lines.append(f"| {name} | {p['role']} | - | skipped | " + " | ".join("- | -" for _ in nq["arms"]) + " |")
             continue
         cells = [f"{p['arms'][a]['auc']:.4f} | {p['vs_mask'][a]['lift']:+.4f} ({p['vs_mask'][a]['se']:.4f})"
-                 for a in report["sources"]]
+                 for a in nq["arms"]]
         lines.append(f"| {name} | {p['role']} | {p['n_eval']} | {p['arms']['mask']['auc']:.4f} | " + " | ".join(cells) + " |")
-    lines += ["", "## Verdicts (report-only)", ""]
-    for arm, v in report["paired"]["verdicts"].items():
-        lines.append(f"- {arm}: not worse than Mask = {v['not_worse_than_mask']}; improves (over Mask, shuffle and "
-                     f"random) = {v['improves'] or 'none'}")
+    lines += ["", "## Flow probes (separate; Mask = reference floor, no flow input)", "",
+              "| probe | n | Mask | " + " | ".join(f"{a} | lift (SE)" for a in nq["arms"]) + " |",
+              "|---|---|---|" + "---|---|" * len(nq["arms"])]
+    for name, p in (nq.get("flow_probes") or {}).get("probes", {}).items():
+        if "skipped" in p:
+            lines.append(f"| {name} | - | skipped | " + " | ".join("- | -" for _ in nq["arms"]) + " |")
+            continue
+        cells = [f"{p['arms'][a]['auc']:.4f} | {p['vs_mask'][a]['lift']:+.4f} ({p['vs_mask'][a]['se']:.4f})"
+                 for a in nq["arms"]]
+        lines.append(f"| {name} | {p['n_eval']} | {p['arms']['mask']['auc']:.4f} | " + " | ".join(cells) + " |")
+    lines += ["", f"## Verdicts (report-only; headline {nq['headline_stream']})", ""]
+    for arm, by_scope in nq["verdicts"].items():
+        for scope, v in by_scope.items():
+            lines.append(f"- {arm} [{scope}]: not worse than Mask = {v['not_worse_than_mask']}; improves (over Mask, "
+                         f"shuffle and random) = {v['improves'] or 'none'}")
     lines += ["", "## Notes", ""] + [f"- {n}" for n in report["notes"]]
     return "\n".join(lines) + "\n"
-
 
 def now() -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S")

@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Probe Atlas for flow-cause checkpoints (report-only; gates nothing).
 
-``run``: one exported checkpoint. (1) Retention: the 9x4 atlas through the flow checkpoint
-directory and through the Mask directory, matched real/shuffle/random controls; non-NQ rows must
-be bit-identical. (2) Paired NQ probes: the Mask REG embedding vs ``z_joint`` and ``z_flow``
-(A) / ``z_hist`` (C) on identical NQ rows at the atlas's pivot closes, fit on 2021-05..2023,
-scored on 2024 (never 2025, fold 3's one-shot window). Logic and rules:
+``run``: one exported checkpoint. (1) Retention: the stock 9x4 atlas through the flow checkpoint
+directory and, independently, through the Mask directory, matched real/shuffle/random controls;
+non-NQ rows must be bit-identical (exit 2 otherwise). (2) The NQ order-flow atlas, its own NQ-only
+run: the Mask REG embedding vs ``z_joint`` and ``z_flow`` (A) / ``z_hist`` (C), plus ``z_price``
+as a matched 1-min baseline, on identical NQ pivot rows where flow exists, fit on 2021-05..2023,
+scored on 2024 (through 2025-11 only with ``--eval-through-2025-11``, which reads fold 3's
+one-shot window). Logic and rules:
 ``futures_foundation/finetune/classifiers/chronos2/flow_cause_atlas.py``.
 
 ``after-folds``: waits until a run's stage has its development outcome and the run is no longer
@@ -48,7 +50,8 @@ def _atlas_module(args, *, eval_start: str, extra: dict | None = None):
     env = {"FFM_ROOT": str(ROOT), "DATA_DIR": str(args.data_dir), "TREND_LABELS": str(args.labels),
            "ATLAS_BACKBONE": "chronos2", "ATLAS_WINDOW": "256", "ATLAS_POOL": "reg", "ATLAS_EVAL_START": eval_start,
            "ATLAS_BATCH": str(args.batch_series), "ATLAS_CHUNK": str(args.chunk_windows), "DEVICE": args.device,
-           "PYTORCH_ENABLE_MPS_FALLBACK": "1", **(extra or {})}
+           "PYTORCH_ENABLE_MPS_FALLBACK": "1", "ATLAS_TRAIN_PER_STREAM": "6000", "ATLAS_EVAL_PER_STREAM": "3000",
+           "ATLAS_HORIZONS": "5,10,20,50", "ATLAS_CONTROL": "real", **(extra or {})}
     os.environ.update(env)
     os.environ.pop("ATLAS_OUT", None)
     return _load(f"flow_atlas_probe_atlas_{eval_start}", ATLAS)
@@ -66,40 +69,48 @@ def retention(args, ckpt: Path, out: Path) -> dict:
         runs.append({**item, "result": str(atlas_dir / f"{item['name']}_{item['control']}.json"),
                      "cache": str(atlas_dir / f"{item['name']}_{item['control']}_emb.npy")})
     atlas = _atlas_module(args, eval_start="2025-01-01")
-    _, _, fields = atlas._load_pool()
+    _, keys, fields = atlas._load_pool()
+    pool_sha = atlas._pool_sha256(keys)
     per_control = {}
     for control in fa.CONTROLS:
         flow_run, mask_run = [r for r in runs if r["control"] == control]
+        for item in (flow_run, mask_run):                       # stream labels bound to both caches
+            fa.check_cache_pool(Path(item["cache"] + ".pool.json"), pool_sha)
         per_control[control] = fa.compare_retention(np.load(flow_run["cache"]), np.load(mask_run["cache"]),
                                                     fields["stream"])
     return {"runs": runs, "per_control": per_control,
             "non_flow_bit_identical": all(c["non_flow_bit_identical"] for c in per_control.values()),
-            "statement": "non-NQ streams have no flow: the flow checkpoint's atlas there is the price embedding "
+            "pool_sha256": pool_sha,
+            "statement": "non-NQ streams have no flow: the flow checkpoint's 9x4 atlas there is the price embedding "
                          "through its top-level adapter (a byte copy of the Mask adapter) and must be bit-identical "
-                         "to the Mask baseline, embedded independently, under every control"}
+                         "to the Mask baseline, embedded independently, under every control. It is a loader and "
+                         "determinism check at float16 (the atlas loads only the top-level adapter, so flow/ cannot "
+                         "reach it); it runs the stock 9x4 atlas, 2025 OHLCV included, and reads no flow"}
 
 
-def paired(args, ckpt: Path, report_path: Path, stage: str, sources: tuple, out: Path) -> dict:
+def nq_order_flow_atlas(args, ckpt: Path, report_path: Path, stage: str, sources: tuple, out: Path,
+                        eval_window: tuple) -> dict:
     from futures_foundation.finetune.classifiers.chronos2.flow_cause import features as fx
     wrapper = _load("flow_atlas_wrapper", WRAPPER)
     base = wrapper._base_identity(str(args.mask_checkpoint), args.base_snapshot)
     mask_sha = wrapper._tree_sha256(Path(args.mask_checkpoint))
-    atlas = _atlas_module(args, eval_start=fa.PAIRED_EVAL_WINDOW[0], extra={
+    atlas = _atlas_module(args, eval_start=eval_window[0], extra={
         "CKPT_SHA256": mask_sha, **{f"ATLAS_{k.upper()}": base[k] for k in
                                     ("base_revision", "base_weights_sha256", "base_config_sha256")}})
-    bars, keys, fields, close_ms, counts = fa.build_nq_pool(atlas, stage)
+    bars, keys, fields, close_ms, counts = fa.build_nq_pool(atlas, stage, eval_window=eval_window)
     encoder = fa.controlled_encoder_class().load(ckpt, report_path, args.base_snapshot, device=args.device)
     flow_dir = args.flow_data_dir or args.data_dir
     kwargs = {"store_root": flow_dir / "derived" / "NQ", "parquet_root": args.l1_parquet,
-              "bars": fx.load_csv_bars(flow_dir / "NQ_1min.csv", "2025-01-02"),
+              "bars": fx.load_csv_bars(flow_dir / "NQ_1min.csv", eval_window[1]),
               "roll_adjustments": json.loads((flow_dir / "NQ_1min.csv.manifest.json").read_text())["roll_adjustments"]}
     flow = fa.embed_flow_rows(encoder, close_ms, sources, controls=fa.CONTROLS, embed_day_kwargs=kwargs)
     keep = flow["matched"]
     keys, fields, close_ms = fa.subset_pool(keys, fields, close_ms, keep)
-    arms = {"mask": {}, **{s: {c: flow["embeddings"][c][s][keep] for c in fa.CONTROLS} for s in sources}}
+    arms = {"mask": {}, **{s: {c: flow["embeddings"][c][s][keep] for c in fa.CONTROLS} for s in sources},
+            "z_price": {"real": flow["z_price"][keep]}}   # price only: the flow controls do not touch it
     for control in fa.CONTROLS:
         atlas.CONTROL = control
-        atlas.EMB_CACHE = out / "paired" / f"mask_{control}_emb.npy"
+        atlas.EMB_CACHE = out / "nq_order_flow" / f"mask_{control}_emb.npy"
         with wrapper._runtime_checkpoint(str(args.mask_checkpoint), base_revision=base["base_revision"],
                                          base_snapshot=args.base_snapshot) as runtime:
             atlas.LOAD_CKPT_PATH = str(runtime)
@@ -107,12 +118,23 @@ def paired(args, ckpt: Path, report_path: Path, stage: str, sources: tuple, out:
     one = fields["stream"] == "NQ@1min"
     zp, mk = flow["z_price"][keep][one], arms["mask"]["real"][one].astype(np.float32)
     cos = (zp * mk).sum(1) / np.maximum(np.linalg.norm(zp, axis=1) * np.linalg.norm(mk, axis=1), 1e-12)
-    probes, train, evaluate = fa.capture_probes(atlas, bars, keys, fields, eval_window=fa.PAIRED_EVAL_WINDOW)
+    probes, train, evaluate = fa.capture_probes(atlas, bars, keys, fields, eval_window=eval_window)
     result = fa.paired_probes(atlas, probes, train, evaluate, arms, fields["stream"], fa.et_days(close_ms),
                               draws=args.draws)
+    state = {k: v[keep] for k, v in flow["flow_state"].items()}
+    flow_probes = fa.flow_probe_table(state, fields["forward_return"], close_ms, train, evaluate)
+    flow_result = fa.paired_probes(atlas, flow_probes, train, evaluate, arms, fields["stream"],
+                                   fa.et_days(close_ms), draws=args.draws)
     kept = {s: {"fit": int((train & (fields["stream"] == s)).sum()), "eval": int((evaluate & (fields["stream"] == s)).sum())}
             for s in sorted(set(fields["stream"]))}
-    return {**result, "rows_sampled": counts, "rows_with_flow": kept, "skipped_days": flow["skipped_days"],
+    return {**result, "arms": [*sources, "z_price"],
+            "flow_probes": {"probes": flow_result["probes"],
+                            "note": "flow probes: generic causal retention/prediction probes from the flow at t; "
+                                    "thresholds and time-of-day normals from fit rows only; evaluation-only. The "
+                                    "Mask arm has no flow input: its flow-retention AUC is the reference floor, "
+                                    "not a finding. Not part of the measured-probe verdicts."},
+            "subset": fa.subset_description(stage, counts, kept, flow["skipped_days"], eval_window),
+            "skipped_days": flow["skipped_days"],
             "z_price_vs_atlas_mask_nq1min_cosine": {"n": int(one.sum()), "median": float(np.median(cos)) if len(cos) else None,
                                                     "min": float(cos.min()) if len(cos) else None,
                                                     "note": "diagnostic only: same 1-min bars, two code paths"}}
@@ -124,17 +146,21 @@ def run(args, ckpt: Path, report_path: Path | None, out: Path) -> dict:
     report = artifact.verify_checkpoint(ckpt, report_path)
     stage = "A" if report["stage"] == "flow_cause_masked" else "C"
     sources = fa.parse_sources(args.sources, stage)
-    fa.check_fit_window(report, fa.PAIRED_EVAL_WINDOW)
+    eval_window = fa.FLOW_EVAL_WINDOW_THROUGH_2025_11 if args.eval_through_2025_11 else fa.PAIRED_EVAL_WINDOW
+    fa.check_fit_window(report, eval_window, fold3_acknowledged=args.eval_through_2025_11)
+    dev_outcome = None if args.allow_before_dev_outcome else fa.require_dev_outcome(ckpt, stage)
     payload = {"schema": fa.REPORT_SCHEMA, "stage": stage, "sources": list(sources), "written": fa.now(),
                "checkpoint": {"name": ckpt.name, "path": str(ckpt), "sha256": report["checkpoint"]["sha256"],
                               "report_sha256": fa._sha(report_path), "fold_outcome": report.get("fold_outcome"),
                               "fold_info": (report.get("flow") or {}).get("fold_info")},
                "mask_checkpoint": str(args.mask_checkpoint),
                "adapter_byte_identity": fa.adapter_byte_identity(ckpt, args.mask_checkpoint),
-               "paired_windows": {"fit": fa.PAIRED_FIT_WINDOW, "eval": fa.PAIRED_EVAL_WINDOW},
+               "dev_outcome_at_run": dev_outcome,
+               "nq_windows": {"fit": fa.PAIRED_FIT_WINDOW, "eval": eval_window,
+                              "reads_fold3_window": bool(args.eval_through_2025_11)},
                "report_only": True}
     payload["retention"] = retention(args, ckpt, out)
-    payload["paired"] = paired(args, ckpt, report_path, stage, sources, out)
+    payload["nq_order_flow_atlas"] = nq_order_flow_atlas(args, ckpt, report_path, stage, sources, out, eval_window)
     payload["notes"] = [
         "Probe labels are evaluation-only: built after the checkpoint exists; they never feed training, checkpoint "
         "selection or a fold decision. This report gates nothing.",
@@ -144,13 +170,21 @@ def run(args, ckpt: Path, report_path: Path | None, out: Path) -> dict:
         "ET decision grid (A 09:35-16:00, C 10:30-15:30) on sessions the encoder embeds have a flow row. The Mask arm "
         "is the atlas's own window of that timeframe; z_joint's price side is the 1-min Mask embedding; z_flow/z_hist "
         "read 1-min flow (C: 12 five-minute windows). No timeframe was excluded.",
-        "Eval rows are 2024 (dev fold 2's test year); 2025 is fold 3's one-shot window and is not read here.",
+        ("NQ order-flow atlas eval rows run through 2025-11 (fold 3's one-shot window, acknowledged)."
+         if args.eval_through_2025_11 else
+         "NQ order-flow atlas eval rows are 2024 (dev fold 2's test year); no 2025 flow is read."),
+        "The NQ order-flow atlas is its own NQ-only run: its AUCs and worst stream (over the four NQ streams) are "
+        "never mixed into the 9x4 aggregate. Rows without flow (masked sessions, missing files, incomplete "
+        "windows) are dropped for every arm identically; counts in subset.rows_dropped_no_flow.",
         "Lift SE and bounds are new (day-block bootstrap on identical rows); AUC, per-stream and worst-stream AUC are "
-        "the atlas's own. Flow-arm controls corrupt flow inputs only; z_joint's price side stays real.",
+        "the atlas's own. Flow-arm controls corrupt flow inputs only (C: also window order; random also orient); "
+        "z_joint's price side stays real. z_price is the encoder's 1-min Mask embedding at t (real only); in stage "
+        "A z_joint's price side is Z(t-5). NQ@1min is the headline stream; verdicts are per stream and pooled.",
     ]
+    payload["status"] = "ok" if payload["retention"]["non_flow_bit_identical"] else "RETENTION_FAILED"
     fa.write_json(out / "flow_atlas.json", payload)
     (out / "FLOW_ATLAS.md").write_text(fa.markdown(payload))
-    print(f"[flow-atlas] -> {out / 'flow_atlas.json'}", flush=True)
+    print(f"[flow-atlas] {payload['status']} -> {out / 'flow_atlas.json'}", flush=True)
     return payload
 
 
@@ -170,10 +204,14 @@ def parser() -> argparse.ArgumentParser:
         q.add_argument("--batch-series", type=int, default=320)
         q.add_argument("--chunk-windows", type=int, default=1024)
         q.add_argument("--draws", type=int, default=2000)
+        q.add_argument("--eval-through-2025-11", action="store_true",
+                       help="score the NQ order-flow atlas on 2024-01..2025-11: reads fold 3's one-shot window")
         if name == "run":
             q.add_argument("--checkpoint", type=Path, required=True)
             q.add_argument("--report", type=Path)
             q.add_argument("--out-dir", type=Path, required=True)
+            q.add_argument("--allow-before-dev-outcome", action="store_true",
+                           help="score a run-directory checkpoint before its stage's fold decisions exist")
         else:
             q.add_argument("--run-id", required=True)
             q.add_argument("--stage", choices=("A", "C"), required=True)
@@ -199,8 +237,10 @@ def after_folds(args) -> int:
         out = args.work_dir / "atlas" / args.run_id / f"stage_{args.stage}" / ckpt.name
         if (out / "flow_atlas.json").is_file():
             continue
+        args.allow_before_dev_outcome = False
         try:
-            run(args, ckpt, report, out)
+            if run(args, ckpt, report, out)["status"] != "ok":
+                failures += 1
         except Exception as error:  # noqa: BLE001 - report-only: record and continue
             failures += 1
             out.mkdir(parents=True, exist_ok=True)
@@ -213,8 +253,7 @@ def main() -> int:
     args = parser().parse_args()
     if args.command == "after-folds":
         return after_folds(args)
-    run(args, args.checkpoint, args.report, args.out_dir)
-    return 0
+    return 0 if run(args, args.checkpoint, args.report, args.out_dir)["status"] == "ok" else 2
 
 
 if __name__ == "__main__":
