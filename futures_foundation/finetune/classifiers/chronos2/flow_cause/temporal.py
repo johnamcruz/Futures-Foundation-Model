@@ -357,14 +357,16 @@ def fold_metrics_c(fold_dir: Path, builder, contract) -> dict:
     y, days = rows["y"], rows["day"]
     builder.tab.control_cuts = control_cuts(builder, builder.tab.rows["train"])
     arms = ("FLOW-history", "SCALAR-history", "PROXY-history", "SHUF-history", "PRICE-history", "ORACLE-history")
-    preds = {arm: load_preds(fold_dir, arm, seeds) for arm in arms}
+    from .evaluate import replicate, seeds_for
+    primary_arms = ("FLOW-history", "SCALAR-history")
+    preds = {arm: load_preds(fold_dir, arm, seeds_for(contract, arm, primary_arms)) for arm in arms}
     lin = load_preds(fold_dir, "LIN-history", [0])[0]
     draws = ev["bootstrap_draws"]
 
     def loss(arm, k):
         if arm == "LIN-history":
             return [pinball_rows(lin["test_q"][:, k], y[:, k])] * len(seeds)
-        return _losses_c(preds[arm], y, k)
+        return replicate(_losses_c(preds[arm], y, k), len(seeds))
 
     primary = {name: classify(paired_skill(loss("FLOW-history", PRIMARY), loss(name, PRIMARY), days, draws=draws),
                               ev["sesoi"][name], ev["power_min"])
@@ -390,7 +392,7 @@ def fold_metrics_c(fold_dir: Path, builder, contract) -> dict:
         "S6_m15_vs_LIN": paired_skill(loss("FLOW-history", 4), loss("LIN-history", 4), days, draws=draws),
     }
     dz_true = builder.zw(rows["s"], rows["t"] + 15) - builder.zw(rows["s"], rows["t"])
-    dzl = {arm: [((p["test_dz"].astype(np.float32) - dz_true) ** 2).sum(1) for p in preds[arm]]
+    dzl = {arm: replicate([((p["test_dz"].astype(np.float32) - dz_true) ** 2).sum(1) for p in preds[arm]], len(seeds))
            for arm in ("FLOW-history", "SCALAR-history", "ORACLE-history")}
     secondary["S7_dz15_vs_SCALAR"] = paired_skill(dzl["FLOW-history"], dzl["SCALAR-history"], days, draws=draws)
     sse = ((dz_true - dz_true.mean(0)) ** 2).sum()

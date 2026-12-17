@@ -2,7 +2,8 @@
 
 Status: research stage, not promoted. Design of record: `ffm-study/DESIGN-OPTIONS.md` v2.1 plus its
 v2.2 decisions (after DESIGN-REVIEW-1 and -2). The frozen contracts are data:
-`configs/flow_cause/chronos2_flow_cause_stage_{a_v1,c_v1,b_v0}.json`. This document is force-added
+`configs/flow_cause/chronos2_flow_cause_stage_{a_v2,c_v2,b_v0}.json` (v2 = v1 plus the fail-fast run
+order below; the v1 files stay for the record). This document is force-added
 (`docs/` is gitignored; precedent: `docs/chronos2_forecast_direction_ssl.md`,
 `docs/related_series_fusion.md`).
 
@@ -208,6 +209,34 @@ failed (`error.txt`), 3 not ready (without `--wait`).
   should be >= Mask on the measured probes with no worst-stream regression beyond the paired SE;
   a claimed improvement needs lower bound > 0 over Mask and over the arm's shuffle and random
   controls.
+
+## Fail-fast (contracts v2; owner 2026-12-16: "fail fast so we can make changes quicker")
+
+v2 changes only the run order and when a fold stops; the objective, data, splits, SESOI and the pass
+rule are v1's (`tests/test_chronos2_flow_cause_failfast.py` checks the contracts differ only in
+`training.fail_fast` and `decision.fail_fast`). Code: `flow_cause/fail_fast.py`, `run_fold` in the
+orchestrator.
+
+- Order within a fold: LIN; FLOW seed 0; SCALAR seed 0; PROXY, SHUF, GEOM, PRICE, ORACLE on seed 0 only
+  (paired with every FLOW seed as a fixed control, like LIN; their seed variance is no longer in the
+  Holm intervals); then FLOW and SCALAR seeds 1-2 (stage C: the `-history` arms).
+- Stops (each implies the fold cannot PASS, so fail-fast never stops a passable fold and never turns a
+  fail into a pass): a departure slice with n < `min_slice_n` (stage A, before training); FLOW seed k
+  below LIN on the primary (point < 0: that is the fold's `per_seed[k]`, so "every seed positive"
+  fails) or its z collapsed; FLOW seed k below SCALAR seed k (and, stage A, per departure slice with
+  n >= `min_slice_n`). The interim 90% interval is recorded; an upper bound below 0 with a
+  non-negative point does not stop on its own. The v1 early stops stay (non-converged LIN, FLOW
+  readout not improved).
+- A stopped fold is outcome STOP ("fail-fast: ..."), ends the stage (folds run 0, 1, 2 and the stage
+  stops at the first non-PASS), and writes a REPORT.md with the reason, the interim numbers, the
+  learning curves so far (every run writes `history.json` after each epoch) and the compute account.
+- Per run (unchanged from v1): best validation SSL loss on the fit-internal validation tail, patience 3
+  epochs, within `max_epochs` and the smoke-frozen budget.
+- Compute: each fold decision and the stage `summary.json`/`SUMMARY.md` report runs trained vs planned
+  (v2 order; the v1 order's count beside it), flow-encoder runs skipped, and hours saved (upper bound:
+  skipped flow runs x the smoke's per-run estimate).
+- Code identity: any change under `flow_cause/` or the orchestrator changes `code_sha256`, so a run id
+  started on older code is refused (`check_code`); start a new run id.
 
 ## Layer 2: did it learn the relationship? (report only; gates nothing)
 

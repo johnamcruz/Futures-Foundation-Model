@@ -28,12 +28,13 @@ from futures_foundation.finetune.classifiers.chronos2.flow_cause import (
     contract as fc_contract, dataset as ds, features as fx, folds as fc_folds,
     normalize as fc_norm, store as fc_store,
 )
+from futures_foundation.finetune.classifiers.chronos2.flow_cause import fail_fast as ff
 from futures_foundation.finetune.classifiers.chronos2.flow_cause.sessions import session_mask_reasons
 
 EXIT = {"PASS": 0, "SMOKE_OK": 0, "FAIL": 2, "STOP": 2, "INCONCLUSIVE": 3, "REFUSED": 4, "ERROR": 1}
 LIB = Path(__file__).resolve().parents[1] / "finetune/classifiers/chronos2/flow_cause"
-STAGE_CONTRACTS = {"A": "chronos2_flow_cause_stage_a_v1.json",
-                   "C": "chronos2_flow_cause_stage_c_v1.json",
+STAGE_CONTRACTS = {"A": "chronos2_flow_cause_stage_a_v2.json",
+                   "C": "chronos2_flow_cause_stage_c_v2.json",
                    "B": "chronos2_flow_cause_stage_b_v0.json"}
 
 
@@ -56,10 +57,12 @@ class GateStop(RuntimeError):
     """A predeclared gate. ``terminal_before_folds`` marks a measured pre-fold outcome (the smoke
     budget rule) that ends the stage for this run id; environment stops (preflight) are retryable."""
 
-    def __init__(self, outcome: str, reasons: list[str], *, terminal_before_folds: bool = False):
+    def __init__(self, outcome: str, reasons: list[str], *, terminal_before_folds: bool = False,
+                 extra: dict | None = None):
         super().__init__("; ".join(reasons))
         self.outcome, self.reasons = outcome, reasons
         self.terminal_before_folds = terminal_before_folds
+        self.extra = extra or {}
 
 
 def _atomic_json(path: Path, payload) -> None:
@@ -504,18 +507,21 @@ class Runner:
                          f"{power['underpowered']}: recorded only (v2.2 N2); folds decide on their own SE")
             folds = {}
             self._in_folds = True
-            for fold_id in dev_folds:
+            for fold_id in dev_folds:           # fold 0, then 1, then 2; the first non-PASS ends the stage
                 folds[fold_id] = self.run_fold(contract, stage_dir, fold_id, budget, hooks)
                 if folds[fold_id]["outcome"] != "PASS":
                     raise GateStop(folds[fold_id]["outcome"],
-                                   [f"fold {fold_id}: {r}" for r in folds[fold_id]["reasons"]])
+                                   [f"fold {fold_id}: {r}" for r in folds[fold_id]["reasons"]],
+                                   extra={"folds": folds,
+                                          "compute": self.compute_account(contract, hooks, dev_folds)})
             self.retention_after(contract)
-            return self._finish(stage_dir, stage, "PASS", ["folds 0-2 passed"], {"folds": folds})
+            return self._finish(stage_dir, stage, "PASS", ["folds 0-2 passed"],
+                                {"folds": folds, "compute": self.compute_account(contract, hooks, dev_folds)})
         except GateStop as stop:
             if stop.terminal_before_folds and not getattr(self, "_in_folds", False):
                 # the measured smoke budget gate: terminal for this stage in this run id
                 self.mark(f"{stage}/pre_fold_stop", {"outcome": stop.outcome, "reasons": stop.reasons})
-            return self._finish(stage_dir, stage, stop.outcome, stop.reasons, {})
+            return self._finish(stage_dir, stage, stop.outcome, stop.reasons, stop.extra)
         except Refused as refused:
             return self._finish(stage_dir, stage, "REFUSED", [str(refused)], {})
         except Exception as error:  # noqa: BLE001 - unattended: record every failure
@@ -538,32 +544,44 @@ class Runner:
         fold_dir = stage_dir / f"fold_{fold_id}"
         _atomic_json(fold_dir / "fold_info.json", info)
         (fold_dir / "normalizer.json").write_text(norm.to_json())
-        for seed in contract["training"]["seeds"]:
-            for arm in hooks.arms:
-                if hooks.deterministic(arm) and seed != contract["training"]["seeds"][0]:
-                    continue
-                summary = self.train_unit(contract, stage_dir, fold_id, arm, seed, builder, budget, info,
-                                          warm=hooks.warm(self, contract, fold_id, arm, seed), trainer=hooks.trainer)
-                early = None
-                if hooks.deterministic(arm) and not summary.get("converged", False):
-                    early = f"{arm} did not converge (fold {fold_id})"
-                elif arm == hooks.timing_arm and summary.get("representation_not_improved"):
-                    early = (f"{arm} seed {seed}: native readout did not improve over init (fold {fold_id}); "
-                             "fail closed (N5)")
-                if early:
-                    decision = {"outcome": "STOP", "reasons": [early]}
-                    _atomic_json(fold_dir / "decision.json", decision)
-                    result = {"outcome": "STOP", "reasons": decision["reasons"], "info": info}
-                    self.mark(unit, result)
-                    return result
+        runs = ff.plan(contract, hooks)
+        interim = {}
+        early = (ff.before_training(contract, hooks, builder) or [None])[0]
+        for arm, seed in ([] if early else runs):
+            summary = self.train_unit(contract, stage_dir, fold_id, arm, seed, builder, budget, info,
+                                      warm=hooks.warm(self, contract, fold_id, arm, seed), trainer=hooks.trainer)
+            if hooks.deterministic(arm) and not summary.get("converged", False):
+                early = f"{arm} did not converge (fold {fold_id})"
+            elif arm == hooks.timing_arm and summary.get("representation_not_improved"):
+                early = (f"{arm} seed {seed}: native readout did not improve over init (fold {fold_id}); "
+                         "fail closed (N5)")
+            else:
+                reasons, numbers = ff.after_run(contract, hooks, fold_dir, builder, arm, seed)
+                interim.update(numbers)
+                early = "; ".join(reasons) or None
+            if early:
+                break
+        if early:
+            decision = {"outcome": "STOP", "reasons": [early], "fail_fast": early.startswith("fail-fast"),
+                        "interim": interim, "compute": self.fold_compute(contract, hooks, fold_id)}
+            _atomic_json(fold_dir / "decision.json", decision)
+            result = {"outcome": "STOP", "reasons": decision["reasons"], "info": info,
+                      "compute": decision["compute"]}
+            self.mark(unit, result)
+            self._stopped_report(stage, fold_id, fold_dir, contract, decision, hooks)
+            self.log(f"stage {stage} fold {fold_id}: STOP {decision['reasons']}")
+            return result
         metrics = hooks.metrics(fold_dir, builder, contract)
         reports = {f"{arm}_seed{seed}": json.loads((fold_dir / f"{arm}_seed{seed}" / "report.json").read_text())
                    for arm in hooks.arms for seed in contract["training"]["seeds"]
                    if (fold_dir / f"{arm}_seed{seed}" / "report.json").is_file()}
         decision = hooks.decide(metrics, reports)
+        decision["interim"] = interim
+        decision["compute"] = self.fold_compute(contract, hooks, fold_id)
         _atomic_json(fold_dir / "metrics.json", metrics)
         _atomic_json(fold_dir / "decision.json", decision)
-        result = {"outcome": decision["outcome"], "reasons": decision["reasons"], "info": info}
+        result = {"outcome": decision["outcome"], "reasons": decision["reasons"], "info": info,
+                  "compute": decision["compute"]}
         self.mark(unit, result)
         # evaluation-only reports, strictly after the decision is written; they gate nothing
         try:
@@ -577,6 +595,58 @@ class Runner:
             self._safe_export(contract, stage_dir, fold_id, builder, norm, info, hooks, decision)
         self.log(f"stage {stage} fold {fold_id}: {decision['outcome']} {decision['reasons']}")
         return result
+
+    # ------------------------------------------------------------ fail-fast
+    def fold_compute(self, contract, hooks, fold_id: str) -> dict:
+        stage = contract["stage"]
+        runs = ff.plan(contract, hooks)
+        done = {(a, s) for a, s in runs if self.done(f"{stage}/{fold_id}/{a}/{s}") is not None}
+        hours = (self.done(f"smoke_{stage}") or {}).get("estimated_hours_per_flow_run_upper")
+        out = ff.compute_account(runs, done, hooks.flow_arms, hours)
+        out["v1_runs_planned"] = ff.v1_plan_size(contract, hooks)
+        return out
+
+    def compute_account(self, contract, hooks, dev_folds) -> dict:
+        """Stage compute: runs trained and skipped per dev fold (folds never started count in full)."""
+        folds = {k: self.fold_compute(contract, hooks, k) for k in dev_folds}
+        total = {key: sum(f[key] for f in folds.values()) for key in ("planned", "trained", "flow_runs_skipped",
+                                                                       "v1_runs_planned")}
+        hours = [f["hours_saved_upper"] for f in folds.values()]
+        total["hours_saved_upper"] = None if any(h is None for h in hours) else float(sum(hours))
+        return {"folds": folds, "total": total}
+
+    def _stopped_report(self, stage, fold_id, fold_dir: Path, contract, decision, hooks) -> None:
+        """REPORT.md for a fold stopped before its evaluation: the reason, compute and the learning
+        curves so far (evaluation-only, after the decision; a failure never changes it)."""
+        try:
+            from futures_foundation.finetune.classifiers.chronos2.flow_cause import report_learning as rl
+            names = hooks.layer2
+            hist = rl.load_histories(fold_dir, (names["candidate"],) + tuple(names["controls"]) + (names["reference"],),
+                                     contract["training"]["seeds"])
+            curves = rl.learning_curves(hist, candidate=names["candidate"], controls=names["controls"],
+                                        reference=names["reference"])
+            png = rl.plot_learning_curves(curves, fold_dir / "layer2_learning_curves.png",
+                                          candidate=names["candidate"]) if curves["per_seed"] else None
+            _atomic_json(fold_dir / "report.json", {"decision": decision,
+                                                    "layer2": {"stopped": True, "learning_curves": curves}})
+            c = decision["compute"]
+            lines = [f"# Stage {stage}, fold {fold_id}: STOP", "",
+                     "## Did it learn the relationship? (layer 2; report only, gates nothing)", "",
+                     "- The fold stopped before its evaluation, so items 1-4 and 6 were not computed.",
+                     f"- 5. Learning curves so far: {rl.learning_curves_line(curves, names['candidate'])}"
+                     f" Plot: {png or 'not written'}.", "", "## Decision", ""]
+            lines += [f"- {r}" for r in decision["reasons"]]
+            lines += ["", "## Compute", "",
+                      f"- trained {c['trained']} of {c['planned']} planned runs (v1 order: {c['v1_runs_planned']}); "
+                      f"skipped {len(c['skipped'])}: {', '.join(c['skipped']) or 'none'}",
+                      f"- flow-encoder runs skipped: {c['flow_runs_skipped']}, about "
+                      f"{_hours(c['hours_saved_upper'])} saved (upper bound from the smoke's per-run estimate)", ""]
+            if decision.get("interim"):
+                lines += ["## Interim numbers (fail-fast)", "", "```", json.dumps(decision["interim"], indent=1,
+                                                                                default=float), "```", ""]
+            (fold_dir / "REPORT.md").write_text("\n".join(lines))
+        except Exception:  # noqa: BLE001
+            (fold_dir / "report_error.txt").write_text(traceback.format_exc())
 
     def _safe_export(self, contract, stage_dir, fold_id, builder, norm, info, hooks, decision) -> None:
         """Checkpoint export never changes a decision; a failure is recorded and retried on resume."""
@@ -653,11 +723,22 @@ class Runner:
         _atomic_json(stage_dir / "summary.json", summary)
         lines = [f"# Stage {stage} ({self.run_id}): {outcome}", ""] + _layer2_summary(stage_dir, stage, extra)
         lines += [f"- {r}" for r in reasons]
+        total = (extra.get("compute") or {}).get("total")
+        if total:
+            lines += ["", "## Compute (fail-fast)", "",
+                      f"- trained {total['trained']} of {total['planned']} planned runs over folds 0-2 "
+                      f"(v1 order would plan {total['v1_runs_planned']}); flow-encoder runs skipped: "
+                      f"{total['flow_runs_skipped']}, about {_hours(total['hours_saved_upper'])} saved "
+                      "(upper bound from the smoke's per-run estimate)", ""]
         for fold_id, fold in (extra.get("folds") or {}).items():
             lines.append(f"- fold {fold_id}: {fold['outcome']} (see fold_{fold_id}/REPORT.md)")
         (stage_dir / "SUMMARY.md").write_text("\n".join(lines) + "\n")
         self.log(f"stage {stage}: {outcome} {reasons}")
         return outcome
+
+
+def _hours(h) -> str:
+    return "unknown h" if h is None else f"{h:.1f} h"
 
 
 def _layer2_summary(stage_dir: Path, stage: str, extra: dict) -> list[str]:

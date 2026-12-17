@@ -137,7 +137,8 @@ def stage_a_report(run_dir: Path, builder, contract: dict, metrics: dict, decisi
     from .evaluate import load_preds
     seeds = contract["training"]["seeds"]
     rows_test, rows_train = builder.tab.rows["test"], builder.tab.rows["train"]
-    preds = {arm: load_preds(run_dir, arm, seeds) for arm in ("FLOW", "SCALAR", "GEOM")}
+    from .evaluate import seeds_for
+    preds = {arm: load_preds(run_dir, arm, seeds_for(contract, arm, ("FLOW", "SCALAR"))) for arm in ("FLOW", "SCALAR", "GEOM")}
     lin = load_preds(run_dir, "LIN", [0])[0]
     y = rows_test["r0"]
     losses = {arm: [pinball_rows(p["test_q"], y) for p in v] for arm, v in preds.items()}

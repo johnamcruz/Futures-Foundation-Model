@@ -303,8 +303,8 @@ def test_learning_curves_climb_vs_flat_controls(tmp_path):
     missing = rl.learning_curves(no_shuf, candidate="FLOW", controls=("SHUF", "PROXY"), reference="GEOM")
     assert not missing["learned"] and missing["missing"]          # fails closed on a missing control
     other_seed_ref = dict(hist) | {"GEOM": {0: hist["GEOM"][0]}}
-    assert not rl.learning_curves(other_seed_ref, candidate="FLOW", controls=("SHUF", "PROXY"),
-                                  reference="GEOM")["learned"]   # no fallback to another seed's reference
+    partial = rl.learning_curves(other_seed_ref, candidate="FLOW", controls=("SHUF", "PROXY"), reference="GEOM")
+    assert partial["scored_seeds"] == ["0"]                     # no fallback to another seed's reference
     flat = dict(hist) | {"FLOW": {s: {"history": _history([0.96, 0.96]), "readout_init": 1.0} for s in (0, 1)}}
     assert not rl.learning_curves(flat, candidate="FLOW", controls=("SHUF", "PROXY"), reference="GEOM")["learned"]
 
@@ -408,5 +408,14 @@ def test_training_and_selection_never_reach_layer2_modules():
             assert "report_learning" not in closure and "report_plot" not in closure, module
     text = (ROOT / "futures_foundation/orchestration/flow_cause.py").read_text()
     assert text.index('_atomic_json(fold_dir / "decision.json", decision)') < text.index("report = hooks.report(")
-    # the summary reads layer 2 only inside _finish, after every fold decision
-    assert "report_learning" not in text.split("def _layer2_summary")[0]
+    # layer 2 is imported only lazily, inside the two report writers, never at module level
+    import ast
+    tree = ast.parse(text)
+    users = {node.name for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)
+             for sub in ast.walk(node) if isinstance(sub, ast.ImportFrom)
+             and ((sub.module or "").endswith("report_learning") or any(a.name == "report_learning" for a in sub.names))}
+    assert users == {"_stopped_report", "_layer2_summary"}, users
+    assert not any(isinstance(n, ast.ImportFrom) and any(a.name.startswith("report") for a in n.names)
+                   for n in tree.body)
+    fold = text[text.index("def run_fold"):text.index("def fold_compute")]
+    assert fold.index('_atomic_json(fold_dir / "decision.json", decision)') < fold.index("self._stopped_report(")

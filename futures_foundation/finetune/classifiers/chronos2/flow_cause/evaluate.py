@@ -20,6 +20,32 @@ from .stats import (
 )
 
 
+def departure_slices(rows: dict, norm) -> dict:
+    """N3 departure slices, inputs only (fit-fold cutpoints)."""
+    abs_a = np.abs(rows["A"])
+    return {"strong_effort_top_decile": abs_a > norm.cut_abs_a[-1],
+            "weak_effort_bottom_tercile": abs_a <= norm.cut_abs_a_terciles[0]}
+
+
+def secondary_seeds(contract: dict) -> list:
+    """Seeds the secondary arms train on: all seeds (v1) or ``fail_fast.secondary_seeds`` (v2)."""
+    ff = contract["training"].get("fail_fast")
+    return list(ff["secondary_seeds"]) if ff else list(contract["training"]["seeds"])
+
+
+def seeds_for(contract: dict, arm: str, primary_arms) -> list:
+    return list(contract["training"]["seeds"]) if arm in primary_arms else secondary_seeds(contract)
+
+
+def replicate(per_seed: list, n: int) -> list:
+    """Pair a single-seed control with every candidate seed (as the deterministic LIN is paired)."""
+    if len(per_seed) == n:
+        return per_seed
+    if len(per_seed) == 1:
+        return per_seed * n
+    raise ValueError(f"cannot pair {len(per_seed)} control seeds with {n} candidate seeds")
+
+
 def load_preds(run_dir: Path, arm: str, seeds) -> list[dict]:
     out = []
     for seed in seeds:
@@ -117,10 +143,10 @@ def fold_metrics(run_dir: Path, builder, contract: dict) -> dict:
     rows = builder.tab.rows["test"]
     y, days = rows["r0"], rows["day"]
     norm = builder.tab.norm
-    preds = {arm: load_preds(run_dir, arm, seeds) for arm in
+    preds = {arm: load_preds(run_dir, arm, seeds_for(contract, arm, ("FLOW", "SCALAR"))) for arm in
              ("FLOW", "SCALAR", "PROXY", "SHUF", "PRICE", "GEOM", "ORACLE")}
     lin = load_preds(run_dir, "LIN", [0])[0]
-    loss = {arm: _losses(p, y) for arm, p in preds.items()}
+    loss = {arm: replicate(_losses(p, y), len(seeds)) for arm, p in preds.items()}
     loss["LIN"] = [pinball_rows(lin["test_q"], y)] * len(seeds)
     draws = ev["bootstrap_draws"]
     primary = {
@@ -130,10 +156,8 @@ def fold_metrics(run_dir: Path, builder, contract: dict) -> dict:
     }
     median_flow = np.mean([p["test_q"][:, 6] for p in preds["FLOW"]], 0)
     control = positive_control(median_flow, rows["A"], rows["V"], norm, ev["positive_control_spearman"])
-    abs_a = np.abs(rows["A"])
     slices = {}
-    for name, sel in (("strong_effort_top_decile", abs_a > norm.cut_abs_a[-1]),
-                      ("weak_effort_bottom_tercile", abs_a <= norm.cut_abs_a_terciles[0])):
+    for name, sel in departure_slices(rows, norm).items():
         n = int(sel.sum())
         if n < ev["min_slice_n"]:
             slices[name] = {"n": n, "outcome": "INSUFFICIENT"}
@@ -147,7 +171,7 @@ def fold_metrics(run_dir: Path, builder, contract: dict) -> dict:
                            readout_losses(run_dir, "SCALAR", seeds, builder), days, draws=draws)
     readout["outcome"] = "PASS" if readout["lower"] > 0 and readout["all_seeds_positive"] else "FAIL"
     dz_true = builder.zw(rows["s"], rows["t"]) - builder.zw(rows["s"], rows["t"] - 5)
-    dz = {arm: dz_losses(preds[arm], dz_true) for arm in ("FLOW", "SCALAR", "ORACLE", "PRICE")}
+    dz = {arm: replicate(dz_losses(preds[arm], dz_true), len(seeds)) for arm in ("FLOW", "SCALAR", "ORACLE", "PRICE")}
     s5_ctrl = _lin_dz_losses(builder, dz_true)
     secondary = {
         "S1_vs_PROXY": paired_skill(loss["FLOW"], loss["PROXY"], days, draws=draws),

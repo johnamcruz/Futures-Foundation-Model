@@ -17,6 +17,23 @@ class StageAHooks:
     power_arms = ("LIN", "FLOW", "SCALAR")
     trainer = None
     timing_arm = "FLOW"
+    lin_arm, scalar_arm = "LIN", "SCALAR"
+    flow_arms = ("FLOW", "SCALAR", "PROXY", "SHUF")           # arms with a flow encoder (the costly runs)
+    layer2 = {"candidate": "FLOW", "controls": ("SHUF", "PROXY", "SCALAR"), "reference": "GEOM"}
+
+    @staticmethod
+    def primary_loss(fold_dir, builder, arm, seed):
+        """Per-row primary loss (r0 pinball) of one run on the fold's test rows (fail-fast)."""
+        return pinball_rows(load_preds(fold_dir, arm, [seed])[0]["test_q"], builder.tab.rows["test"]["r0"])
+
+    @staticmethod
+    def candidate_z(fold_dir, arm, seed):
+        return load_preds(fold_dir, arm, [seed])[0]["test_zf"]
+
+    @staticmethod
+    def departure_slices(builder):
+        from .evaluate import departure_slices
+        return departure_slices(builder.tab.rows["test"], builder.tab.norm)
 
     @staticmethod
     def family():

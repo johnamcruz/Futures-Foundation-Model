@@ -214,6 +214,9 @@ def train_arm(*, arm: str, seed: int, builder, out_dir: str | Path, budget: dict
         else:
             bad += 1
         history.append(record)
+        # per-epoch curve on disk, so a run that is stopped or interrupted still shows how far it got
+        _atomic_json(out_dir / "history.json", {"arm": arm, "seed": seed, "history": history,
+                                                 "readout_val_mse_init": readout_init})
         log(f"{arm} seed {seed} epoch {epoch}: train {train_terms['total']:.4f} val {val:.4f}"
             + (f" readout {record['readout_val_mse']:.4f}" if has_flow else "")
             + f" ({record['seconds']:.0f}s)")

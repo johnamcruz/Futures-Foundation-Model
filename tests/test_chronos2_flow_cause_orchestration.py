@@ -99,7 +99,8 @@ def test_fold3_needs_stage_c_terminal_and_refuses_quick(tmp_path):
 
 def test_frozen_contracts_have_every_key_the_orchestrator_reads():
     from futures_foundation.finetune.classifiers.chronos2.flow_cause.contract import load_contract
-    for name in ("chronos2_flow_cause_stage_a_v1.json", "chronos2_flow_cause_stage_c_v1.json"):
+    for name in ("chronos2_flow_cause_stage_a_v1.json", "chronos2_flow_cause_stage_c_v1.json",
+                 "chronos2_flow_cause_stage_a_v2.json", "chronos2_flow_cause_stage_c_v2.json"):
         c = load_contract(ROOT / "configs/flow_cause" / name)
         tr = c["training"]
         for key in ("seeds", "batch_size", "learning_rate", "weight_decay", "max_epochs", "patience",

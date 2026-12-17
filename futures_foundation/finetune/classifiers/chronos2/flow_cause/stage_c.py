@@ -9,6 +9,25 @@ class StageCHooks:
     arms = ARMS_C
     power_arms = ("LIN-history", "FLOW-history", "SCALAR-history")
     timing_arm = "FLOW-history"
+    lin_arm, scalar_arm = "LIN-history", "SCALAR-history"
+    flow_arms = tuple(F_ARMS_C)
+    layer2 = {"candidate": "FLOW-history", "controls": ("SHUF-history", "PROXY-history", "SCALAR-history"),
+              "reference": "PRICE-history"}
+
+    @staticmethod
+    def primary_loss(fold_dir, builder, arm, seed):
+        """Per-row primary loss (d_15 pinball) of one run on the fold's test rows (fail-fast)."""
+        from .evaluate import load_preds
+        return _losses_c(load_preds(fold_dir, arm, [seed]), builder.tab.rows["test"]["y"], PRIMARY)[0]
+
+    @staticmethod
+    def candidate_z(fold_dir, arm, seed):
+        from .evaluate import load_preds
+        return load_preds(fold_dir, arm, [seed])[0]["test_zf"]
+
+    @staticmethod
+    def departure_slices(builder):
+        return {}                                   # stage C has no departure-slice gate
 
     @staticmethod
     def family():

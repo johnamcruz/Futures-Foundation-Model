@@ -45,7 +45,7 @@ MIN_N = 30
 REVERSE_V1 = {
     "status": "not available in v1",
     "reason": ("stage A trains no reverse head: the frozen objective is r0 pinball + dZ0 MSE + VICReg "
-               "(contract chronos2_flow_cause_stage_a_v1), and F reads the hidden window's own flow, so a "
+               "(contracts chronos2_flow_cause_stage_a_v1 and v2), and F reads the hidden window's own flow, so a "
                "post-hoc readout of the hidden flow from z_f would leak. Adding a head changes the frozen "
                "contract, so v1 training is unchanged."),
     "proposal": ("next single change (a v2 contract): a reverse head R(Z(t-5), shared price inputs, context-only "
@@ -303,6 +303,8 @@ def load_histories(fold_dir: Path, arms, seeds) -> dict:
     for arm in arms:
         for seed in seeds:
             path = Path(fold_dir) / f"{arm}_seed{seed}" / "report.json"
+            if not path.is_file():         # a run stopped or interrupted mid-way: its per-epoch history
+                path = path.with_name("history.json")
             if path.is_file():
                 rep = json.loads(path.read_text())
                 if isinstance(rep.get("history"), list) and rep["history"] and "val_ssl" in rep["history"][0]:
@@ -353,14 +355,16 @@ def learning_curves(histories: dict, *, candidate: str, controls, reference: str
                                       "candidate_minus_control_readout_skill": ro_gaps}
     missing = sorted({f"{c} seed {sd}" for sd, s in out["per_seed"].items() for c in controls
                       if s["candidate_minus_control_skill"].get(c) is None})
-    shown = bool(seeds) and not missing and all(
-        (s["arms"].get(candidate, {}).get("climb") or 0) > 0
-        and all(s["candidate_minus_control_skill"][c] > 0 for c in controls)
-        for s in out["per_seed"].values())
-    out["learned"] = shown          # descriptive: no interval, no margin (fails closed on a missing run)
-    out["missing"] = missing
-    out["rule"] = (f"{candidate} improves on its first epoch and, at its best epoch, beats every control's best "
-                   f"held-out skill, on every seed, with every control and the same-seed {reference} present "
+    scored = [sd for sd, s in out["per_seed"].items()
+              if all(s["candidate_minus_control_skill"].get(c) is not None for c in controls)]
+    shown = bool(scored) and all(
+        (out["per_seed"][sd]["arms"][candidate].get("climb") or 0) > 0
+        and all(out["per_seed"][sd]["candidate_minus_control_skill"][c] > 0 for c in controls)
+        for sd in scored)
+    out["learned"] = shown          # descriptive: no interval, no margin (fails closed: no scored seed -> no)
+    out["missing"], out["scored_seeds"] = missing, scored
+    out["rule"] = (f"on every seed that has every control and the same-seed {reference} (scored seeds), {candidate} "
+                   "improves on its first epoch and, at its best epoch, beats every control's best held-out skill "
                    "(descriptive, no interval; validation tail)")
     return out
 
@@ -369,7 +373,8 @@ def plot_learning_curves(curves: dict, path: Path, *, candidate: str) -> str | N
     from .report_plot import COLORS, write_line_png
     panels = []
     for key, title in (("val_skill_vs_reference", "HELD-OUT SKILL VS " + curves["reference"]),
-                       ("readout_skill_vs_init", "READOUT SKILL VS INIT")):
+                       ("readout_skill_vs_init", "READOUT SKILL VS INIT"),
+                       ("val_ssl", "VALIDATION SSL LOSS (RAW)")):
         series = []
         for seed, s in curves["per_seed"].items():
             for k, (arm, v) in enumerate(s["arms"].items()):
@@ -380,7 +385,7 @@ def plot_learning_curves(curves: dict, path: Path, *, candidate: str) -> str | N
                                "y": [np.nan if y is None else y for y in ys], "color": COLORS[k % len(COLORS)],
                                "width": 3 if arm == candidate else 1})
         if series:
-            panels.append({"title": title, "series": series, "hline": 0.0})
+            panels.append({"title": title, "series": series, "hline": None if key == "val_ssl" else 0.0})
     if not panels:
         return None
     write_line_png(path, panels)
@@ -425,8 +430,9 @@ def stage_a_layer2(fold_dir: Path, builder, contract: dict, metrics: dict, draws
     seeds = contract["training"]["seeds"]
     rows, norm = builder.tab.rows["test"], builder.tab.norm
     y, days = rows["r0"], rows["day"]
+    from .evaluate import seeds_for
     arms = ("FLOW", "SCALAR", "PROXY", "SHUF", "GEOM")
-    preds = {arm: load_preds(fold_dir, arm, seeds) for arm in arms}
+    preds = {arm: load_preds(fold_dir, arm, seeds_for(contract, arm, ("FLOW", "SCALAR"))) for arm in arms}
     preds["LIN"] = load_preds(fold_dir, "LIN", [seeds[0]])
     med = {arm: [p["test_q"][:, 6] for p in v] for arm, v in preds.items()}
     location = squared_error_skill(med["FLOW"], {"LIN": med["LIN"], "SCALAR": med["SCALAR"]}, y, days, draws)
@@ -460,8 +466,10 @@ def stage_c_layer2(fold_dir: Path, builder, contract: dict, metrics: dict, draws
     seeds = contract["training"]["seeds"]
     rows, norm = builder.tab.rows["test"], builder.tab.norm
     y, days = rows["y"], rows["day"]
+    from .evaluate import seeds_for
     arms = ("FLOW-history", "SCALAR-history", "PROXY-history", "SHUF-history", "PRICE-history")
-    preds = {arm: load_preds(fold_dir, arm, seeds) for arm in arms}
+    preds = {arm: load_preds(fold_dir, arm, seeds_for(contract, arm, ("FLOW-history", "SCALAR-history")))
+             for arm in arms}
     preds["LIN-history"] = load_preds(fold_dir, "LIN-history", [seeds[0]])
     m15, d15 = 4, 1
     scores = {arm: [expected_abs(p["test_q"][:, m15]) for p in v] for arm, v in preds.items()}
@@ -562,6 +570,21 @@ def _slice_lines(name, block, cand, floor) -> list[str]:
     return lines
 
 
+def learning_curves_line(lc: dict, cand: str) -> str:
+    parts = []
+    for seed, s in lc["per_seed"].items():
+        c = s["arms"].get(cand, {})
+        gaps = ", ".join(f"vs {a} {_f(v, '{:+.4f}')}" for a, v in s["candidate_minus_control_skill"].items())
+        parts.append(f"seed {seed}: {cand} climbed {_f(c.get('climb'), '{:+.4f}')} to "
+                     f"{_f(c.get('skill_at_best'), '{:+.4f}')} (readout {_f(c.get('readout_skill_at_best'), '{:+.3f}')})"
+                     + (f"; gap {gaps}" if gaps else ""))
+    verdict = "yes (descriptive)" if lc["learned"] else "not shown"
+    return (f"(held-out skill vs {lc['reference']}'s best validation loss; validation tail, no interval): "
+            f"{'; '.join(parts) or 'no histories'}. Learned: {verdict}"
+            + (f"; scored seeds {', '.join(lc.get('scored_seeds') or []) or 'none'}" )
+            + (f"; missing: {', '.join(lc['missing'])}" if lc.get("missing") else "") + f" ({lc['rule']}).")
+
+
 def markdown_section(l2: dict) -> list[str]:
     """The 'Did it learn the relationship?' section placed at the top of a fold's REPORT.md."""
     cand, floor = l2["candidate"], l2["floor"]
@@ -589,17 +612,7 @@ def markdown_section(l2: dict) -> list[str]:
     rv = l2["reverse_price_to_flow"]
     lines.append(f"4. **Reverse direction (price -> flow): {rv['status']}.** {rv['reason']} Proposal: {rv['proposal']}")
     lc = l2["learning_curves"]
-    parts = []
-    for seed, s in lc["per_seed"].items():
-        c = s["arms"].get(cand, {})
-        gaps = ", ".join(f"vs {a} {_f(v, '{:+.4f}')}" for a, v in s["candidate_minus_control_skill"].items())
-        parts.append(f"seed {seed}: {cand} climbed {_f(c.get('climb'), '{:+.4f}')} to {_f(c.get('skill_at_best'), '{:+.4f}')} "
-                     f"(readout {_f(c.get('readout_skill_at_best'), '{:+.3f}')}); gap {gaps}")
-    lines.append(f"5. **Learning curves** (held-out skill vs {lc['reference']}'s best validation loss; validation "
-                 f"tail, no interval): {'; '.join(parts) or 'no histories'}. Learned: "
-                 f"{'yes (descriptive)' if lc['learned'] else 'not shown'}"
-                 + (f" (missing: {', '.join(lc['missing'])})" if lc.get("missing") else "")
-                 + f" ({lc['rule']}). Plot: "
+    lines.append(f"5. **Learning curves** {learning_curves_line(lc, cand)} Plot: "
                  f"{(l2.get('plots') or {}).get('learning_curves') or 'not written'}"
                  f" ({(l2.get('plots') or {}).get('legend', {}).get('learning_curves', '')}).")
     er = l2["effort_result"]

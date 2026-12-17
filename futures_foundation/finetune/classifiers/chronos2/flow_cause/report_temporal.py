@@ -52,7 +52,9 @@ def slice_grid(builder, preds, lin, draws=1000) -> dict:
     days = test["day"]
     loss_flow = [pinball_rows(p["test_q"][:, PRIMARY], y[:, PRIMARY]) for p in preds["FLOW-history"]]
     loss_lin = [pinball_rows(lin["test_q"][:, PRIMARY], y[:, PRIMARY])] * len(loss_flow)
-    loss_price = [pinball_rows(p["test_q"][:, PRIMARY], y[:, PRIMARY]) for p in preds["PRICE-history"]]
+    from .evaluate import replicate
+    loss_price = replicate([pinball_rows(p["test_q"][:, PRIMARY], y[:, PRIMARY]) for p in preds["PRICE-history"]],
+                           len(loss_flow))
     cells = {
         "build-up, break along the pressure": build & brk & (d15 > 0),
         "build-up, break against the pressure (absorption won)": build & brk & (d15 < 0),
@@ -96,7 +98,9 @@ def pressure_quintiles(builder, preds) -> dict:
 def stage_c_report(fold_dir: Path, builder, contract, metrics, decision) -> dict:
     from .evaluate import load_preds
     seeds = contract["training"]["seeds"]
-    preds = {arm: load_preds(fold_dir, arm, seeds) for arm in ("FLOW-history", "PRICE-history")}
+    from .evaluate import seeds_for
+    preds = {arm: load_preds(fold_dir, arm, seeds_for(contract, arm, ("FLOW-history",)))
+             for arm in ("FLOW-history", "PRICE-history")}
     lin = load_preds(fold_dir, "LIN-history", [0])[0]
     report = {"decision": decision, "slice_grid": slice_grid(builder, preds, lin),
               "pressure_quintiles": pressure_quintiles(builder, preds)}
