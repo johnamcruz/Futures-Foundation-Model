@@ -44,7 +44,8 @@ FORWARD_PRIMARY = ("LIN", "FLOW", "DEPTH_SHUF", "SCALAR", "PRICE", "SHUF")
 REVERSE_PRIMARY = ("REV_PRICE", "FLOW", "DEPTH_SHUF", "SHUF", "SCALAR")
 LEARNED = ("ofi_from_zf", "ad_from_zf", "reverse_head_ofi")       # gating; the z_rev items are reported
 # contract v3.1 (evaluation.learned_it.ad_from_zf = "reported"): ad_from_zf is report-only. Span-1 AD is the hidden
-# token's own time-weighted touch sizes, so the item is a passthrough that cannot fail (R^2 about 1.0): vacuous.
+# token's own time-weighted touch sizes, so the item is a near-passthrough (it fails only with a collapsed or
+# uninformative z_f, which the collapse check and the smoke gate already stop): not informative as a gate.
 LEARNED_V31 = ("ofi_from_zf", "reverse_head_ofi")
 LEARNED_ALLOWED = (LEARNED, LEARNED_V31)
 

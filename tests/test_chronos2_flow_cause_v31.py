@@ -252,7 +252,7 @@ def test_ad_from_zf_gates_under_v3_and_is_reported_only_under_v31():
     m, reports = _passing_metrics()
     m["learned_it"]["ad_from_zf"]["outcome"] = "FAIL"
     assert decision3.stage_a3_fold(m, reports)["outcome"] == "FAIL"              # v3 metrics: no gating key
-    m["learned_it"]["gating"] = list(evaluate3.LEARNED_V31)
+    m["contract_version"], m["learned_it"]["gating"] = "v3.1", list(evaluate3.LEARNED_V31)
     assert decision3.stage_a3_fold(m, reports)["outcome"] == "PASS"
     m["learned_it"]["ofi_from_zf"]["outcome"] = "FAIL"
     assert decision3.stage_a3_fold(m, reports)["outcome"] == "FAIL"              # the rest still gate
@@ -316,3 +316,20 @@ def test_v3_leak_and_lookahead_tests_hold_with_the_v31_options(built, name):
     import test_chronos2_flow_cause_v3_data as v3data
     corpus, depth, _, on, split = built
     getattr(v3data, name)((corpus, depth, on, split))
+
+
+@pytest.mark.parametrize("version,gating", [("v3", evaluate3.LEARNED_V31), ("v3.1", evaluate3.LEARNED),
+                                            ("v4", evaluate3.LEARNED_V31)])
+def test_a_gating_set_from_another_contract_is_stop(version, gating):
+    """Review: a v3 run's metrics cannot carry the v3.1 (shorter) gating set, nor the reverse."""
+    m, reports = _passing_metrics()
+    m["contract_version"], m["learned_it"]["gating"] = version, list(gating)
+    assert decision3.stage_a3_fold(m, reports)["outcome"] == "STOP"
+
+
+def test_a_zero_median_slot_never_gives_an_infinite_delta(built):
+    corpus, _, _, on, _ = built
+    b = ds3.Builder3(corpus, on.d, on.tab)
+    b.n_slot = b.n_slot.copy()
+    b.n_slot[:] = 0.0
+    assert np.isfinite(b.batch("test", _pick(b), "FLOWD")["tok"]).all()

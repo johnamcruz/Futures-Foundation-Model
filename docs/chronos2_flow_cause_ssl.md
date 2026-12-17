@@ -679,7 +679,8 @@ Diagnostics on the saved fold_0inner checkpoints (fold-0 fit data only; no 2022 
   malformed or non-finite value is a STOP. Disclosure: v3.1's configuration was chosen on these same
   fold_0inner rows, so the gate is a necessary check, not an unbiased estimate; the folds decide.
 - `evaluation.learned_it.ad_from_zf = "reported"`: span-1 AD is the hidden token's own time-weighted touch
-  sizes, so the item is a passthrough (R^2 about 1.0) that cannot fail; it is reported, not gating. The
+  sizes, so the item is a near-passthrough that fails only with a collapsed or uninformative z_f (which the
+  collapse check and the smoke gate already stop); it is reported, not gating. The
   decision accepts only the v3 set or the v3.1 set of gating items (anything else is a STOP). Noted, not
   changed: `ofi_from_zf`'s control (ridge from Zw(t)) is tilted, since Zw(t) embeds the span's own bar.
 - Audit pins: `test_z0_is_the_embedding_at_the_span_start` (z0 = Zw(t-s), dZ = Zw(t) - Zw(t-s), LIN reads

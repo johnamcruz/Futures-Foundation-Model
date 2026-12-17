@@ -19,7 +19,7 @@ else failed; otherwise FAIL.
 from __future__ import annotations
 
 from .decision import _combine
-from .evaluate3 import CANDIDATE, FORWARD_PRIMARY, HOLM_FAMILY, LEARNED, LEARNED_ALLOWED, REVERSE_PRIMARY
+from .evaluate3 import CANDIDATE, FORWARD_PRIMARY, HOLM_FAMILY, LEARNED, LEARNED_ALLOWED, LEARNED_V31, REVERSE_PRIMARY
 from .stats import holm
 
 SLICES = ("strong_effort_top_decile", "weak_effort_bottom_tercile")
@@ -75,6 +75,9 @@ def _decide(metrics: dict, run_reports: dict) -> dict:
     gating = tuple(metrics["learned_it"].get("gating", LEARNED))    # v3 metrics: all three
     if gating not in LEARNED_ALLOWED:
         return _stop(f"learned-it gating items {list(gating)} are not a contract's set: fail closed")
+    version = metrics.get("contract_version", "v3")       # the gating set must be its own contract's (review)
+    if {"v3": LEARNED, "v3.1": LEARNED_V31}.get(version) != gating:
+        return _stop(f"learned-it gating items {list(gating)} do not match contract {version!r}: fail closed")
     for name in gating:
         t = metrics["learned_it"][name]
         if t["outcome"] != "PASS":

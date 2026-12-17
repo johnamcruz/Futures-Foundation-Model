@@ -340,7 +340,8 @@ class Builder3:
     def minute_delta(self, src, minutes) -> np.ndarray:
         """Per-minute signed aggression (bv - sv) / N_slot(minute), raw (linear in the delta, unscaled)."""
         sc = self.c.scal[src, minutes]
-        return (np.nan_to_num(sc[..., SC["bv"]]) - np.nan_to_num(sc[..., SC["sv"]])) / self.n_slot[minutes]
+        slot = np.maximum(self.n_slot[minutes], 1.0)        # a zero-median slot never divides by zero (review)
+        return (np.nan_to_num(sc[..., SC["bv"]]) - np.nan_to_num(sc[..., SC["sv"]])) / slot
 
     # -------------------------------------------------------------- shared pieces
     def zw(self, s, anchor_t):

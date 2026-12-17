@@ -115,7 +115,8 @@ def stage_a3_report(fold_dir: Path, builder, contract: dict, metrics: dict, deci
         "superiority_forward": {name: _keep(metrics["primary_forward"][name]) for name in FORWARD_PRIMARY},
         "superiority_reverse": {name: _keep(metrics["primary_reverse"][name]) for name in REVERSE_PRIMARY},
         "learned_it": {name: {k: metrics["learned_it"][name][k] for k in
-                              ("r2_candidate", "r2_control", "point", "lower", "upper", "outcome")} for name in LEARNED},
+                              ("r2_candidate", "r2_control", "point", "lower", "upper", "outcome")}
+                       for name in metrics["learned_it"].get("gating", LEARNED)},      # the gating items only
         "learned_it_reported": {name: {k: t[k] for k in ("r2_candidate", "r2_control", "point", "lower", "upper")}
                                 for name, t in metrics["learned_it"].get("reported", {}).items()},
         "impact": metrics["impact"], "impact_control_PRICE": metrics["impact_control_PRICE"],
@@ -211,7 +212,8 @@ def layer2_lines3(report: dict) -> list[str]:
         f"{k} {v['r2_candidate']:.3f} vs {v['r2_control']:.3f}, {_iv(v, '{:.3f}')} ({v['outcome']})"
         for k, v in u["learned_it"].items()))
     if u.get("learned_it_reported"):
-        lines.append("- Reported, not gating (z_rev vs the context-only Zw(t-1); FLOWD z_f vs FLOW z_f): " + "; ".join(
+        lines.append("- Reported, not gating (z_rev vs the context-only Zw(t-1); FLOWD z_f vs FLOW z_f; v3.1: ad_from_zf, "
+                     "a near-passthrough): " + "; ".join(
             f"{k} {v['r2_candidate']:.3f} vs {v['r2_control']:.3f}, {_iv(v, '{:.3f}')}"
             for k, v in u["learned_it_reported"].items()))
     im, ic = u["impact"], u["impact_control_PRICE"]

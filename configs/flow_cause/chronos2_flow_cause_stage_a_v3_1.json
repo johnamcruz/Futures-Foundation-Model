@@ -365,7 +365,7 @@
     },
     {
       "change": "evaluation.learned_it.ad_from_zf = reported (not gating)",
-      "reason": "span-1 AD equals the hidden token's own time-weighted touch sizes, so the item is a passthrough (R^2 about 1.0) that cannot fail: a vacuous gate. ofi_from_zf keeps gating; noted (not changed) that its control, ridge from Zw(t), is tilted because Zw(t) embeds the span's own bar"
+      "reason": "span-1 AD equals the hidden token's own time-weighted touch sizes (dataset3.span_ad; the forward view keeps that minute's touch twm channels), so the item is a near-passthrough: it can fail only with a collapsed or uninformative z_f, which the collapse check and the smoke gate already stop. Not informative as a gate. ofi_from_zf keeps gating; noted (not changed) that its control, ridge from Zw(t), is tilted because Zw(t) embeds the span's own bar"
     },
     {
       "change": "tests pinning z0 = Zw(t-s) and sigma's window (t-s-64 .. t-s-1)",

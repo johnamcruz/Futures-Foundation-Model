@@ -69,7 +69,15 @@ def test_metrics_decision_report_and_export(fold31, tmp_path):
     result = decision3.stage_a3_fold(metrics, reports)
     assert result["outcome"] in {"PASS", "FAIL", "INCONCLUSIVE", "STOP"}
     assert not any("ad_from_zf" in r for r in result["reasons"])
+    power = StageA31Hooks.power(out, b, contract)                     # what the smoke gate reads (review)
+    from futures_foundation.finetune.classifiers.chronos2.flow_cause.checks import collapse_check
+    with np.load(out / "FLOWD_seed0" / "pred.npz") as p:
+        col = contract["evaluation"]["collapse"]
+        assert power["collapse_FLOWD_seed0"] == collapse_check(p["test_zf"], rank_min=col["effective_rank_min"],
+                                                               std_min=col["std_min"], std_frac=col["std_frac"])
+    assert np.isfinite(power["tests"]["LIN"]["point"])
     rep = report3.stage_a3_report(out, b, contract, metrics, result)
+    assert set(rep["layer2"]["use_it"]["learned_it"]) == set(evaluate3.LEARNED_V31)
     md = report3.markdown_fold3("A", "t", metrics, result, rep)
     assert "Non-inferiority" in md
     best = torch.load(out / "FLOWD_seed0" / "best_state.pt", map_location="cpu", weights_only=False)["state"]
