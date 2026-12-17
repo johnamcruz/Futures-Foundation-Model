@@ -16,8 +16,9 @@ ARMS = ds3.ARMS3
 def depth_for(runner, contract) -> dict:
     """Depth arrays of the usable sessions (the corpus's order), loaded once per process."""
     usable = runner.sessions(contract)["usable"]
+    key = tuple(usable)
     cached = getattr(runner, "_depth3", None)
-    if cached is not None and cached[0] == len(usable):
+    if cached is not None and cached[0] == key:
         return cached[1]
     from . import ofi as fc_ofi
     cache = runner.ensure_depth(contract)
@@ -26,7 +27,7 @@ def depth_for(runner, contract) -> dict:
     ofi_cache = runner.ensure_ofi(contract)
     runner.log(f"ofi: loading {len(usable)} sessions from {ofi_cache}")
     depth.update(fc_ofi.load_ofi(ofi_cache, usable))      # baselines and targets only, never inputs
-    runner._depth3 = (len(usable), depth)
+    runner._depth3 = (key, depth)
     return depth
 
 

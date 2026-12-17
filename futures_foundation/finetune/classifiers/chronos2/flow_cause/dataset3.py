@@ -53,7 +53,12 @@ TOUCH_CHANNELS = tuple(dfx.TOUCH_SERIES)
 HIDDEN_DEPTH_KEPT = ()                      # gate outcome: nothing of a hidden minute's depth is an input
 GATE_RESULT = {"sessions": "fold-0 fit 2021-05-03..2021-12-31, chronological 70/30 inner split (101 / 45 sessions)",
                "flux_rel_d1plus_alone_r2": 0.3840, "d0_standalone_r2": 0.4645, "d0_gain_over_delta_aggressor": 0.0755,
-               "rule": "keep d0 iff standalone < 0.05 and gain < 0.01", "branch": "zero all hidden depth"}
+               "rule": "keep d0 iff standalone < 0.05 and gain < 0.01", "branch": "zero all hidden depth",
+               # the same gate, same split, applied after the review to the other span-derived inputs
+               "aggregate_trade_ladder_span1": {"standalone_r2": 0.5987, "gain": 0.0521, "branch": "zero"},
+               "span_geometry": {"standalone_r2": 0.2716, "gain": 0.0439, "branch": "zero"}}
+SPAN_GEOMETRY_INPUT = False      # gate: the span's high-vwap / vwap-low columns are zero (layout kept, PRICE_DIM 182)
+AGG_LADDER_INPUT = False         # gate: the aggregate token's trade ladder is zero in the forward view
 CONTEXT_TOUCH_SUMS = ("bid_add", "bid_rem", "ask_add", "ask_rem")
 PATH_DIM = 5 * MAX_SPAN                     # (open, high, low, close - anchor close) / sigma + flag, x 5
 REV_TARGETS = ("log1p_buy_volume", "log1p_sell_volume", "log1p_trades",
@@ -202,6 +207,8 @@ def price_inputs3(corpus: ds.Corpus, depth: dict, s, t, spans, sigma) -> np.ndar
     agg = depth["agg_sp"][s, t - DECISIONS[0], k]
     vwap, high, low = agg[:, 0], agg[:, 1], agg[:, 2]
     geom_hi, geom_lo = (high - vwap) / TICK, (vwap - low) / TICK
+    if not SPAN_GEOMETRY_INPUT:      # pre-registered gate (GATE_RESULT): the span's range is hidden-move information
+        geom_hi, geom_lo = np.zeros_like(geom_hi), np.zeros_like(geom_lo)
     anchor = corpus.scal[s, t - spans - 1, SC["vwap"]]
     minutes = (t - spans - PRICE_CONTEXT)[:, None] + np.arange(PRICE_CONTEXT)[None, :]
     ctx = np.stack([(corpus.scal[s[:, None], minutes, SC[name]] - anchor[:, None]) / TICK
@@ -345,6 +352,8 @@ class Builder3:
         ladders = c.ladder[flat_s, flat_m].astype(np.float64).reshape(b, WINDOW, 3, LADDER_BINS)
         ladders[hidden] = 0.0             # hidden minutes: no per-minute ladder (order-free aggregate only)
         agg = self.d["agg_ladder_sp"][src, t - DECISIONS[0], span_index(spans)].astype(np.float64)
+        if not AGG_LADDER_INPUT:     # pre-registered gate (GATE_RESULT): at span 1 it is the hidden minute's ladder
+            agg = np.zeros_like(agg)
         lad = (np.log1p(np.concatenate([ladders, agg[:, None]], 1)) / self.ladder_scale).astype(np.float32)
         types = np.full((b, WINDOW + 1), TYPE_CONTEXT, np.int64)
         types[:, :WINDOW][hidden] = TYPE_HIDDEN
@@ -469,13 +478,14 @@ class Builder3:
 
     def rev_lin_features(self, s, t, spans, sigma) -> np.ndarray:
         """REV_LIN: price inputs, span price path, log sigma, the last context minute's v2 channels
-        (bv, sv, trades) and its flux_rel totals (log1p)."""
+        (bv, sv, trades) and its flux_rel totals (log1p), and Zw(t) (parity with the reverse head, which reads
+        Zw(t): the embedding of OHLCV bars including the span's volume bar)."""
         last = t - spans - 1
         flow = np.nan_to_num(self.c.scal[s, last][:, [SC["bv"], SC["sv"], SC["trades"]]])
         flux = self.d["flux_rel"][s, last].sum(-1)
         return np.concatenate([self.price(s, t, spans, sigma), span_path(self.c, s, t, spans, sigma),
                                np.log(sigma / TICK)[:, None], np.log1p(np.maximum(flow, 0)),
-                               np.log1p(np.maximum(flux, 0))], 1)
+                               np.log1p(np.maximum(flux, 0)), self.zw(s, t)], 1)
 
     def rev_price_features(self, s, t, spans) -> np.ndarray:
         """REV_PRICE: the price-only embedding readout [Zw(t), Zw(t-s)]."""

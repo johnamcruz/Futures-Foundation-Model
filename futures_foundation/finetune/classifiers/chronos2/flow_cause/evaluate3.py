@@ -42,7 +42,7 @@ REV_ARMS = ("FLOWD", "FLOW", "SCALAR", "DEPTH_SHUF", "SHUF")
 NI_FORWARD, NI_REVERSE = "LIN_OFI_DEPTH_P", "REV_LIN"
 FORWARD_PRIMARY = ("LIN", "FLOW", "DEPTH_SHUF", "SCALAR", "PRICE", "SHUF")
 REVERSE_PRIMARY = ("REV_PRICE", "FLOW", "DEPTH_SHUF", "SHUF", "SCALAR")
-LEARNED = ("ofi_from_zf", "ad_from_zf", "ofi_from_zrev", "ad_from_zrev", "reverse_head_ofi")
+LEARNED = ("ofi_from_zf", "ad_from_zf", "reverse_head_ofi")       # gating; the z_rev items are reported
 SLICE_CONTROL = READOUT_CONTROL = "FLOW"
 NI_FRACTION = 0.02
 IMPACT_RULE = {"bins": 5, "spearman_min": 0.8, "median_abs_log_ratio_max": float(np.log(2.0))}
@@ -103,7 +103,8 @@ def train_mean_reverse_loss(builder, truth: np.ndarray) -> np.ndarray:
 
 def classify_ni(test: dict, delta: float, power_min: float = 0.8) -> dict:
     """Non-inferiority at margin delta: PASS iff the one-sided 5% lower bound > -delta. A non-pass is
-    INCONCLUSIVE when the test had < power_min power to show non-inferiority at a true skill of 0.
+    INCONCLUSIVE when the test had < power_min power to show non-inferiority at a true skill of 0 and the
+    interval still reaches the margin (an upper bound below -delta is FAIL: confidently inferior).
     delta <= 0 (the baseline does not beat its naive reference) is FAIL: nothing to be non-inferior to."""
     finite = all(np.isfinite(test[k]) for k in ("point", "lower", "se")) and np.isfinite(delta)
     if not finite:
@@ -114,6 +115,8 @@ def classify_ni(test: dict, delta: float, power_min: float = 0.8) -> dict:
             outcome = "FAIL"
         elif test["lower"] > -delta:
             outcome = "PASS"
+        elif test["upper"] < -delta:
+            outcome = "FAIL"             # confidently inferior: the whole interval is beyond the margin
         else:
             outcome = "INCONCLUSIVE" if power < power_min else "FAIL"
     return {**test, "delta": float(delta), "power_at_zero": power, "outcome": outcome,
@@ -179,22 +182,31 @@ def learned_it(run_dir, builder, contract: dict, seeds, draws: int) -> dict:
                "ad": lambda r, i: builder.span_ad(r["s"][i], r["t"][i], ones(len(i)))}
     preds = load_preds(run_dir, CANDIDATE, seeds)
     test_idx = np.arange(len(rows["s"]))
-    out = {}
-    for view, key in (("zf", "zf"), ("zrev", "zr")):
-        for name, target in targets.items():
-            y = target(rows, test_idx)
-            cand, ctrl = [], None
-            for p in preds:
-                fit_idx = p["fit_index"]
-                y_fit = target(tr, fit_idx)
-                cand.append(_ridge_from(p[f"fit_{key}"], y_fit, p[f"test_{key}"]))
-                if ctrl is None:            # the control uses the same fit rows (the first seed's)
-                    ctrl = _ridge_from(builder.zw(tr["s"][fit_idx], tr["t"][fit_idx]), y_fit,
-                                       builder.zw(rows["s"], rows["t"]))
-            test = r2_difference(cand, ctrl, y, rows["day"], draws=draws)
-            test["outcome"] = "PASS" if test["lower"] > 0 else "FAIL"
-            test["control"] = "ridge from the price-only Mask embedding Zw(t), same fit rows"
-            out[f"{name}_from_{view}"] = test
+    out, reported = {}, {}
+
+    def readout(arm_preds, key, target):
+        return [_ridge_from(p[f"fit_{key}"], target(tr, p["fit_index"]), p[f"test_{key}"]) for p in arm_preds]
+
+    def zw_ridge(target, lag):
+        fit_idx = preds[0]["fit_index"]      # the control uses the same fit rows (the first seed's)
+        return _ridge_from(builder.zw(tr["s"][fit_idx], tr["t"][fit_idx] - lag), target(tr, fit_idx),
+                           builder.zw(rows["s"], rows["t"] - lag))
+
+    flow_preds = load_preds(run_dir, "FLOW", seeds) if (Path(run_dir) / "FLOW_seed0").is_dir() else None
+    for name, target in targets.items():
+        y = target(rows, test_idx)
+        test = r2_difference(readout(preds, "zf", target), zw_ridge(target, 0), y, rows["day"], draws=draws)
+        test["outcome"] = "PASS" if test["lower"] > 0 else "FAIL"
+        test["control"] = "ridge from the price-only Mask embedding Zw(t), same fit rows"
+        out[f"{name}_from_zf"] = test
+        # reported, not gating: z_rev holds context minutes only (the span is masked), so its fair control is the
+        # context-only embedding Zw(t-1); and FLOWD's z_f beside FLOW's z_f (both see the same token channels, so
+        # this says whether depth adds to the readout, not whether flow is a passthrough)
+        rep = r2_difference(readout(preds, "zr", target), zw_ridge(target, 1), y, rows["day"], draws=draws)
+        reported[f"{name}_from_zrev_vs_Zw(t-1)"] = rep
+        if flow_preds is not None:
+            reported[f"{name}_from_zf_FLOWD_vs_FLOW_zf"] = r2_difference(
+                readout(preds, "zf", target), np.mean(readout(flow_preds, "zf", target), 0), y, rows["day"], draws=draws)
     lin = lin_unit(run_dir)
     y = builder.span_ofi(rows["s"], rows["t"], ones(len(rows["s"])))
     unscale = lambda pred: builder.rev_unscale(pred.astype(np.float64), 1)[:, 9]
@@ -203,6 +215,7 @@ def learned_it(run_dir, builder, contract: dict, seeds, draws: int) -> dict:
     test["outcome"] = "PASS" if test["lower"] > 0 else "FAIL"
     test["control"] = "REV_PRICE's recovered OFI"
     out["reverse_head_ofi"] = test
+    out["reported"] = reported
     return out
 
 
@@ -227,17 +240,23 @@ def impact_curve(builder, median_pred: np.ndarray, rule=IMPACT_RULE) -> dict:
         bins.append({"bin": k, "n": int(sel.sum()), "mean_ad": float(ad[sel].mean()) if sel.any() else None,
                      "realized_slope": _slope(x[sel], realized[sel]) if sel.sum() > 10 else float("nan"),
                      "model_slope": _slope(x[sel], model[sel]) if sel.sum() > 10 else float("nan")})
-    rs = np.asarray([r["realized_slope"] for r in bins])
-    ms = np.asarray([r["model_slope"] for r in bins])
+    gate = impact_gate(np.asarray([r["realized_slope"] for r in bins]), np.asarray([r["model_slope"] for r in bins]), rule)
+    return {"bins": bins, "ad_cutpoints_fit": cuts.tolist(), **gate, "rule": dict(rule)}
+
+
+def impact_gate(rs: np.ndarray, ms: np.ndarray, rule=IMPACT_RULE) -> dict:
+    """PASS iff every bin has both slopes finite and the same sign (ratio > 0), Spearman over the bins >=
+    spearman_min and median |log(model / realized)| <= median_abs_log_ratio_max."""
     ok = np.isfinite(rs) & np.isfinite(ms)
     rho = spearman(rs[ok], ms[ok]) if ok.sum() >= 3 else 0.0
     with np.errstate(divide="ignore", invalid="ignore"):
         ratio = np.where(ok, ms / np.where(rs != 0, rs, np.nan), np.nan)
     log_ratio = np.where(np.isfinite(ratio) & (ratio > 0), np.abs(np.log(np.where(ratio > 0, ratio, 1.0))), np.inf)
     med = float(np.median(log_ratio))
-    passed = bool(ok.all() and rho >= rule["spearman_min"] and med <= rule["median_abs_log_ratio_max"])
-    return {"bins": bins, "ad_cutpoints_fit": cuts.tolist(), "spearman": float(rho), "median_abs_log_ratio": med,
-            "rule": dict(rule), "outcome": "PASS" if passed else "FAIL"}
+    passed = bool(ok.all() and np.isfinite(log_ratio).all() and rho >= rule["spearman_min"]
+                  and med <= rule["median_abs_log_ratio_max"])
+    return {"spearman": float(rho), "median_abs_log_ratio": med, "all_bins_same_sign": bool(np.isfinite(log_ratio).all()),
+            "outcome": "PASS" if passed else "FAIL"}
 
 
 def _passes(test: dict) -> str:

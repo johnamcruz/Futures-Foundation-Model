@@ -85,7 +85,7 @@ def after_run(contract: dict, hooks, fold_dir, builder, arm: str, seed: int) -> 
             ni = hooks.noninferiority(fold_dir, builder, contract, seeds)
             for direction, t in ni.items():
                 numbers[f"noninferiority_{direction}"] = {key: t[key] for key in ("point", "lower", "delta", "outcome")}
-                if t["outcome"] != "PASS":
+                if t["outcome"] in ("FAIL", "INVALID"):   # an underpowered (INCONCLUSIVE) test is left to the decision
                     reasons.append(f"fail-fast: non-inferiority {direction} vs {t['baseline']} is {t['outcome']} "
                                    f"(lower {t['lower']:.4f} vs -delta {-t['delta']:.4f}): the fold's own test, "
                                    "so the fold cannot pass")

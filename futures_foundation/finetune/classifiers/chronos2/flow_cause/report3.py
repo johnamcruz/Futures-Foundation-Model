@@ -116,6 +116,8 @@ def stage_a3_report(fold_dir: Path, builder, contract: dict, metrics: dict, deci
         "superiority_reverse": {name: _keep(metrics["primary_reverse"][name]) for name in REVERSE_PRIMARY},
         "learned_it": {name: {k: metrics["learned_it"][name][k] for k in
                               ("r2_candidate", "r2_control", "point", "lower", "upper", "outcome")} for name in LEARNED},
+        "learned_it_reported": {name: {k: t[k] for k in ("r2_candidate", "r2_control", "point", "lower", "upper")}
+                                for name, t in metrics["learned_it"].get("reported", {}).items()},
         "impact": metrics["impact"], "impact_control_PRICE": metrics["impact_control_PRICE"],
         "reference_ceiling": metrics["reference_ceiling"],
         "lind": _keep(metrics["secondary"]["FLOWD_vs_LIND"]),
@@ -208,6 +210,10 @@ def layer2_lines3(report: dict) -> list[str]:
     lines.append("- Learned it (R^2 FLOWD vs control, difference [5%, 95%]): " + "; ".join(
         f"{k} {v['r2_candidate']:.3f} vs {v['r2_control']:.3f}, {_iv(v, '{:.3f}')} ({v['outcome']})"
         for k, v in u["learned_it"].items()))
+    if u.get("learned_it_reported"):
+        lines.append("- Reported, not gating (z_rev vs the context-only Zw(t-1); FLOWD z_f vs FLOW z_f): " + "; ".join(
+            f"{k} {v['r2_candidate']:.3f} vs {v['r2_control']:.3f}, {_iv(v, '{:.3f}')}"
+            for k, v in u["learned_it_reported"].items()))
     im, ic = u["impact"], u["impact_control_PRICE"]
     lines.append(f"- Impact by AD quintile (ticks per unit OFI; realized / FLOWD / PRICE): " + "; ".join(
         f"AD {b['mean_ad']:.0f}: {b['realized_slope']:.4f} / {b['model_slope']:.4f} / {c['model_slope']:.4f}"

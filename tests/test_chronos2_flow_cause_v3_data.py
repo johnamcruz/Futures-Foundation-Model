@@ -150,6 +150,29 @@ def test_hidden_span_price_never_reaches_forward_inputs(built):
     assert (np.abs(after - before) > 0).all()                   # only the target moved
 
 
+def test_hidden_span_price_shape_never_reaches_forward_inputs(built):
+    """Change the span's SHAPE, not just its level: move only its close and high (bars, minute high/vwap, the
+    span's trade aggregate high and vwap) and its aggregate trade ladder; every forward input is unchanged."""
+    corpus, depth, b, _ = built
+    idx = _pick(b)
+    rows = b.tab.rows["test"]
+    for span in (1, 3):
+        ref = b.batch("test", idx, "FLOWD", spans=np.full(len(idx), span))
+        corpus2, depth2 = copy.deepcopy(corpus), copy.deepcopy(depth)
+        k = ds3.SPANS.index(span)
+        for s, t in zip(rows["s"][idx], rows["t"][idx]):
+            corpus2.csv[s, t - 1, 3] += 7.5                      # the close moves, the open does not
+            corpus2.csv[s, t - 1, 1] += 9.0
+            corpus2.scal[s, t - 1, fx.SC["high"]] += 9.0
+            corpus2.scal[s, t - 1, fx.SC["vwap"]] += 1.25
+            depth2["agg_sp"][s, t - fx.DECISIONS[0], k, 1] += 9.0
+            depth2["agg_sp"][s, t - fx.DECISIONS[0], k, 0] += 1.25
+            depth2["agg_ladder_sp"][s, t - fx.DECISIONS[0], k] = np.roll(depth2["agg_ladder_sp"][s, t - fx.DECISIONS[0], k], 3, -1)
+        got = _rebuild(b, corpus2, depth2).batch("test", idx, "FLOWD", spans=np.full(len(idx), span))
+        for key in FORWARD_KEYS:
+            np.testing.assert_array_equal(got[key], ref[key], err_msg=f"{span}/{key}")
+
+
 def test_hidden_span_depth_from_up_and_down_moves_gives_identical_forward_inputs(built):
     from test_chronos2_flow_cause_depth_features import _move, run
     corpus, depth, b, _ = built
@@ -260,13 +283,18 @@ def test_span5_inputs_equal_the_v2_inputs(built):
     idx = _pick(b)
     s, t = rows["s"][idx], rows["t"][idx]
     sig5 = rows["sigma_sp"][idx, ds3.SPANS.index(5)]
-    np.testing.assert_allclose(ds3.price_inputs3(corpus, depth, s, t, np.full(len(s), 5), sig5),
-                               ds.price_inputs(corpus, s, t, sig5))
+    p3 = ds3.price_inputs3(corpus, depth, s, t, np.full(len(s), 5), sig5)
+    p2 = ds.price_inputs(corpus, s, t, sig5)
+    keep = np.ones(p2.shape[1], bool)
+    keep[1:5] = False                                            # the span geometry: zero by the gate in v3
+    np.testing.assert_allclose(p3[:, keep], p2[:, keep])
+    assert (p3[:, 1:5] == 0).all() and (p2[:, 1:5] != 0).any()
     v2.tab.norm = b.tab.norm                                     # same train sessions -> same channel stats
     tok2, lad2 = v2.tokens(s, t, arm="FLOW", block="test")
     tok3, lad3, _ = b.tokens(s, t, np.full(len(s), 5))
     np.testing.assert_array_equal(tok3, tok2)
-    np.testing.assert_array_equal(lad3, lad2)
+    np.testing.assert_array_equal(lad3[:, :64], lad2[:, :64])
+    assert (lad3[:, 64] == 0).all() and lad2[:, 64].any()       # the aggregate ladder: zero by the gate in v3
 
 
 def test_fitted_quantities_use_training_sessions_only(built):
@@ -445,5 +473,7 @@ def test_learned_it_reads_ofi_and_depth_from_z_beyond_the_price_embedding(built,
             np.savez(d / "pred.npz", fit_index=fit_idx, fit_zf=z(tgt(tr, fit_idx)), test_zf=z(tgt(te, ti)),
                      fit_zr=z(tgt(tr, fit_idx)), test_zr=z(tgt(te, ti)), test_rev=rev)
         out = evaluate3.learned_it(tmp_path, b, {}, [0, 1], draws=200)
-        assert set(out) == set(evaluate3.LEARNED)
-        assert {v["outcome"] for v in out.values()} == {outcome}, {k: (v["outcome"], v["lower"]) for k, v in out.items()}
+        assert set(out) - {"reported"} == set(evaluate3.LEARNED)
+        gating = {k: v for k, v in out.items() if k != "reported"}
+        assert {v["outcome"] for v in gating.values()} == {outcome}, {k: (v["outcome"], v["lower"]) for k, v in gating.items()}
+        assert {"ofi_from_zrev_vs_Zw(t-1)", "ad_from_zrev_vs_Zw(t-1)"} <= set(out["reported"])

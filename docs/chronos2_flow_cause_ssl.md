@@ -368,13 +368,14 @@ and `artifact.export_checkpoint(config_extra=...)`.
 
 ### Inputs (and what the hidden span keeps, and why)
 
-- **Price inputs (every arm):** the v2 layout with HIDDEN = s (PRICE_DIM 182). They are anchored on
-  the last context minute and use the span's own geometry; z0 = Zw(t-s).
+- **Price inputs (every arm):** the v2 layout with HIDDEN = s (PRICE_DIM 182), anchored on the last
+  context minute; z0 = Zw(t-s). The span's geometry columns (high-vwap, vwap-low) are zero (gate below).
 - **Flow tokens (FLOW, FLOWD, SCALAR, DEPTH_SHUF, SHUF):**
   - v2 channels for all 64 minutes;
   - a hidden flag and a token type per row (context, hidden, aggregate, masked);
   - per-minute ladders zeroed in hidden minutes;
-  - an aggregate token holding the span's order-free trade ladder, centred on the span vwap.
+  - an aggregate token whose trade ladder is zero (gate below). At span 1 it would be the hidden
+    minute's own ladder re-centred on its vwap.
 - **Depth inputs (FLOWD, DEPTH_SHUF, SHUF only; FLOW and SCALAR have no depth module).** These are
   per-minute arrays from the depth cache (`depth_features.py`):
 
@@ -412,8 +413,18 @@ and `artifact.export_checkpoint(config_extra=...)`.
     `test_no_hidden_minute_depth_reaches_any_depth_arm`; keeping hidden flux_rel fails it.
   - Reverse: the span's depth stays a target. Recovering what happened in the book from the price is
     the point.
+  - Review extension: the same gate, on the same split, was applied to the other span-derived inputs.
+
+    | Input | Standalone R^2 | Gain | Result |
+    |---|---|---|---|
+    | span-1 aggregate trade ladder | 0.599 | 0.052 | zeroed |
+    | span geometry | 0.272 | 0.044 | zeroed, in every arm |
+
+    Kept: the hidden minutes' v2 trade channels (the flow under study) and their L1 touch sizes (R^2
+    0.002 alone).
   - Other forward-view checks: `test_hidden_span_price_never_reaches_forward_inputs` (shift the
-    span's prices, no input changes), `test_no_lookahead_minutes_at_or_after_t_never_reach_a_row`,
+    span's prices) and `test_hidden_span_price_shape_never_reaches_forward_inputs` (change its shape:
+    close, high, vwap, aggregate ladder); no input changes in either. `test_no_lookahead_minutes_at_or_after_t_never_reach_a_row`,
     `test_token_minute_k_is_minute_t_minus_64_plus_k` (window alignment). An earlier 70-session check
     (2021-05..08) first showed the distance >= 1 effect (R^2 0.54 alone, as much as the delta).
 - **Arm controls:**
@@ -435,7 +446,8 @@ and `artifact.export_checkpoint(config_extra=...)`.
 - The reverse view of the same row zeroes every hidden minute's flow and depth and the aggregate
   token, and types those tokens "masked". Both views go through the same encoder in one call.
 - The reverse head reads [Zw(t), price inputs, the span price path ((o, h, l, c - anchor close) /
-  sigma per span minute, padded to 5 with a flag), z_rev]. Volume is never a reverse input.
+  sigma per span minute, padded to 5 with a flag), z_rev]. The path carries no volume, but Zw(t) embeds
+  the span's OHLCV bar including its volume, so REV_LIN also gets Zw(t) (parity; review finding).
 - Ten targets: log1p of the span's buy volume, sell volume and trades; log1p of the span's flux_rel
   totals for bid add/rem and ask add/rem; the signed depth change per side (book_rel_end sum at t-1
   minus at t-s-1); and the span's OFI (`ofi.py`). They are standardized per span with fold-train
@@ -444,14 +456,14 @@ and `artifact.export_checkpoint(config_extra=...)`.
 - Total loss = forward (pinball + 0.5 dZ + VICReg) + 1.0 x reverse. Selection uses the same total at
   span 1.
 - Closed-form baselines, fitted in the deterministic LIN unit on training rows:
-  - REV_LIN: ridge on the price inputs, the path, log sigma, and the last context minute's bv, sv,
-    trades and flux_rel totals;
+  - REV_LIN: ridge on the price inputs, the path, log sigma, the last context minute's bv, sv,
+    trades and flux_rel totals, and Zw(t);
   - REV_PRICE: ridge on [Zw(t), Zw(t-s)].
 
   The same unit also fits the forward linear baselines (pinball, spans 1 and 5): LIN, LIND (LIN plus
   the last context minute's depth, its book inside the ~10-level view) and the OFI baselines below.
-- Disclosure: Zw(t) embeds OHLCV bars that include the hidden span's volume bar. Read reverse FLOWD
-  over REV_PRICE, which shares that input, beside reverse FLOWD over REV_LIN.
+- Disclosure: Zw(t) embeds OHLCV bars that include the hidden span's volume bar. FLOWD's reverse head,
+  REV_PRICE and REV_LIN all read it.
 
 ### OFI and AD (baselines and targets, never inputs)
 
@@ -505,24 +517,32 @@ checkpoint. Beating the paper's linear model is not required.
       delta = 0.02 x S_b and S_b = 1 - sum L_baseline / sum L_climatology (pinball; climatology = the
       unconditional training quantiles of r0_1) on the same test rows. Reverse: the same over REV_LIN, with
       S_b against the training-mean predictor (MSE). delta <= 0 is FAIL. Beating the baseline is a reported
-      bonus. Metrics record the formula, S_b and delta.
+      bonus. An interval wholly below -delta is FAIL (confidently inferior). Metrics record the formula,
+      S_b and delta.
     - **Superiority** (one-sided 5% lower bound > 0 and every FLOWD seed positive). Forward over LIN, FLOW,
       DEPTH_SHUF, SCALAR, PRICE and SHUF. Reverse over REV_PRICE, FLOW, DEPTH_SHUF, SHUF and SCALAR. Forward
       SESOIs (for power and reporting): LIN 0.02, FLOW 0.005, DEPTH_SHUF 0.005, SCALAR 0.01, PRICE 0.05,
       SHUF 0.02. Reverse SESOIs: REV_PRICE 0.02, FLOW 0.005, DEPTH_SHUF 0.005, SHUF 0.02, SCALAR 0.01.
     - **Learned it.** On test rows, with ridges fit on the run's fit rows only:
-      - the span OFI and the span AD from FLOWD's frozen z_f, and again from its reverse-view z_rev, each
-        beat the same ridge from the price-only Mask embedding Zw(t) (same 128 dimensions, same fit rows).
-        The gate is the R^2 difference: day-block bootstrap with seeds resampled, lower bound > 0;
+      - the span OFI and the span AD from FLOWD's frozen z_f beat the same ridge from the price-only Mask
+        embedding Zw(t) (same 128 dimensions, same fit rows). The gate is the R^2 difference: day-block
+        bootstrap with seeds resampled, lower bound > 0;
       - the reverse head's recovered OFI beats REV_PRICE's;
       - the impact slope matches. Within the fit AD quintiles, the slope of FLOWD's predicted median move (in
         ticks) on OFI tracks the realized slope: Spearman over the 5 bins >= 0.8, and median
-        |log(model / realized)| <= log 2. These thresholds were pre-registered before any real data. The PRICE
+        |log(model / realized)| <= log 2, with every bin's slopes of the same sign (a review fix). These
+        thresholds were pre-registered before any real data. The PRICE
         arm is reported as a control, and the layer-2 plot `layer2_impact_by_depth.png` shows the 1/depth
         curve.
     - the departure slices (FLOWD over FLOW), the S6 readout (FLOWD z over FLOW z).
   - INCONCLUSIVE when every failing item is an underpowered primary (superiority below 0.8 power at its
     SESOI; non-inferiority below 0.8 power at a true skill of 0) and nothing else failed. Otherwise FAIL.
+  - Reported, not gating:
+    - OFI and AD from the reverse-view z_rev, against the context-only Zw(t-1). z_rev sees no span
+      minute, so a Zw(t) control made the item unpassable (review finding 1).
+    - FLOWD's z_f against FLOW's z_f. Span-1 AD equals the hidden token's time-weighted touch sizes,
+      so "AD from z_f" is close to a passthrough. That is fine for "usable from the checkpoint";
+      whether depth adds is this comparison (review finding 5, answered).
   - Holm secondaries (reported): FLOWD vs GEOM and LIND; dZ FLOWD vs FLOW; span-5 FLOWD vs LIN, SCALAR, FLOW.
 - **Fail-fast order (dev folds 0-2; `fail_fast3.py`):** the LIN unit -> FLOWD s0 -> FLOW s0 -> SCALAR s0 ->
   DEPTH_SHUF, SHUF, GEOM, PRICE -> FLOWD, FLOW, SCALAR on seeds 1-2.
@@ -530,7 +550,7 @@ checkpoint. Beating the paper's linear model is not required.
   checks this.
   - After FLOWD sk: forward over LIN below 0; reverse over REV_PRICE below 0; z collapse.
   - After the last FLOWD seed: the fold's own non-inferiority tests (same rows, seeds, draws and bootstrap
-    seed as the decision) are not PASS.
+    seed as the decision) are FAIL. An underpowered INCONCLUSIVE is left to the decision.
   - After FLOW / SCALAR sk: FLOWD sk below it, forward or reverse. After FLOW, also a departure slice below.
   - After DEPTH_SHUF and SHUF (forward and reverse) and PRICE (forward): FLOWD s0 below it.
   - Before training: a slice with n < 100.

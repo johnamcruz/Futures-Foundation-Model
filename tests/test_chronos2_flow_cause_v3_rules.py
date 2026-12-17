@@ -181,7 +181,7 @@ def test_non_primary_requirements_block_pass_and_inconclusive(passing, which):
     elif which == "readout":
         m["readout_S6"]["outcome"] = "FAIL"
     elif which == "learned":
-        m["learned_it"]["ad_from_zrev"]["outcome"] = "FAIL"
+        m["learned_it"]["ad_from_zf"]["outcome"] = "FAIL"
     else:
         m["impact"]["outcome"] = "FAIL"
     assert decision3.stage_a3_fold(m, REPORTS)["outcome"] == "FAIL"
@@ -190,11 +190,12 @@ def test_non_primary_requirements_block_pass_and_inconclusive(passing, which):
 
 
 def test_noninferiority_margin_and_its_edge_cases():
-    base = {"point": -0.005, "lower": -0.008, "se": 0.002, "per_seed": [-0.005]}
+    base = {"point": -0.005, "lower": -0.008, "upper": -0.002, "se": 0.002, "per_seed": [-0.005]}
     assert evaluate3.classify_ni(base, 0.01)["outcome"] == "PASS"            # -0.008 > -0.01
     assert evaluate3.classify_ni(base, 0.006)["outcome"] != "PASS"           # point -0.005 inside, bound -0.008 not
     assert evaluate3.classify_ni(base, 0.005)["outcome"] == "FAIL"           # powered miss
     assert evaluate3.classify_ni(dict(base, se=0.05), 0.005)["outcome"] == "INCONCLUSIVE"
+    assert evaluate3.classify_ni(dict(base, se=0.05, upper=-0.006), 0.005)["outcome"] == "FAIL"   # confidently inferior
     assert evaluate3.classify_ni(dict(base, lower=0.001), 0.01)["superior_bonus"]
     assert evaluate3.classify_ni(base, 0.0)["outcome"] == "FAIL"             # baseline no better than naive
     assert evaluate3.classify_ni(base, -0.01)["outcome"] == "FAIL"
@@ -456,3 +457,26 @@ def test_export_config_describes_the_v3_encoder():
     assert config["depth_inputs"]["hidden_minutes_keep"] == []
     assert config["depth_inputs"]["hidden_minutes_rule"]["branch"] == "zero all hidden depth"
     assert "ofi" in config["reverse_head"]["targets"]
+
+
+def test_fail_fast_leaves_an_underpowered_noninferiority_to_the_decision():
+    """An INCONCLUSIVE non-inferiority does not fail-fast STOP (the decision may call it INCONCLUSIVE)."""
+    fx = loss_fixture(2, {**GOOD, "LIN_OFI_DEPTH_P": 0.2})
+    hooks = FixtureHooks(fx)
+    hooks.noninferiority = lambda *a: {"forward": {"outcome": "INCONCLUSIVE", "baseline": "b", "lower": -1.0,
+                                                   "delta": 0.01, "point": -0.5},
+                                       "reverse": {"outcome": "PASS", "baseline": "r", "lower": 0.0, "delta": 0.01,
+                                                   "point": 0.1}}
+    reasons, numbers = fail_fast3.after_run(_contract(), hooks, None, _builder(fx), "FLOWD", 2)
+    assert not any("non-inferiority" in r for r in reasons) and numbers["noninferiority_forward"]["outcome"] == "INCONCLUSIVE"
+
+
+def test_impact_rule_rejects_a_wrong_sign_bin():
+    """The reviewer's counterexample: Spearman 1.0 and median |log ratio| 0.405 < log 2, two bins wrong-signed."""
+    rs, ms = np.asarray([5, 4, 3, 2, 1.0]), np.asarray([4, 3, 2, -1, -2.0])
+    out = evaluate3.impact_gate(rs, ms)
+    assert out["spearman"] == pytest.approx(1.0) and out["outcome"] == "FAIL" and not out["all_bins_same_sign"]
+    assert evaluate3.impact_gate(rs, rs * 1.5)["outcome"] == "PASS"
+    assert evaluate3.impact_gate(rs, rs * 2.5)["outcome"] == "FAIL"
+    assert evaluate3.impact_gate(rs, rs[::-1])["outcome"] == "FAIL"
+    assert evaluate3.impact_gate(rs, np.where(np.arange(5) == 2, np.nan, rs))["outcome"] == "FAIL"
