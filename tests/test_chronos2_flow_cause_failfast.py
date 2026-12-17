@@ -359,6 +359,21 @@ def test_quick_smoke_is_not_resumed_as_a_full_run(tmp_path, monkeypatch, planted
     assert runner.run_stage("A", hooks) == "REFUSED" and hooks.calls == []
 
 
+def test_quick_smoke_never_reaches_fold3_or_final(tmp_path, monkeypatch):
+    from futures_foundation.orchestration import flow_cause_cli as cli
+    runner, _ = _runner(tmp_path, monkeypatch)
+    for k in ("0", "1", "2"):
+        runner.mark(f"A/{k}/decision", {"outcome": "PASS"})
+    runner.mark("A/retention_after", {"ok": True})
+    runner.mark("C/pre_fold_stop", {"outcome": "STOP", "reasons": ["x"]})
+    runner.mark("smoke_A", {"budget": {}, "quick": True})
+    assert cli.fold3(runner) == "REFUSED"
+    assert not (runner.paths.work_dir / "fold3_ledger.json").exists()       # no look recorded
+    runner.run_dir.mkdir(parents=True, exist_ok=True)
+    (runner.run_dir / "fold3_summary.json").write_text(json.dumps({"outcomes": {"A": "PASS"}}))
+    assert cli.final(runner, "A") == "REFUSED"
+
+
 def test_final_refuses_changed_code(tmp_path, monkeypatch):
     from futures_foundation.orchestration import flow_cause_cli as cli
     runner, _ = _runner(tmp_path, monkeypatch)

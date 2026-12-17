@@ -43,6 +43,11 @@ def _write_run_summary(runner: Runner, outcomes: dict) -> None:
     (runner.run_dir / "RUN_SUMMARY.md").write_text("\n".join(lines) + "\n")
 
 
+def _quick_smoke(runner: Runner, stages) -> bool:
+    """A run id whose recorded smoke used the quick budget never reaches fold 3 or final."""
+    return any((runner.done(f"smoke_{stage}") or {}).get("quick") for stage in stages)
+
+
 def fold3(runner: Runner) -> str:
     """One look at fold 3 (2025) for every frozen stage whose dev folds passed (S-1).
 
@@ -52,8 +57,8 @@ def fold3(runner: Runner) -> str:
     same run id may resume an interrupted look until its decision is written, any other run
     id is refused. Stage B, design pending, is excluded and has no untouched fold later.
     """
-    if runner.quick:
-        runner.log("fold3 refused: quick runs never look at fold 3")
+    if runner.quick or _quick_smoke(runner, ("A", "C")):
+        runner.log("fold3 refused: quick runs (or a run id whose smoke was quick) never look at fold 3")
         return "REFUSED"
     ledger_path = runner.paths.work_dir / "fold3_ledger.json"
     ledger = json.loads(ledger_path.read_text()) if ledger_path.is_file() else {"looks": []}
@@ -130,8 +135,8 @@ def fold3(runner: Runner) -> str:
 
 def final(runner: Runner, stage: str) -> str:
     """Train the frozen procedure on all data (2021-05 -> 2025-11). It has no evaluation of its own."""
-    if runner.quick:
-        runner.log("final refused: quick run")
+    if runner.quick or _quick_smoke(runner, (stage,)):
+        runner.log("final refused: quick run (or a run id whose smoke was quick)")
         return "REFUSED"
     path = runner.run_dir / "fold3_summary.json"
     if not path.is_file() or json.loads(path.read_text())["outcomes"].get(stage) != "PASS":
