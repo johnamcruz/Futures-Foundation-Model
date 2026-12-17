@@ -47,6 +47,7 @@ class Paths:
     base_snapshot: Path
     work_dir: Path
     contracts_dir: Path
+    reuse_cache_dirs: tuple = ()      # read-only cache roots (<root>/<kind>/<identity>); never built into
 
 
 class Refused(RuntimeError):
@@ -82,8 +83,9 @@ def _default(o):
 
 class Runner:
     def __init__(self, paths: Paths, run_id: str, *, device: str = "mps", quick: bool = False,
-                 workers: int = 6):
+                 workers: int = 6, contract_versions: dict | None = None):
         self.paths, self.run_id, self.device, self.quick, self.workers = paths, run_id, device, quick, workers
+        self.contract_versions = dict(contract_versions or {})     # stage -> "v3"; default: STAGE_CONTRACTS
         self.run_dir = paths.work_dir / "runs" / run_id
         self.run_dir.mkdir(parents=True, exist_ok=True)
         self.state_path = self.run_dir / "state.json"
@@ -126,8 +128,12 @@ class Runner:
     def unlock(self) -> None:
         (self.run_dir / "lock.pid").unlink(missing_ok=True)
 
+    def contract_file(self, stage: str) -> str:
+        version = self.contract_versions.get(stage)
+        return STAGE_CONTRACTS[stage] if version is None else f"chronos2_flow_cause_stage_{stage.lower()}_{version}.json"
+
     def contract(self, stage: str) -> dict:
-        contract = fc_contract.load_contract(self.paths.contracts_dir / STAGE_CONTRACTS[stage])
+        contract = fc_contract.load_contract(self.paths.contracts_dir / self.contract_file(stage))
         key = f"contract_sha_{stage}"
         recorded = self.state.get(key)
         if recorded and recorded != contract["_sha256"]:
@@ -194,11 +200,23 @@ class Runner:
         days = fc_store.trading_weekdays(store.flow_days, u["data_start"], u["data_end"])
         return [d for d in days if store.day_path(d).is_file()] , days
 
+    def reuse(self, kind: str, ident: str, marker: str) -> Path | None:
+        """A finished cache ``<root>/<kind>/<ident>`` under a read-only reuse root (never written to).
+        A root holding the identity without its completion marker is refused (a build may be running)."""
+        for root in self.paths.reuse_cache_dirs:
+            path = Path(root) / kind / ident
+            if (path / marker).is_file():
+                return path
+            if path.is_dir():
+                raise Refused(f"{kind} cache {path} exists but has no {marker} (incomplete or still building); "
+                              "wait for it or drop that --reuse-cache-dir")
+        return None
+
     def ensure_features(self, contract: dict) -> Path:
         unit = "features"
         cache = self.paths.work_dir / "cache" / "features"
         if self.done(unit):
-            return cache / self.done(unit)["identity"]
+            return Path(self.done(unit).get("dir") or cache / self.done(unit)["identity"])
         days, _ = self.candidate_days(contract)
         store = fc_store.StoreIndex.open(self.paths.store_root)
         ident = fx.feature_identity(
@@ -206,6 +224,11 @@ class Runner:
             csv_sha=fc_store.sha256_file(self.paths.data_dir / "NQ_1min.csv"),
             code_sha=fx.code_identity([LIB / "features.py", LIB / "touch.py", LIB / "store.py"]),
             days=days)
+        found = self.reuse("features", ident, "metas.json")
+        if found is not None:
+            self.log(f"feature cache: reusing {found} (read-only)")
+            self.mark(unit, {"identity": ident, "days": len(days), "dir": str(found), "reused": True})
+            return found
         out = cache / ident
         self.log(f"feature cache: {len(days)} days -> {out}")
         t0 = time.time()
@@ -261,7 +284,7 @@ class Runner:
                             parent_tree_sha=parent["tree_sha256"], adapter_sha=parent["adapter_sha256"],
                             base_revision=parent["base_revision"], days=days,
                             code_sha=fx.code_identity([LIB / "price_cache.py", LIB / "dataset.py"]))
-        out = self.paths.work_dir / "cache" / "price" / ident["sha256"]
+        out = self.reuse("price", ident["sha256"], "complete.json") or self.paths.work_dir / "cache" / "price" / ident["sha256"]
         if not (out / "complete.json").is_file():
             self.log(f"price cache: {len(days)} sessions x {ds.N_ANCHORS} anchors -> {out}")
             pc.build_price_cache(out, days, self.bars, ident, parent=self.paths.parent, device=self.device,
@@ -270,6 +293,27 @@ class Runner:
         self._emb = pc.open_price_cache(out, days, ident)
         self.mark("price_cache", {"identity": ident["sha256"], "dir": str(out)})
         return self._emb
+
+    def ensure_depth(self, contract: dict) -> Path:
+        """The depth cache of the candidate days (contract v3): reused read-only when a reuse root holds
+        it, else built under the work dir (``depth_features.ensure_depth_cache``, ``--workers``)."""
+        from futures_foundation.finetune.classifiers.chronos2.flow_cause import depth_features as dfx
+        unit = "depth_cache"
+        if self.done(unit):
+            return Path(self.done(unit)["dir"])
+        days, _ = self.candidate_days(contract)
+        store = fc_store.StoreIndex.open(self.paths.store_root)
+        ident = dfx.depth_identity(store_manifest_sha=store.manifest_sha256,
+                                   code_sha=fx.code_identity(dfx.code_paths()), days=list(days))
+        out = self.reuse("depth", ident, "metas.json")
+        if out is None:
+            out = dfx.ensure_depth_cache(self.paths.work_dir, self.paths.store_root, self.paths.parquet_root,
+                                         list(days), workers=self.workers, log=self.log)
+        missing = [d for d in self.sessions(contract)["usable"] if not (Path(out) / f"{d}.npz").is_file()]
+        if missing:
+            raise GateStop("STOP", [f"depth cache {out} misses {len(missing)} usable sessions (e.g. {missing[:3]})"])
+        self.mark(unit, {"identity": ident, "dir": str(out), "days": len(days)})
+        return Path(out)
 
     # ------------------------------------------------------------ fold tables
     def fold_builder(self, contract: dict, fold_id: str, fold_override: dict | None = None):
@@ -374,21 +418,25 @@ class Runner:
         if self.device == "mps":
             torch.mps.synchronize()
         infer_per_row = (time.time() - t0) / max(len(idx), 1)
-        eval_s = (tr["val_rows"] * 2 + tr["readout_rows"] * 2) * infer_per_row
+        views = getattr(hooks, "eval_views", 1)        # v3: the validation loss runs both views
+        eval_s = (tr["val_rows"] * (1 + views) + tr["readout_rows"] * 2) * infer_per_row
+        end_s = hooks.extra_run_seconds(builder, contract, infer_per_row) if hasattr(hooks, "extra_run_seconds") else 0.0
         budget_s = tr["budget_hours_per_run"] * 3600
         lo_b, hi_b = tr["steps_per_epoch_bounds"]
-        steps = int((budget_s * 0.9 / tr["max_epochs"] - eval_s) / step_s)
+        steps = int(((budget_s * 0.9 - end_s) / tr["max_epochs"] - eval_s) / step_s)
         steps = int(min(max(steps, lo_b), hi_b))
         budget = {k: tr[k] for k in ("batch_size", "learning_rate", "weight_decay", "max_epochs",
                                      "patience", "val_rows", "readout_rows")}
         budget["steps_per_epoch"] = steps
         if self.quick:
             budget.update({"steps_per_epoch": 30, "max_epochs": 2, "val_rows": 1500, "readout_rows": 2000})
-        est_run_h = budget["max_epochs"] * (budget["steps_per_epoch"] * step_s + eval_s) / 3600
+        est_run_h = budget["max_epochs"] * (budget["steps_per_epoch"] * step_s + eval_s) / 3600 + end_s / 3600
         result = {"seconds_per_step": step_s, "inference_seconds_per_row": infer_per_row,
                   "eval_seconds_per_epoch": eval_s, "budget": budget, "timing_arm": arm,
                   "estimated_hours_per_flow_run_upper": est_run_h, "fold0_rows": info["rows"],
                   "quick": self.quick}
+        if end_s:
+            result["end_of_run_seconds"] = end_s
         if self.device == "mps":
             result["mps_peak_gb"] = float(torch.mps.driver_allocated_memory() / 1e9)
         del model, opt
@@ -550,11 +598,12 @@ class Runner:
         fold_dir = stage_dir / f"fold_{fold_id}"
         _atomic_json(fold_dir / "fold_info.json", info)
         (fold_dir / "normalizer.json").write_text(norm.to_json())
-        runs = ff.plan(contract, hooks)
-        stops = ff.stops_apply(contract, fold_id)           # dev folds only; fold 3 runs its full plan
-        one_shot = ff.enabled(contract) and str(fold_id) in ("3", "final")
+        ffm = _ff(hooks)
+        runs = ffm.plan(contract, hooks)
+        stops = ffm.stops_apply(contract, fold_id)           # dev folds only; fold 3 runs its full plan
+        one_shot = ffm.enabled(contract) and str(fold_id) in ("3", "final")
         interim = {}
-        early = (ff.before_training(contract, hooks, builder) or [None])[0] if stops else None
+        early = (ffm.before_training(contract, hooks, builder) or [None])[0] if stops else None
         for arm, seed in ([] if early else runs):
             summary = self.train_unit(contract, stage_dir, fold_id, arm, seed, builder, budget, info,
                                       warm=hooks.warm(self, contract, fold_id, arm, seed), trainer=hooks.trainer)
@@ -566,7 +615,7 @@ class Runner:
                 early = (f"{arm} seed {seed}: native readout did not improve over init (fold {fold_id}); "
                          "fail closed (N5)")
             elif stops:
-                reasons, numbers = ff.after_run(contract, hooks, fold_dir, builder, arm, seed)
+                reasons, numbers = ffm.after_run(contract, hooks, fold_dir, builder, arm, seed)
                 interim.update(numbers)
                 early = "; ".join(reasons) or None
             if early:
@@ -625,15 +674,16 @@ class Runner:
     # ------------------------------------------------------------ fail-fast
     def fold_compute(self, contract, hooks, fold_id: str) -> dict:
         stage = contract["stage"]
-        v1 = ff.v1_plan(contract, hooks)
+        ffm = _ff(hooks)
+        v1 = ffm.v1_plan(contract, hooks)
         done = {(a, s) for a, s in v1 if self.done(f"{stage}/{fold_id}/{a}/{s}") is not None}
         hours = (self.done(f"smoke_{stage}") or {}).get("estimated_hours_per_flow_run_upper")
-        return ff.compute_account(v1, ff.plan(contract, hooks), done, hooks.flow_arms, hours)
+        return ffm.compute_account(v1, ffm.plan(contract, hooks), done, hooks.flow_arms, hours)
 
     def compute_account(self, contract, hooks, dev_folds) -> dict:
         """Stage compute (fail-fast contracts only): the folds that started, each against what v1 would
         have trained in it. Folds never started are not counted (v1 also stops at the first non-PASS)."""
-        if not ff.enabled(contract):
+        if not _ff(hooks).enabled(contract):
             return {}
         stage = contract["stage"]
         folds = {k: self.fold_compute(contract, hooks, k) for k in dev_folds
@@ -737,11 +787,13 @@ class Runner:
             report = artifact.export_checkpoint(
                 out_dir=fold_dir / "checkpoints", name=f"chronos2_flow_cause_{stage.lower()}_f{fold_id}_s{seed}",
                 stage=stage, best_state=best["state"],
-                encoder_factory=lambda scalar=False: __import__(
-                    "futures_foundation.finetune.classifiers.chronos2.flow_cause.model", fromlist=["FlowEncoder"]
-                ).FlowEncoder(self.backbone_factory(contract)()),
+                encoder_factory=(hooks.encoder_factory(self, contract) if hasattr(hooks, "encoder_factory") else
+                                 lambda scalar=False: __import__(
+                                     "futures_foundation.finetune.classifiers.chronos2.flow_cause.model",
+                                     fromlist=["FlowEncoder"]).FlowEncoder(self.backbone_factory(contract)())),
                 normalizer=norm, tables=builder.tab.export_tables, incumbent=self.paths.parent,
-                report_fields=fields)
+                report_fields=fields,
+                config_extra=hooks.export_config(contract) if hasattr(hooks, "export_config") else None)
             if not (report.get("checkpoint") or {}).get("sha256"):
                 raise RuntimeError(f"checkpoint export for seed {seed} produced no authenticated report")
             written.append(report["checkpoint"])
@@ -787,10 +839,30 @@ def _layer2_summary(stage_dir: Path, stage: str, extra: dict) -> list[str]:
     if not folds:
         return []
     try:
+        if _layer2_version(folds) == 3:
+            from futures_foundation.finetune.classifiers.chronos2.flow_cause.report3 import stage_summary_section3
+            return stage_summary_section3(stage, folds) + ["## Outcome", ""]
         from futures_foundation.finetune.classifiers.chronos2.flow_cause.report_learning import stage_summary_section
         return stage_summary_section(stage, folds) + ["## Outcome", ""]
     except Exception as exc:  # noqa: BLE001
         return [f"(layer-2 summary not available: {exc!r})", ""]
+
+
+def _layer2_version(folds: dict) -> int | None:
+    """The layer-2 report version of the folds (3 for contract v3; v2 reports carry none)."""
+    for fold_dir in folds.values():
+        path = Path(fold_dir) / "report.json"
+        if path.is_file():
+            try:
+                return (json.loads(path.read_text()).get("layer2") or {}).get("version")
+            except (OSError, ValueError):
+                return None
+    return None
+
+
+def _ff(hooks):
+    """The fail-fast rules of the hooks' contract family (v3 hooks carry their own; v2 uses fail_fast)."""
+    return getattr(hooks, "fail_fast", None) or ff
 
 
 def _state_sha(state: dict) -> str:

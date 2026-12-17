@@ -7,6 +7,10 @@ Commands (all resumable; re-run the same command to resume):
   fold3                 one look at fold 3 (2025) for every frozen stage whose dev folds passed
   final --stage A|C     all-data run with the frozen procedure (after fold 3 passed)
 
+Contract v3 (stage A only: flow + depth <-> price at 1 minute, both directions):
+  run --stage A --contract-version v3 [--smoke-only] [--reuse-cache-dir DIR ...]
+  (stage C v3 is deferred: run-all, fold3, final and stage C refuse --contract-version v3)
+
 Exit codes: 0 PASS, 2 FAIL/STOP, 3 INCONCLUSIVE, 4 refused, 1 error.
 """
 from __future__ import annotations
@@ -40,6 +44,11 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--workers", type=int, default=6)
     p.add_argument("--preflight-only", action="store_true")
     p.add_argument("--smoke-only", action="store_true")
+    p.add_argument("--contract-version", choices=("v2", "v3"), default="v2",
+                   help="stage A contract version (v3: depth, 1 minute, both directions; run --stage A only)")
+    p.add_argument("--reuse-cache-dir", type=Path, action="append", default=[],
+                   help="read-only cache root (<root>/features|price|depth/<identity>) reused when its identity "
+                        "matches and its completion marker exists; never written to (repeatable)")
     p.add_argument("--quick", action="store_true",
                    help="proof-of-pipeline smoke with a tiny budget; never use for a real run id")
     return p
@@ -49,7 +58,15 @@ def main() -> int:
     args = parser().parse_args()
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
     paths = default_paths(ROOT, args.work_dir, args.data_dir, args.l1_parquet, args.base_snapshot)
-    runner = Runner(paths, args.run_id, device=args.device, quick=args.quick, workers=args.workers)
+    paths.reuse_cache_dirs = tuple(args.reuse_cache_dir)
+    version = None if args.contract_version == "v2" else args.contract_version
+    if version and not (args.command == "run" and args.stage == "A"):
+        print(json.dumps({"run_id": args.run_id, "outcome": "REFUSED",
+                          "reason": f"--contract-version {version} is stage A only (run --stage A); stage C v3, "
+                                    "run-all, fold3 and final for v3 are deferred"}))
+        return EXIT["REFUSED"]
+    runner = Runner(paths, args.run_id, device=args.device, quick=args.quick, workers=args.workers,
+                    contract_versions={"A": version} if version else None)
     if args.quick and not args.run_id.startswith("quick"):
         print("--quick needs a run id starting with 'quick' so a real run never inherits its budget")
         return EXIT["REFUSED"]
@@ -63,7 +80,7 @@ def main() -> int:
         if args.command == "run":
             if not args.stage:
                 raise SystemExit("--stage is required")
-            outcome = runner.run_stage(args.stage, hooks_for(args.stage),
+            outcome = runner.run_stage(args.stage, hooks_for(args.stage, version),
                                        smoke_only=args.smoke_only, preflight_only=args.preflight_only)
         elif args.command == "run-all":
             outcome = run_all(runner)

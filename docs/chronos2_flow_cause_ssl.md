@@ -329,3 +329,216 @@ reported beside pinball.
 
 Every stage passes only if folds 0, 1 and 2 all pass. Fold 3 runs once for the frozen stages that
 passed; the final all-data run follows a passed fold 3 and has no evaluation of its own.
+
+## v3 (Stage A, depth, 1 minute, both directions)
+
+Contract `configs/flow_cause/chronos2_flow_cause_stage_a_v3.json` (frozen). It answers the owner's two
+questions at one minute. First, do order flow and order-book depth explain price beyond LIN, FLOW (flow
+without depth), SCALAR and DEPTH_SHUF? Second, does price recover the flow and depth behind it? Stage
+A v2 and stage C v2 are unchanged and stay the default (`tests/test_chronos2_flow_cause_v2_golden.py`
+freezes the v2 batches). Stage C v3 is deferred. Code lives in new modules: `flow_cause/dataset3.py`,
+`model3.py`, `train3.py`, `evaluate3.py`, `decision3.py`, `fail_fast3.py`, `stage_a3.py` and
+`report3.py`. Shared code gained only additive hooks: `train.py` (`family.train_batch`,
+`family.predict_and_save`), the orchestrator (`hooks.fail_fast`, `hooks.extra_run_seconds`,
+`hooks.encoder_factory`/`export_config`, read-only cache reuse, `ensure_depth`, the contract version)
+and `artifact.export_checkpoint(config_extra=...)`.
+
+### Rows and spans
+
+- Decisions t = 09:35..16:00 ET. The span is s in {1, 2, 3, 5}, and the hidden span is minutes
+  (t-s, t]. The token window is always t-64..t-1, with its last s minutes hidden.
+- A row must be valid for every arm (paired):
+  - v2 `flow_valid`;
+  - every span's target is valid: sigma_s > 0, finite r0_s, Zw valid at t and at t-s, the span's
+    bars finite and its trade aggregate present;
+  - depth is valid at all 64 minutes;
+  - the session is not an L2-gap day;
+  - all of the above also holds for the donor at the same decision.
+- Session masks are v2's. That keeps the v2 feature and price cache identities, so those caches are
+  reused.
+- Donors are a same-weekday derangement inside the block, over sessions with at least one valid row
+  of their own.
+- Training rows use stride 1, and each row draws its span from {1: 0.55, 2: 0.15, 3: 0.15, 5: 0.15}
+  with a generator seeded by (seed, epoch, step).
+- Validation and test rows use stride 1. Selection is at span 1. Span 1 is the headline and the pass
+  rule; span 5 is a secondary report.
+- Forward target: r0_s = (close_t - close_{t-s}) / sigma_s, and dZ_s = Zw(t) - Zw(t-s). The share of
+  rows with r0_1 == 0 (tick discreteness) is reported in the smoke, the power split and every fold.
+
+### Inputs (and what the hidden span keeps, and why)
+
+- **Price inputs (every arm):** the v2 layout with HIDDEN = s (PRICE_DIM 182). They are anchored on
+  the last context minute and use the span's own geometry; z0 = Zw(t-s).
+- **Flow tokens (FLOW, FLOWD, SCALAR, DEPTH_SHUF, SHUF):**
+  - v2 channels for all 64 minutes;
+  - a hidden flag and a token type per row (context, hidden, aggregate, masked);
+  - per-minute ladders zeroed in hidden minutes;
+  - an aggregate token holding the span's order-free trade ladder, centred on the span vwap.
+- **Depth inputs (FLOWD, DEPTH_SHUF, SHUF only; FLOW and SCALAR have no depth module).** These are
+  per-minute arrays from the depth cache (`depth_features.py`):
+
+  | Block | Shape | Contents | Hidden minutes |
+  |---|---|---|---|
+  | Bins | `[8, 67]` | book_end bid/ask, obs_end bid/ask, flux bid add/rem and ask add/rem, minute-vwap frame | zeroed |
+  | Rel | `[6, 16]` | by tick distance from the touch: book_rel_end bid/ask; flux_rel bid add/rem and ask add/rem | book_rel_end zeroed; flux_rel kept |
+  | Touch series | `[10, 12]` | 5-second steps | bid_add, bid_rem, ask_add, ask_rem, buy_vol and sell_vol kept; bid_size, ask_size, bid_changes and ask_changes zeroed |
+
+  Scaling is log1p divided by a per-channel std fitted on the fold's training minutes; obs_end is
+  raw. The depth module's per-minute embedding is added to the minute token. It is built after the
+  head, so under one seed FLOW is FLOWD with the depth module removed.
+- **Why the hidden span keeps only these channels:** a span-end snapshot or a vwap-frame depth map
+  would give the move by arithmetic (the snapshot shifts, levels are born and die where price went).
+  The kept channels are frame-free and invariant to where price went:
+  - `test_hidden_span_channels_are_invariant_to_where_price_went` checks the arrays;
+  - `test_hidden_span_depth_from_up_and_down_moves_gives_identical_forward_inputs` checks the batch;
+  - `test_hidden_span_price_never_reaches_forward_inputs` shifts the span's prices and expects no
+    input change;
+  - `test_no_lookahead_minutes_at_or_after_t_never_reach_a_row` changes everything at minutes >= t
+    and expects no input change;
+  - `test_token_minute_k_is_minute_t_minus_64_plus_k` checks window alignment.
+
+  The span's start book is the last context minute's book_end, already a context token.
+- **Open leak question (disclosed in the contract; read before any forward depth result).** The tests
+  above prove shift invariance on a walk with no L2 events during it, not freedom from direction. On
+  70 real sessions (2021-05..08, span 1, ridge, test R^2):
+
+  | Inputs from the hidden minute | R^2 of r0_1 |
+  |---|---|
+  | flux_rel at distances >= 1, alone | 0.54 |
+  | delta, alone | 0.54 |
+  | all kept depth | 0.62 |
+  | delta + 5-second aggressor volumes | 0.56 |
+  | delta + 5-second aggressor volumes + flux_rel d>=1 | 0.69 |
+  | any of the above, one minute earlier | 0.00 |
+
+  The signal is a cross-side contrast at distances 2-9. It may be liquidity withdrawal, or levels
+  re-sized or partially filled around a touch that just moved, which encodes the move by arithmetic.
+  Until that is settled, a forward FLOWD-over-FLOW or over-DEPTH_SHUF pass, the slices and the S6
+  readout can be driven by it. LIND does not control it. The layer-2 leak diagnostic repeats the
+  comparison per fold. The spec's kept channels are unchanged (the owner's call).
+- **Arm controls:**
+  - DEPTH_SHUF: own flow with the donor's depth at the same minute indices;
+  - SHUF: flow and depth both from the donor;
+  - price inputs stay real in both.
+- **Fitted per fold, on training sessions or rows only:**
+  - the v2 normalizer, whose cutpoints come from span-1 A and V;
+  - the price scale, fitted over all four spans;
+  - the depth scales;
+  - the reverse-target and LIN standardization per span;
+  - the ridges.
+
+  `FoldTables3.fitted_sha256` hashes all of these into the run identity, and
+  `test_fitted_quantities_use_training_sessions_only` checks that they ignore test sessions.
+
+### Reverse objective (price -> flow + depth)
+
+- The reverse view of the same row zeroes every hidden minute's flow and depth and the aggregate
+  token, and types those tokens "masked". Both views go through the same encoder in one call.
+- The reverse head reads [Zw(t), price inputs, the span price path ((o, h, l, c - anchor close) /
+  sigma per span minute, padded to 5 with a flag), z_rev]. Volume is never a reverse input.
+- Nine targets: log1p of the span's buy volume, sell volume and trades; log1p of the span's flux_rel
+  totals for bid add/rem and ask add/rem; and the signed depth change per side (book_rel_end sum at
+  t-1 minus at t-s-1). They are standardized per span with fold-train statistics, and the loss is
+  per-row MSE.
+- Total loss = forward (pinball + 0.5 dZ + VICReg) + 1.0 x reverse. Selection uses the same total at
+  span 1.
+- Closed-form baselines, fitted in the deterministic LIN unit on training rows:
+  - REV_LIN: ridge on the price inputs, the path, log sigma, and the last context minute's bv, sv,
+    trades and flux_rel totals;
+  - REV_PRICE: ridge on [Zw(t), Zw(t-s)].
+
+  The same unit also fits LIN and LIND (pinball, spans 1 and 5; LIND's book uses the ~10-level view only).
+- Disclosure: Zw(t) embeds OHLCV bars that include the hidden span's volume bar. Read reverse FLOWD
+  over REV_PRICE, which shares that input, beside reverse FLOWD over REV_LIN.
+
+### Arms, fail-fast order, pass rule
+
+- **Arms:**
+  - LIN, with LIND, REV_LIN and REV_PRICE in one deterministic unit;
+  - FLOWD (the candidate), FLOW and SCALAR on seeds 0, 1 and 2;
+  - DEPTH_SHUF, SHUF, GEOM and PRICE on seed 0, paired with every FLOWD seed.
+- **Fail-fast order (dev folds 0-2; `fail_fast3.py`):** LIN -> FLOWD s0 -> FLOW s0 -> SCALAR s0 ->
+  DEPTH_SHUF, SHUF, GEOM, PRICE -> FLOWD, FLOW, SCALAR on seeds 1-2.
+- **Fail-fast stops.** Each one implies the fold cannot pass; `test_fail_fast_never_stops_a_passable_fold`
+  checks this. A NaN fails closed.
+  - Before training: a departure slice with n < 100.
+  - After FLOWD sk: forward skill over LIN below 0; z collapse; reverse skill over REV_LIN or
+    REV_PRICE below 0.
+  - After FLOW sk: FLOWD sk below FLOW sk, overall or in a departure slice.
+  - After SCALAR sk: FLOWD sk below SCALAR sk.
+  - After DEPTH_SHUF: FLOWD s0 below DEPTH_SHUF.
+
+  The v2 early stops also apply: LIN not converged, and a FLOWD readout that did not improve.
+- **Fold pass at span 1 (`decision3.py`, fail closed).**
+  - STOP if any of these hold:
+    - the positive control fails (FLOWD's median is monotone in signed-aggression deciles within
+      volume terciles, Spearman >= 0.9);
+    - any FLOWD z collapses;
+    - any `FLOWD_seed<k>` report is missing, or its `representation_not_improved` is not exactly
+      False;
+    - `lin_converged` is not exactly True;
+    - any required metric or key is missing.
+  - PASS needs a one-sided 5% lower bound > 0 with every FLOWD seed positive, for each of:
+    - forward FLOWD over LIN (SESOI 0.02), SCALAR (0.01), FLOW (0.005) and DEPTH_SHUF (0.005);
+    - both departure slices (strong effort |A_1| top decile, weak effort bottom tercile), FLOWD over
+      FLOW;
+    - S6 readout of r0_1 from frozen z, FLOWD z over FLOW z;
+    - reverse FLOWD over REV_LIN (0.02) and REV_PRICE (0.02).
+  - INCONCLUSIVE if every failing primary lacks power (< 0.8 at its SESOI) and nothing else failed.
+    Otherwise FAIL.
+  - The Holm secondaries are reported and gate nothing: FLOWD vs SHUF, GEOM, PRICE and LIND; dZ
+    FLOWD vs FLOW; reverse FLOWD vs FLOW; span-5 FLOWD vs LIN, SCALAR and FLOW. LIND is reported
+    rather than gated because a linear depth gain is still depth content.
+- **Stage:** PASS only if folds 0, 1 and 2 all pass. Folds run in order and stop at the first
+  non-PASS.
+- **Layer 2** (`report3.py`; report only, at the top of each fold's REPORT.md and of SUMMARY.md;
+  span 1; FLOWD beside FLOW):
+  1. beyond linear;
+  2. absorption vs translation;
+  3. vacuum;
+  4. effect -> cause on big moves (recovered vs actual aggression, volume and depth change, and the
+     vacuum vs translation AUC) for FLOWD, FLOW, REV_LIN and REV_PRICE;
+  5. a leak diagnostic (ridge R^2 of r0_1 from the hidden depth alone vs from the hidden delta
+     alone);
+  6. learning curves.
+
+### Running v3
+
+The smoke for v3 measures the step time with both views. Its per-run hours include the end-of-run
+passes: validation, and the test rows at spans 1 and 5 with both views. It freezes the budget, adding
+the span weights. It records power at span 1 (forward FLOWD vs LIN, SCALAR and FLOW; reverse vs
+REV_LIN) and the zero-move share.
+
+Caches are reused read-only with `--reuse-cache-dir <root>` (repeatable). A root is a
+`.../chronos2_flow_cause/cache` directory holding `features/`, `price/` or `depth/<identity>`. A
+cache is used only when its identity matches and its completion marker exists (`metas.json`, or
+`complete.json` for price), and nothing is ever written there. A root that holds the identity without
+the marker is refused, because a build may still be running. Without a match, the cache is built
+under `--work-dir`; the depth cache is built with `--workers` processes.
+
+`--contract-version v3` is accepted only with `run --stage A`. `run-all`, `fold3`, `final` and stage C
+refuse it, and a v3 run id refuses a v2 contract on resume (contract sha).
+
+```bash
+cd "/Volumes/CRUZ SSD/ffm-orderflow-depth"
+export HF_HOME="/Volumes/CRUZ SSD/ffm-flow-work/hf" HF_HUB_OFFLINE=1
+PY=.venv/bin/python
+ARGS=(--data-dir "/Volumes/CRUZ SSD/Futures-Foundation-Model/data"
+      --l1-parquet "/Volumes/CRUZ SSD/nq_orderbook/nq_l2_parquet"
+      --work-dir "/Volumes/CRUZ SSD/ffm-orderflow-depth/temp/chronos2_flow_cause_v3"
+      --reuse-cache-dir "/Volumes/CRUZ SSD/ffm-orderflow/temp/chronos2_flow_cause/cache"
+      --reuse-cache-dir "/Volumes/CRUZ SSD/ffm-orderflow-depth/temp/chronos2_flow_cause/cache"
+      --contract-version v3)
+RUN=<new run id>
+"$PY" -I scripts/chronos/chronos2_ssl_flow_cause.py run --stage A --smoke-only --run-id $RUN "${ARGS[@]}"
+# read state.json smoke_A (seconds_per_step with both views, end_of_run_seconds, zero_move_share_train,
+# span_weights) and power_A, then (same run id resumes past the smoke):
+nohup "$PY" -I scripts/chronos/chronos2_ssl_flow_cause.py run --stage A --run-id $RUN "${ARGS[@]}" \
+  > "/Volumes/CRUZ SSD/ffm-orderflow-depth/temp/chronos2_flow_cause_v3/$RUN.out" 2>&1 &
+```
+
+The work dir is new. The v2 feature and price caches and the depth cache are only read from the two
+reuse roots, and runs and anything built are written under the work dir. The depth cache must be
+complete (its `metas.json` written) before the first v3 command.
+
+## Order-book reconstruction (v3)

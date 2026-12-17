@@ -9,7 +9,12 @@ from futures_foundation.finetune.classifiers.chronos2.flow_cause import contract
 from .flow_cause import GateStop, Refused, Runner, _atomic_json
 
 
-def hooks_for(stage: str):
+def hooks_for(stage: str, version: str | None = None):
+    if version not in (None, "v2"):
+        if stage == "A" and version == "v3":
+            from futures_foundation.finetune.classifiers.chronos2.flow_cause.stage_a3 import StageA3Hooks
+            return StageA3Hooks()
+        raise ValueError(f"no contract {version} for stage {stage} (stage C v3 is deferred)")
     if stage == "A":
         from futures_foundation.finetune.classifiers.chronos2.flow_cause.stage_a import StageAHooks
         return StageAHooks()
