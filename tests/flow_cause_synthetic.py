@@ -136,7 +136,7 @@ def make_depth(corpus: ds.Corpus, seed: int = 5) -> dict:
     return depth
 
 
-def make_builder3(corpus: ds.Corpus, depth: dict, *, l2_gap_days=(), seed: int = 0, emb_valid=None):
+def make_builder3(corpus: ds.Corpus, depth: dict, *, l2_gap_days=(), seed: int = 0, emb_valid=None, options=None):
     from futures_foundation.finetune.classifiers.chronos2.flow_cause import dataset3 as ds3
     calendar = corpus.days.tolist()
     split = make_fold(fold_record(), calendar, set(calendar), purge=2, val_fraction=0.2)
@@ -147,4 +147,4 @@ def make_builder3(corpus: ds.Corpus, depth: dict, *, l2_gap_days=(), seed: int =
     emb = np.random.default_rng(1).normal(size=(corpus.n, ds.N_ANCHORS, 32)).astype(np.float32)
     whitening = fit_whitening(emb[train_idx].reshape(-1, 32), 8)
     zw = apply_whitening(emb.reshape(-1, 32), whitening).reshape(corpus.n, ds.N_ANCHORS, 8)
-    return ds3.fit_fold3(corpus, depth, rows, donors, train_idx, "t", zw), split
+    return ds3.fit_fold3(corpus, depth, rows, donors, train_idx, "t", zw, options=options), split

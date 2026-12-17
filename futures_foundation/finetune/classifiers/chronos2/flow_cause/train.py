@@ -105,6 +105,14 @@ def run_identity(**fields) -> str:
     return hashlib.sha256(json.dumps(fields, sort_keys=True, default=str).encode()).hexdigest()
 
 
+def build_for(family, arm: str, backbone_factory, device: str, builder):
+    """The family's model; contract v3.1 passes the fold's model options (from the contract via the builder)."""
+    options = getattr(builder, "model_options", None)
+    if options is None:
+        return family.build(arm, backbone_factory, device)
+    return family.build(arm, backbone_factory, device, options=options)
+
+
 def build_model(arm: str, backbone_factory, device: str) -> ArmModel:
     encoder = None
     if arm in F_ARMS:
@@ -158,7 +166,7 @@ def train_arm(*, arm: str, seed: int, builder, out_dir: str | Path, budget: dict
     if arm == family.lin_arm:
         return family.fit_lin(builder, out_dir, seed, budget, identity)
     torch.manual_seed(seed)
-    model = family.build(arm, backbone_factory, device)
+    model = build_for(family, arm, backbone_factory, device, builder)
     if warm_state is not None and model.encoder is not None:
         model.encoder.load_flow_state(warm_state)
     params = [p for p in model.parameters() if p.requires_grad]

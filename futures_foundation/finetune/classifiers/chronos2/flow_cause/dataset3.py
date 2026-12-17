@@ -272,12 +272,17 @@ class FoldTables3:
     rev_stats: dict | None = None
     lin_stats: dict | None = None
     export_tables: dict | None = None
+    options: dict | None = None          # contract v3.1 ``model.options`` (None: contract v3, unchanged)
+    delta_scale: float | None = None     # v3.1 token_linear_delta: train std of per-minute (bv - sv) / N_slot
 
     def fitted_sha256(self) -> str:
-        """Every fitted quantity of the fold (normalizer, depth scales, reverse-target and LIN scales)."""
-        payload = json.dumps({"norm": self.norm.sha256(), "depth_scale": self.depth_scale,
-                              "rev_stats": self.rev_stats, "lin_stats": self.lin_stats},
-                             sort_keys=True, default=lambda o: np.asarray(o).tolist())
+        """Every fitted quantity of the fold (normalizer, depth scales, reverse-target and LIN scales; v3.1:
+        the model options and the delta-channel scale, added only when set so a v3 fold's sha is unchanged)."""
+        fields = {"norm": self.norm.sha256(), "depth_scale": self.depth_scale,
+                  "rev_stats": self.rev_stats, "lin_stats": self.lin_stats}
+        if self.options is not None:
+            fields.update(options=self.options, delta_scale=self.delta_scale)
+        payload = json.dumps(fields, sort_keys=True, default=lambda o: np.asarray(o).tolist())
         return hashlib.sha256(payload.encode()).hexdigest()
 
 
@@ -320,6 +325,23 @@ class Builder3:
             self.rel_scale = np.asarray(sc["rel"])[None, None, :, None]
             self.touch_scale = np.asarray(sc["touch"])[None, None, :, None]
 
+    @property
+    def model_options(self) -> dict | None:
+        """Contract v3.1 model options (alpha_init, token_linear_delta); None under contract v3."""
+        return self.tab.options
+
+    @property
+    def linear_delta(self) -> bool:
+        return bool((self.tab.options or {}).get("token_linear_delta", False))
+
+    def token_dim(self) -> int:
+        return TOKEN_DIM + (1 if self.linear_delta else 0)
+
+    def minute_delta(self, src, minutes) -> np.ndarray:
+        """Per-minute signed aggression (bv - sv) / N_slot(minute), raw (linear in the delta, unscaled)."""
+        sc = self.c.scal[src, minutes]
+        return (np.nan_to_num(sc[..., SC["bv"]]) - np.nan_to_num(sc[..., SC["sv"]])) / self.n_slot[minutes]
+
     # -------------------------------------------------------------- shared pieces
     def zw(self, s, anchor_t):
         return self.tab.zw[s, anchor_t - ANCHOR0]
@@ -350,7 +372,10 @@ class Builder3:
         chan = transform_channels(raw, norm).reshape(b, WINDOW, -1)
         hidden = hidden_mask(spans)
         auction = (np.nan_to_num(scal[:, SC["auction"]]) > 0).astype(np.float32).reshape(b, WINDOW, 1)
-        tok = np.concatenate([chan, hidden[..., None].astype(np.float32), auction], 2).astype(np.float32)
+        parts = [chan]
+        if self.linear_delta:        # v3.1: one linear-scale delta channel, before the hidden/auction flags
+            parts.append((self.minute_delta(src[:, None], minutes) / self.tab.delta_scale)[..., None])
+        tok = np.concatenate(parts + [hidden[..., None].astype(np.float32), auction], 2).astype(np.float32)
         ladders = c.ladder[flat_s, flat_m].astype(np.float64).reshape(b, WINDOW, 3, LADDER_BINS)
         ladders[hidden] = 0.0             # hidden minutes: no per-minute ladder (order-free aggregate only)
         agg = self.d["agg_ladder_sp"][src, t - DECISIONS[0], span_index(spans)].astype(np.float64)
@@ -571,19 +596,33 @@ def rows_price_raw_all_spans(corpus, depth, rows: dict, max_rows: int = 50_000, 
                                          rows["sigma_sp"][idx, k]) for k, sp in enumerate(SPANS)])
 
 
-def fit_fold3(corpus, depth, rows: dict, donors: dict, train_idx: np.ndarray, fold: str, zw: np.ndarray) -> Builder3:
+def fit_fold3(corpus, depth, rows: dict, donors: dict, train_idx: np.ndarray, fold: str, zw: np.ndarray,
+              options: dict | None = None) -> Builder3:
     """Every fitted quantity of a v3 fold, from training sessions and rows only: the v2 normalizer
     (cutpoints from span-1 A and V, price scale over all spans), depth scales, reverse-target and LIN
-    standardization per span."""
+    standardization per span; v3.1 with ``token_linear_delta``: the delta channel's scale (training rows'
+    token minutes only)."""
     tr = rows["train"]
     norm = fit_normalizer(corpus, str(fold), train_idx,
                           {"A": tr["A"], "volume": tr["V"], "price": rows_price_raw_all_spans(corpus, depth, tr)})
     tables = FoldTables3(norm=norm, zw=zw, rows=rows, donors=donors,
-                         depth_scale=fit_depth_scale(depth, train_idx))
+                         depth_scale=fit_depth_scale(depth, train_idx),
+                         options=None if options is None else dict(options))
     builder = Builder3(corpus, depth, tables)
+    if builder.linear_delta:
+        tables.delta_scale = fit_delta_scale(builder, tr)
     tables.rev_stats = builder.fit_rev_stats()
     tables.lin_stats = builder.fit_lin_stats()
     return builder
+
+
+def fit_delta_scale(builder: Builder3, train_rows: dict, max_rows: int = 20_000, seed: int = 0) -> float:
+    """Std of the per-minute (bv - sv) / N_slot over the 64 token minutes of (a sample of) training rows."""
+    idx = _subset(len(train_rows["s"]), max_rows, seed)
+    s, t = train_rows["s"][idx], train_rows["t"][idx]
+    minutes = (t - WINDOW)[:, None] + np.arange(WINDOW)[None, :]
+    x = builder.minute_delta(s[:, None], minutes)
+    return float(max(np.std(x), 1e-6))
 
 
 def readout_features3(builder: Builder3, block: str, index: np.ndarray, z: np.ndarray) -> np.ndarray:

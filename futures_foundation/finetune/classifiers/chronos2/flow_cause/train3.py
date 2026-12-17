@@ -58,8 +58,8 @@ class StageA3Family:
     occlusion_arm = None
 
     @staticmethod
-    def build(arm, backbone_factory, device):
-        return build_model3(arm, backbone_factory, device)
+    def build(arm, backbone_factory, device, options=None):
+        return build_model3(arm, backbone_factory, device, options)
 
     @staticmethod
     def terms(model, batch, weights, *, train: bool):

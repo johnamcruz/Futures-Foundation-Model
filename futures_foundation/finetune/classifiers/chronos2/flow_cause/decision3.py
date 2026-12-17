@@ -19,7 +19,7 @@ else failed; otherwise FAIL.
 from __future__ import annotations
 
 from .decision import _combine
-from .evaluate3 import CANDIDATE, FORWARD_PRIMARY, HOLM_FAMILY, LEARNED, REVERSE_PRIMARY
+from .evaluate3 import CANDIDATE, FORWARD_PRIMARY, HOLM_FAMILY, LEARNED, LEARNED_ALLOWED, REVERSE_PRIMARY
 from .stats import holm
 
 SLICES = ("strong_effort_top_decile", "weak_effort_bottom_tercile")
@@ -72,7 +72,10 @@ def _decide(metrics: dict, run_reports: dict) -> dict:
             reasons.append(f"departure slice {name} ({CANDIDATE} vs FLOW): {metrics['departure_slices'][name]['outcome']}")
     if metrics["readout_S6"]["outcome"] != "PASS":
         reasons.append(f"S6 readout {CANDIDATE} z vs FLOW z: FAIL")
-    for name in LEARNED:
+    gating = tuple(metrics["learned_it"].get("gating", LEARNED))    # v3 metrics: all three
+    if gating not in LEARNED_ALLOWED:
+        return _stop(f"learned-it gating items {list(gating)} are not a contract's set: fail closed")
+    for name in gating:
         t = metrics["learned_it"][name]
         if t["outcome"] != "PASS":
             reasons.append(f"learned it, {name}: R^2 {t['r2_candidate']:.4f} vs control {t['r2_control']:.4f} "

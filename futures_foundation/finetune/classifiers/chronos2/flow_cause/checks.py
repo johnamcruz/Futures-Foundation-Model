@@ -26,11 +26,11 @@ def cross_seed_cka(zfs: list[np.ndarray]) -> list[float]:
     return [linear_cka(zfs[i], zfs[j]) for i in range(len(zfs)) for j in range(i + 1, len(zfs))]
 
 
-def fixture_tokens(seed: int = 20261216):
+def fixture_tokens(seed: int = 20261216, token_dim: int | None = None):
     from .dataset import TOKEN_DIM, CONTEXT
     from .features import LADDER_BINS
     rng = np.random.default_rng(seed)
-    tok = rng.normal(size=(4, 64, TOKEN_DIM)).astype(np.float32)
+    tok = rng.normal(size=(4, 64, TOKEN_DIM if token_dim is None else token_dim)).astype(np.float32)
     tok[:, :, -2] = 0
     tok[:, CONTEXT:, -2] = 1
     lad = np.abs(rng.normal(size=(4, 65, 3, LADDER_BINS))).astype(np.float32)
@@ -43,7 +43,7 @@ def zf_fixture_hash(encoder) -> dict:
     import copy
     import torch
     enc = copy.deepcopy(encoder).to("cpu").eval()
-    tok, lad = fixture_tokens()
+    tok, lad = fixture_tokens(token_dim=getattr(encoder, "token_dim", None))
     with torch.no_grad():
         z = enc(torch.from_numpy(tok), torch.from_numpy(lad)).numpy()
     return {"sha256": hashlib.sha256(np.round(z, 4).tobytes()).hexdigest(),

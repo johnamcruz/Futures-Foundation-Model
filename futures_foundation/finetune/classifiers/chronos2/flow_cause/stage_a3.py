@@ -50,7 +50,12 @@ def fold_builder3(runner, contract: dict, fold_id: str, override: dict | None = 
     zw = np.zeros((corpus.n, emb.shape[1], dim), np.float32)
     for lo in range(0, corpus.n, 64):
         zw[lo:lo + 64] = fc_norm.apply_whitening(np.asarray(emb[lo:lo + 64], np.float32), whitening)
-    builder = ds3.fit_fold3(corpus, depth, rows, donors, corpus.index_of(split.train), str(fold_id), zw)
+    options = contract["model"].get("options")          # contract v3.1 only; v3 has none (unchanged)
+    if options is not None:
+        from .model3 import check_model_options
+        options = check_model_options(options)
+    builder = ds3.fit_fold3(corpus, depth, rows, donors, corpus.index_of(split.train), str(fold_id), zw,
+                            options=options)
     tab = builder.tab
     tab.export_tables = {"mu": whitening["mu"], "W": whitening["W"],
                          "depth_bin_scale": np.asarray(tab.depth_scale["bin"]),
@@ -58,7 +63,9 @@ def fold_builder3(runner, contract: dict, fold_id: str, override: dict | None = 
                          "depth_touch_scale": np.asarray(tab.depth_scale["touch"]),
                          "rev_mean": np.asarray(tab.rev_stats["mean"]), "rev_std": np.asarray(tab.rev_stats["std"])}
     gaps = set(sess["l2_gaps"])
-    info = {"fold": str(fold_id), "contract_version": "v3",
+    if builder.linear_delta:
+        tab.export_tables["delta_scale"] = np.asarray([tab.delta_scale])
+    info = {"fold": str(fold_id), "contract_version": "v3" if options is None else "v3.1",
             "split": {k: len(getattr(split, k)) for k in ("train", "validation", "test")},
             "l2_gap_sessions_excluded": {k: len([d for d in getattr(split, k) if d in gaps])
                                          for k in ("train", "validation", "test")},
@@ -204,10 +211,16 @@ class StageA3Hooks:
         t = paired_skill([rev], [reverse_loss(fold_dir, builder, "REV_PRICE", 0)], days, draws=ev["bootstrap_draws"])
         tests["REV_PRICE"] = {"point": t["point"], "se": t["se"], "sesoi": ev["sesoi"]["reverse"]["REV_PRICE"],
                               "power": power_at(ev["sesoi"]["reverse"]["REV_PRICE"], t["se"]), "n_days": t["n_days"]}
+        col = ev["collapse"]
+        from .checks import collapse_check
+        from .evaluate import load_preds
+        collapse = collapse_check(load_preds(fold_dir, "FLOWD", [0])[0]["test_zf"], rank_min=col["effective_rank_min"],
+                                  std_min=col["std_min"], std_frac=col["std_frac"])
         ni = noninferiority(fold_dir, builder, contract, [0])
         return {"tests": tests, "noninferiority_seed0": {d: {k: v[k] for k in ("point", "lower", "se", "delta",
                                                                                    "power_at_zero", "outcome")}
                                                           for d, v in ni.items()},
+                "collapse_FLOWD_seed0": collapse,
                 "baselines": baseline_scores(fold_dir, builder),
                 "zero_move_share_inner_test": ds3.zero_move_share(rows),
                 "note": "seed 0 only, span 1; seed variance enters the fold tests, not this estimate"}
@@ -248,3 +261,60 @@ class StageA3Hooks:
                 "z_price_w_anchor": "Zw(t-s) with s the span (1 at inference); the reverse head reads Zw(t)",
                 "reverse_head": {"targets": list(ds3.REV_TARGETS), "standardization": "tables.npz rev_mean/rev_std per span"},
                 "ofi": "OFI/AD (ofi.py) are reverse targets and baselines only, never encoder inputs"}
+
+
+def smoke_gate_reasons(contract: dict, power: dict) -> list[str]:
+    """Contract v3.1 pre-fold gate on the fold_0inner smoke (fold-0 fit data only): STOP before any fold if FLOWD
+    seed 0's forward skill over LIN (point) is below 0 or its z collapsed (effective rank below the contract's
+    ``effective_rank_min``, or the std rule). Fails closed: a missing, malformed or non-finite value is a STOP."""
+    try:
+        rule = contract["decision"]["smoke_gate"]
+        if rule.get("enabled") is not True:
+            return ["smoke gate: decision.smoke_gate.enabled must be exactly true under contract v3.1 (fail closed)"]
+        rank_min = float(contract["evaluation"]["collapse"]["effective_rank_min"])
+        point = float(power["tests"]["LIN"]["point"])
+        col = power["collapse_FLOWD_seed0"]
+        rank, ok = float(col["effective_rank"]), col["ok"]
+    except (KeyError, TypeError, ValueError, AttributeError) as error:
+        return [f"smoke gate: required value missing or malformed ({error!r}): fail closed"]
+    reasons = []
+    if not (np.isfinite(point) and point >= 0):
+        reasons.append(f"smoke gate: FLOWD seed 0 explains less of r0_1 than LIN on fold_0inner (skill {point:.4f} < 0)")
+    if not (np.isfinite(rank) and rank >= rank_min and ok is True):
+        reasons.append(f"smoke gate: FLOWD seed 0 z collapsed on fold_0inner (effective rank {rank:.1f}, minimum "
+                       f"{rank_min:g}; std rule ok={ok})")
+    return reasons
+
+
+class StageA31Hooks(StageA3Hooks):
+    """Contract v3.1: v3 plus contract-driven model options (``model.options``, required) and the pre-fold
+    smoke gate (``decision.smoke_gate``, required)."""
+    contract_version = "v3.1"
+
+    @staticmethod
+    def builder(runner, contract, fold_id, override):
+        if "options" not in contract["model"] or "smoke_gate" not in contract["decision"]:
+            raise RuntimeError("contract v3.1 needs model.options and decision.smoke_gate (fail closed)")
+        return fold_builder3(runner, contract, fold_id, override)
+
+    @staticmethod
+    def smoke_gate(contract, power) -> list[str]:
+        return smoke_gate_reasons(contract, power)
+
+    @staticmethod
+    def encoder_factory(runner, contract):
+        from .dataset3 import TOKEN_DIM
+        from .model3 import FlowEncoder3, check_model_options
+        opts = check_model_options(contract["model"]["options"])
+        dim = TOKEN_DIM + (1 if opts["token_linear_delta"] else 0)
+        return lambda: FlowEncoder3(runner.backbone_factory(contract)(), use_depth=True, token_dim=dim)
+
+    @staticmethod
+    def export_config(contract) -> dict:
+        out = StageA3Hooks.export_config(contract)
+        out["contract_version"] = "v3.1"
+        out["model_options"] = dict(contract["model"]["options"])
+        if contract["model"]["options"]["token_linear_delta"]:
+            out["token_linear_delta"] = ("one extra token channel before the hidden/auction flags: per-minute "
+                                         "(bv - sv) / N_slot divided by tables.npz delta_scale (fold-train std)")
+        return out

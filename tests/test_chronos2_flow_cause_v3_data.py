@@ -473,7 +473,8 @@ def test_learned_it_reads_ofi_and_depth_from_z_beyond_the_price_embedding(built,
             np.savez(d / "pred.npz", fit_index=fit_idx, fit_zf=z(tgt(tr, fit_idx)), test_zf=z(tgt(te, ti)),
                      fit_zr=z(tgt(tr, fit_idx)), test_zr=z(tgt(te, ti)), test_rev=rev)
         out = evaluate3.learned_it(tmp_path, b, {}, [0, 1], draws=200)
-        assert set(out) - {"reported"} == set(evaluate3.LEARNED)
-        gating = {k: v for k, v in out.items() if k != "reported"}
+        assert set(out) - {"reported", "gating"} == set(evaluate3.LEARNED)
+        assert out["gating"] == list(evaluate3.LEARNED)              # contract v3: every item gates
+        gating = {k: v for k, v in out.items() if k not in ("reported", "gating")}
         assert {v["outcome"] for v in gating.values()} == {outcome}, {k: (v["outcome"], v["lower"]) for k, v in gating.items()}
         assert {"ofi_from_zrev_vs_Zw(t-1)", "ad_from_zrev_vs_Zw(t-1)"} <= set(out["reported"])

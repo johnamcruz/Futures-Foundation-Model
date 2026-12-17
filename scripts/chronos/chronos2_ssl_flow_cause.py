@@ -10,6 +10,8 @@ Commands (all resumable; re-run the same command to resume):
 Contract v3 (stage A only: flow + depth <-> price at 1 minute, both directions):
   run --stage A --contract-version v3 [--smoke-only] [--reuse-cache-dir DIR ...]
   (stage C v3 is deferred: run-all, fold3, final and stage C refuse --contract-version v3)
+Contract v3.1 (v3 plus the measured training fixes and the pre-fold smoke gate):
+  run --stage A --contract-version v3_1 [--smoke-only] [--reuse-cache-dir DIR ...]
 
 Exit codes: 0 PASS, 2 FAIL/STOP, 3 INCONCLUSIVE, 4 refused, 1 error.
 """
@@ -44,8 +46,9 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--workers", type=int, default=6)
     p.add_argument("--preflight-only", action="store_true")
     p.add_argument("--smoke-only", action="store_true")
-    p.add_argument("--contract-version", choices=("v2", "v3"), default="v2",
-                   help="stage A contract version (v3: depth, 1 minute, both directions; run --stage A only)")
+    p.add_argument("--contract-version", choices=("v2", "v3", "v3_1"), default="v2",
+                   help="stage A contract version (v3: depth, 1 minute, both directions; v3_1: v3 with the measured "
+                        "training fixes and the smoke gate; run --stage A only)")
     p.add_argument("--reuse-cache-dir", type=Path, action="append", default=[],
                    help="read-only cache root (<root>/features|price|depth/<identity>) reused when its identity "
                         "matches and its completion marker exists; never written to (repeatable)")

@@ -413,7 +413,8 @@ class Runner:
         builder, split, info, _ = hooks.builder(self, contract, "0", None)
         family = hooks.family()
         arm = hooks.timing_arm
-        model = family.build(arm, self.backbone_factory(contract), self.device)
+        from futures_foundation.finetune.classifiers.chronos2.flow_cause.train import build_for
+        model = build_for(family, arm, self.backbone_factory(contract), self.device, builder)
         set_train_mode(model)
         opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=tr["learning_rate"])
         rng = np.random.default_rng(0)
@@ -572,6 +573,11 @@ class Runner:
                               "resume it with the same --quick setting (or use a new run id)")
             budget = hooks.budget(smoke)
             power = self.power(contract, stage_dir, budget, hooks)
+            gate = getattr(hooks, "smoke_gate", None)
+            if gate is not None:                # contract v3.1: before any fold (and before the smoke-only return)
+                reasons = gate(contract, power)
+                if reasons:
+                    raise GateStop("STOP", reasons, terminal_before_folds=True)
             if smoke_only:
                 return self._finish(stage_dir, stage, "SMOKE_OK", ["smoke only"], {"smoke": smoke, "power": power})
             if power["underpowered"]:

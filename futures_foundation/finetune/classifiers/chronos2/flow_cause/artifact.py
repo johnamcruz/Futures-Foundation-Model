@@ -68,13 +68,17 @@ def flow_config(stage: str, encoder, normalizer) -> dict:
     from .features import GRID_MINUTES, GRID_START, LADDER_BINS, LADDER_CHANNELS, SIZE_FINE_EDGES
     from .normalize import FLOW_CHANNELS
     from .model import FLOW_LORA
+    token_dim = int(getattr(encoder, "token_dim", TOKEN_DIM))     # contract v3.1 linear delta: TOKEN_DIM + 1
+    if token_dim not in (TOKEN_DIM, TOKEN_DIM + 1):
+        raise ValueError(f"encoder token width {token_dim} is neither the v2 width nor v2 + the delta channel")
+    extra_channels = ["linear_delta_over_n_slot"] if token_dim == TOKEN_DIM + 1 else []
     common = {
         "ticker": "NQ", "timeframe": "1min", "clock": "America/New_York minute grid",
         "grid": {"start": GRID_START, "minutes": GRID_MINUTES},
         "flow_source": "replay flow store format 5 (data/derived/NQ) + raw L1 parquet touch sizes",
         "price_source": "back-adjusted NQ_1min.csv (bar-open UTC timestamps)",
         "availability": "a flow minute opening at t_m is usable at t_m + 60 s; price bars close at open + 60 s",
-        "token_channels": list(FLOW_CHANNELS) + ["is_hidden", "auction"], "token_dim": TOKEN_DIM,
+        "token_channels": list(FLOW_CHANNELS) + extra_channels + ["is_hidden", "auction"], "token_dim": token_dim,
         "token_normalization": "log1p, winsorized at the normalizer's train limits, standardized by its train mean/std",
         "ladder": {"bins": LADDER_BINS, "channels": list(LADDER_CHANNELS),
                    "centre": "own vwap rounded to the tick", "scale": "log1p / normalizer.ladder_scale[channel]"},

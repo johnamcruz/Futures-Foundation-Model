@@ -43,6 +43,21 @@ NI_FORWARD, NI_REVERSE = "LIN_OFI_DEPTH_P", "REV_LIN"
 FORWARD_PRIMARY = ("LIN", "FLOW", "DEPTH_SHUF", "SCALAR", "PRICE", "SHUF")
 REVERSE_PRIMARY = ("REV_PRICE", "FLOW", "DEPTH_SHUF", "SHUF", "SCALAR")
 LEARNED = ("ofi_from_zf", "ad_from_zf", "reverse_head_ofi")       # gating; the z_rev items are reported
+# contract v3.1 (evaluation.learned_it.ad_from_zf = "reported"): ad_from_zf is report-only. Span-1 AD is the hidden
+# token's own time-weighted touch sizes, so the item is a passthrough that cannot fail (R^2 about 1.0): vacuous.
+LEARNED_V31 = ("ofi_from_zf", "reverse_head_ofi")
+LEARNED_ALLOWED = (LEARNED, LEARNED_V31)
+
+
+def learned_gating(contract: dict) -> tuple:
+    """The gating learned-it items: v3 all three; v3.1 without the vacuous ad_from_zf (anything else refused)."""
+    # absent (contract v3): gating, the stricter reading
+    mode = contract.get("evaluation", {}).get("learned_it", {}).get("ad_from_zf", "gating")
+    if mode == "gating":
+        return LEARNED
+    if mode == "reported":
+        return LEARNED_V31
+    raise ValueError(f"evaluation.learned_it.ad_from_zf must be 'gating' or 'reported', not {mode!r}")
 SLICE_CONTROL = READOUT_CONTROL = "FLOW"
 NI_FRACTION = 0.02
 IMPACT_RULE = {"bins": 5, "spearman_min": 0.8, "median_abs_log_ratio_max": float(np.log(2.0))}
@@ -215,7 +230,11 @@ def learned_it(run_dir, builder, contract: dict, seeds, draws: int) -> dict:
     test["outcome"] = "PASS" if test["lower"] > 0 else "FAIL"
     test["control"] = "REV_PRICE's recovered OFI"
     out["reverse_head_ofi"] = test
+    gating = learned_gating(contract)
+    for name in set(LEARNED) - set(gating):         # report-only items stay in the metrics, outside the gate
+        reported[name] = out[name]
     out["reported"] = reported
+    out["gating"] = list(gating)
     return out
 
 
@@ -340,7 +359,7 @@ def fold_metrics3(run_dir: Path, builder, contract: dict) -> dict:
     lin_report = json.loads((Path(run_dir) / "LIN_seed0" / "report.json").read_text())
     price_median = np.mean([p["test_q"][:, 6] for p in preds["PRICE"]], 0)
     return {
-        "contract_version": "v3", "seeds": seeds,
+        "contract_version": "v3.1" if "options" in contract.get("model", {}) else "v3", "seeds": seeds,
         "n_test_rows": int(len(y1)), "n_test_days": int(len(np.unique(days))),
         "zero_move_share_test": float(np.mean(y1 == 0)),
         "lin_converged": lin_report.get("converged"),

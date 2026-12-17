@@ -13,6 +13,7 @@ totals, where ``z_rev`` is the same encoder on the reverse view (hidden minutes 
 """
 from __future__ import annotations
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -58,13 +59,16 @@ class FlowEncoder3(nn.Module):
     BASE_MODULES = ("ladder_net", "minute", "types", "proj")
 
     def __init__(self, backbone, *, z_dim: int = 128, use_ladder: bool = True, use_sizes: bool = True,
-                 use_depth: bool = False, d_model: int = 512, defer_depth: bool = False):
+                 use_depth: bool = False, d_model: int = 512, defer_depth: bool = False,
+                 token_dim: int | None = None):
         super().__init__()
         from .dataset3 import TOKEN_DIM
+        token_dim = TOKEN_DIM if token_dim is None else int(token_dim)   # v3.1 linear delta: TOKEN_DIM + 1
+        self.token_dim = token_dim
         self.backbone = backbone
         self.use_ladder, self.use_sizes, self.use_depth = use_ladder, use_sizes, use_depth
         self.ladder_net = LadderNet()
-        self.minute = nn.Sequential(nn.Linear(self.ladder_net.out_dim + TOKEN_DIM, d_model), nn.GELU(),
+        self.minute = nn.Sequential(nn.Linear(self.ladder_net.out_dim + token_dim, d_model), nn.GELU(),
                                     nn.Linear(d_model, d_model))
         self.types = nn.Embedding(N_TYPES, d_model)
         self.proj = nn.Linear(2 * d_model, z_dim)
@@ -153,7 +157,8 @@ class FlowEncoder3(nn.Module):
 class Head3(nn.Module):
     """Forward head (v2 shape) and, for flow-encoder arms, the reverse head."""
 
-    def __init__(self, arm: str, *, z_dim: int = 128, zf_dim: int = 128, n_q: int = len(QUANTILES)):
+    def __init__(self, arm: str, *, z_dim: int = 128, zf_dim: int = 128, n_q: int = len(QUANTILES),
+                 alpha_init: float = 0.0):
         super().__init__()
         self.arm, self.n_q = arm, n_q
         self.out = n_q + z_dim
@@ -161,7 +166,7 @@ class Head3(nn.Module):
         self.has_flow = arm in F_ARMS3
         if self.has_flow:
             self.f = mlp(z_dim + PRICE_DIM + zf_dim, self.out)
-            self.alpha = nn.Parameter(torch.zeros(()))
+            self.alpha = nn.Parameter(torch.full((), float(alpha_init)))   # v3: 0; v3.1: contract model.options
             self.rev = mlp(z_dim + PRICE_DIM + PATH_DIM + zf_dim, N_REV)
 
     def forward(self, z0, price, zf=None):
@@ -179,10 +184,10 @@ def _views(batch: dict, suffix: str = "") -> tuple:
 
 
 class ArmModel3(nn.Module):
-    def __init__(self, arm: str, encoder: FlowEncoder3 | None):
+    def __init__(self, arm: str, encoder: FlowEncoder3 | None, *, alpha_init: float = 0.0):
         super().__init__()
         self.arm, self.encoder = arm, encoder
-        self.head = Head3(arm, zf_dim=encoder.z_dim if encoder is not None else 128)
+        self.head = Head3(arm, zf_dim=encoder.z_dim if encoder is not None else 128, alpha_init=alpha_init)
         if encoder is not None:
             encoder.attach_depth()         # after the head: FLOW and FLOWD share every other initial weight
 
@@ -221,16 +226,35 @@ def loss_terms3(q, dz_pred, zf, rev, batch, weights: dict, *, train: bool) -> di
     return terms
 
 
-def build_model3(arm: str, backbone_factory, device: str) -> ArmModel3:
+MODEL_OPTIONS = ("alpha_init", "token_linear_delta")      # contract v3.1 model.options, every key required
+
+
+def check_model_options(options: dict) -> dict:
+    """Contract v3.1 ``model.options``: exactly the known keys, typed (fail closed on anything else)."""
+    if set(options) != set(MODEL_OPTIONS):
+        raise ValueError(f"model options {sorted(options)} must be exactly {sorted(MODEL_OPTIONS)}")
+    if not isinstance(options["token_linear_delta"], bool):
+        raise ValueError("model.options.token_linear_delta must be a bool")
+    alpha = options["alpha_init"]
+    if isinstance(alpha, bool) or not isinstance(alpha, (int, float)) or not np.isfinite(alpha):
+        raise ValueError("model.options.alpha_init must be a finite number")
+    return dict(options)
+
+
+def build_model3(arm: str, backbone_factory, device: str, options: dict | None = None) -> ArmModel3:
+    """``options`` None: contract v3 exactly (alpha 0, v2 token width). Contract v3.1: ``model.options``."""
+    opts = check_model_options(options) if options is not None else {"alpha_init": 0.0, "token_linear_delta": False}
+    from .dataset3 import TOKEN_DIM
+    token_dim = TOKEN_DIM + (1 if opts["token_linear_delta"] else 0)
     encoder = None
     if arm in F_ARMS3:
         scalar = arm == "SCALAR"
         encoder = FlowEncoder3(backbone_factory(), use_ladder=not scalar, use_sizes=not scalar,
-                               use_depth=arm in DEPTH_ARMS, defer_depth=True)
-    model = ArmModel3(arm, encoder).to(device)
+                               use_depth=arm in DEPTH_ARMS, defer_depth=True, token_dim=token_dim)
+    model = ArmModel3(arm, encoder, alpha_init=float(opts["alpha_init"])).to(device)
     assert_only_flow_trainable(model)
     return model
 
 
-__all__ = ["ArmModel3", "DepthNet", "FlowEncoder3", "Head3", "build_model3", "loss_terms3", "reverse_mse_rows",
-           "WINDOW"]
+__all__ = ["ArmModel3", "DepthNet", "FlowEncoder3", "Head3", "MODEL_OPTIONS", "build_model3", "check_model_options",
+           "loss_terms3", "reverse_mse_rows", "WINDOW"]

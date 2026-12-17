@@ -624,6 +624,70 @@ The work dir is new. The v2 feature and price caches and the depth cache are onl
 reuse roots, and runs and anything built are written under the work dir. The depth and OFI caches must be
 complete (their `metas.json` written) before the first v3 command.
 
+## v3.1 (Stage A: v3 with the measured training fixes and a pre-fold smoke gate)
+
+Contract `configs/flow_cause/chronos2_flow_cause_stage_a_v3_1.json` (v3 stays intact, the record of
+flow-v3a). Observation, data, splits, arms, every SESOI, threshold and pass rule are v3's
+(`test_v31_changes_only_the_recorded_training_and_model_keys`). What changes is recorded in the contract's
+`v31_changes` with a reason each.
+
+### Why v3 stopped (flow-v3a, fold 0) and what the saved checkpoints say
+
+Fail-fast STOPped fold 0 after FLOWD seed 0: forward skill over LIN -0.045 (90% [-0.052, -0.039]) and
+z collapse (effective rank 12.2 < 16). An independent leak audit found no leak: on the same forward inputs a
+ridge reaches R^2 0.554 and a GBM about 0.60 against 0.536 for delta only, so the information is there.
+Diagnostics on the saved fold_0inner checkpoints (fold-0 fit data only; no 2022 row read):
+
+| | FLOWD | FLOW | SCALAR |
+|---|---|---|---|
+| forward skill over LIN (inner test) | -0.237 | -0.051 | -0.215 |
+| effective rank of z_f (test) | 10.2 | 10.3 | 10.1 |
+| tanh(alpha) | 0.028 | 0.028 | 0.026 |
+| f output std (raw / x tanh(alpha)) vs g (q50) | 12.1 / 0.34 vs 0.43 | 15.1 / 0.42 vs 0.37 | 11.7 / 0.31 vs 0.36 |
+| span-1 pinball train / val / test (LIN: 0.111 / - / 0.109) | 0.125 / 0.122 / 0.136 | 0.111 / 0.107 / 0.115 | 0.134 / 0.128 / 0.133 |
+| VICReg variance hinge (val) | 0.74 | 0.65 | 0.72 |
+
+- Shared across arms: every arm loses to LIN and every z sits at rank about 10; depth is not the cause.
+- The alpha gate: tanh(alpha) stayed at about 0.027 in every arm, and f grew its raw output about 12 to 15
+  times to compensate, so the flow path's scaled output is the size of g's. The gate does not cap the flow
+  contribution; it slows the start (alpha = 0 gives f no gradient, f must grow a 30x output layer) and scales
+  the forward gradient into the shared encoder by about 0.03 against the reverse head's unscaled one.
+- Underfit, not overfit: FLOWD's train pinball (0.125) is above LIN's (0.111) and its train, val and test
+  are close. 88 steps x 12 epochs = 1,056 updates of 128 rows (about 3.6 passes over the inner train
+  rows, 55% of them at span 1); val was still falling at the epoch cap.
+- Input scale: the token channels are log1p, winsorized and standardized; no channel is linear in the
+  signed delta. A ridge on the hidden token's channels explains r0_1 with R^2 0.436; on the raw delta alone
+  0.542, and with LIN's delta forms 0.554.
+- Collapse threshold: 16 is reachable. z_f is 128-d, Zw(t-1) has effective rank 125 and dZ 91, the
+  flattened token window 875; the variance hinge stayed at about 0.7 (std about 0.3 of its target 1), so the
+  regulariser is not binding (weight 0.1 against forward, dZ and reverse). The threshold is unchanged.
+
+<!-- V31_ATTEMPTS -->
+
+### What v3.1 changes
+
+- `model.options` (required; `model3.check_model_options` refuses missing, extra or mistyped keys):
+  `alpha_init` (the head's alpha starts there, so tanh(alpha) = 0.76 at 1.0) and `token_linear_delta`
+  (one token channel per minute, (bv - sv) / N_slot divided by its fold-train std, before the hidden and
+  auction flags; every flow arm gets it, so all comparisons stay paired; zeroed in the reverse view's
+  hidden minutes; its scale is a fitted quantity in `fitted_sha256` and `tables.npz`). It is the same
+  information as the kept bv and sv channels, in the linear form LIN already uses (no new indicator).
+- `decision.smoke_gate` (required): after the smoke's fold_0inner arms and before any fold, STOP (terminal
+  for the run id, `A/pre_fold_stop`) if FLOWD seed 0's forward skill over LIN (point) is below 0 or its z
+  collapsed (effective rank below `evaluation.collapse.effective_rank_min` = 16, or the std rule). It runs
+  before the `--smoke-only` return and again on every resume from the cached `power_A`; a missing,
+  malformed or non-finite value is a STOP. Disclosure: v3.1's configuration was chosen on these same
+  fold_0inner rows, so the gate is a necessary check, not an unbiased estimate; the folds decide.
+- `evaluation.learned_it.ad_from_zf = "reported"`: span-1 AD is the hidden token's own time-weighted touch
+  sizes, so the item is a passthrough (R^2 about 1.0) that cannot fail; it is reported, not gating. The
+  decision accepts only the v3 set or the v3.1 set of gating items (anything else is a STOP). Noted, not
+  changed: `ofi_from_zf`'s control (ridge from Zw(t)) is tilted, since Zw(t) embeds the span's own bar.
+- Audit pins: `test_z0_is_the_embedding_at_the_span_start` (z0 = Zw(t-s), dZ = Zw(t) - Zw(t-s), LIN reads
+  the same anchor) and `test_sigma_is_the_median_range_of_the_64_bars_before_the_span` (ramped ranges, so a
+  window ending at t or t-1 fails); both mutations now fail.
+
+<!-- V31_RUN -->
+
 ## Order-book reconstruction (v3)
 
 Code: `flow_cause/depth_book.py` (book), `flow_cause/depth_features.py` (per-minute arrays and cache),
