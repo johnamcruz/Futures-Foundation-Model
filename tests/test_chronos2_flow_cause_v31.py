@@ -287,7 +287,7 @@ def test_v31_changes_only_the_recorded_training_and_model_keys():
 
 
 FROZEN_OPTIONS = {"alpha_init": 1.0, "token_linear_delta": True}
-FROZEN_WEIGHTS_CHANGED = {"vicreg_cov": 0.01}
+FROZEN_WEIGHTS_CHANGED = {"vicreg_var": 0.3, "vicreg_cov": 0.03}
 
 
 def test_v31_frozen_values_are_pinned():
