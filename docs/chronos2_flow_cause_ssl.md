@@ -662,7 +662,33 @@ Diagnostics on the saved fold_0inner checkpoints (fold-0 fit data only; no 2022 
   flattened token window 875; the variance hinge stayed at about 0.7 (std about 0.3 of its target 1), so the
   regulariser is not binding (weight 0.1 against forward, dZ and reverse). The threshold is unchanged.
 
-<!-- V31_ATTEMPTS -->
+### Attempts on fold_0inner (FLOWD seed 0; fold-0 fit data only, inner test 2021-10-20..2021-12-31)
+
+Skill = 1 - pinball(FLOWD) / pinball(LIN) on r0_1, day-block bootstrap 90% interval. Rank = effective rank of
+test z_f (gate 16). All runs use v3's budget (88 steps x 12 epochs, patience 3) and the inner LIN from flow-v3a.
+Single seed unless stated; the choice was made on these rows (disclosed in the contract).
+
+| run | change (from v3) | skill vs LIN [90%] | rank | tanh(alpha) | readout | reverse vs REV_LIN | min |
+|---|---|---|---|---|---|---|---|
+| v3 (flow-v3a smoke) | none | -0.237 [-0.282, -0.197] | 10.2 | 0.028 | 0.220 | n/a | 36 |
+| A1 | alpha_init 1.0 | -0.005 [-0.020, 0.008] | 14.2 | 0.769 | 0.214 | +0.013 | 70* |
+| A2 | vicreg_var 1.0 (alpha 0) | stopped at epoch 6 (readout 0.50) | 16.2 (epoch 6) | 0.024 | 0.500 | n/a | 30* |
+| C1 | alpha 1.0 + delta channel | +0.045 [0.035, 0.054] | 14.8 | 0.768 | 0.209 | +0.032 | 41 |
+| C2 | C1 + vicreg_cov 0.1 | stopped at epoch 3: var hinge 0.77 vs C1 0.55 (z shrinking) | - | - | 0.251 | - | 12 |
+| C3 | C1 + vicreg_var 1.0, cov 0.1 | +0.004 [-0.008, 0.015] | 37.6 | 0.767 | 0.231 | -0.007 | 45 |
+| **C4** | C1 + vicreg_var 0.3, cov 0.03 (chosen) | **+0.016 [0.003, 0.029]** | **21.5** | 0.768 | 0.220 | +0.028 | 41 |
+| S1 | C4, FLOWD seed 1 | +0.026 [0.016, 0.035] | 19.5 | 0.770 | 0.222 | +0.039 | 41 |
+| F1 | C4, FLOW seed 0 (no depth) | -0.022 [-0.035, -0.010] | 12.3 | 0.767 | 0.236 | -0.232 | 27 |
+
+FLOWD vs FLOW seed 0 under C4 (paired, same rows): forward +0.038 [0.027, 0.049] (FLOWD s0), +0.047 [0.035, 0.059]
+(FLOWD s1); reverse +0.211 [0.186, 0.236] and +0.220 [0.196, 0.245]. Under v3 (flow-v3a smoke) FLOWD was -0.177
+below FLOW. FLOW itself stays below LIN and collapsed (rank 12.3): the fold's fail-fast pairs FLOWD with FLOW, so
+this is only a control, but it shows the depth path is what lifts FLOWD's rank and skill.
+
+\* run concurrently with another job (wall time inflated). Budget: not changed. With alpha 1.0 the runs reached
+patience (A1, epoch 10) or flattened (C1 val terms flat from epoch 7); the v3 cap was binding only because the
+zero-initialised gate slowed learning. Not tried: pooling changes (a design change), a separate alpha LR.
+
 
 ### What v3.1 changes
 
@@ -687,7 +713,30 @@ Diagnostics on the saved fold_0inner checkpoints (fold-0 fit data only; no 2022 
   the same anchor) and `test_sigma_is_the_median_range_of_the_64_bars_before_the_span` (ramped ranges, so a
   window ending at t or t-1 fails); both mutations now fail.
 
-<!-- V31_RUN -->
+### Running v3.1
+
+Same arguments as v3 with `--contract-version v3_1` and a new run id (a v3 run id refuses the v3.1 contract). The
+smoke trains LIN, FLOWD, FLOW and SCALAR seed 0 on fold_0inner, then applies the smoke gate; a gate STOP is
+terminal for the run id (`A/pre_fold_stop`). MPS training is not bit-reproducible, and C4's margin on these rows
+is +0.016 [0.003, 0.029], so a gate STOP on a fresh smoke is possible and is the gate working, not a fault. A
+`--quick` v3.1 run will almost surely STOP at the gate. After the smoke, read `power_A.tests` (LIN, FLOW and
+SCALAR points: the fold's fail-fast pairs FLOWD with FLOW and SCALAR seed by seed) and
+`power_A.collapse_FLOWD_seed0`.
+
+```bash
+cd "/Volumes/CRUZ SSD/ffm-orderflow-depth"
+export HF_HOME="/Volumes/CRUZ SSD/ffm-flow-work/hf" HF_HUB_OFFLINE=1
+ARGS=(--data-dir "/Volumes/CRUZ SSD/Futures-Foundation-Model/data"
+      --l1-parquet "/Volumes/CRUZ SSD/nq_orderbook/nq_l2_parquet"
+      --work-dir "/Volumes/CRUZ SSD/ffm-orderflow-depth/temp/chronos2_flow_cause_v3"
+      --reuse-cache-dir "/Volumes/CRUZ SSD/ffm-orderflow/temp/chronos2_flow_cause/cache"
+      --reuse-cache-dir "/Volumes/CRUZ SSD/ffm-orderflow-depth/temp/chronos2_flow_cause/cache"
+      --contract-version v3_1)
+.venv/bin/python -I scripts/chronos/chronos2_ssl_flow_cause.py run --stage A --smoke-only --run-id flow-v3b "${ARGS[@]}"
+nohup .venv/bin/python -I scripts/chronos/chronos2_ssl_flow_cause.py run --stage A --run-id flow-v3b "${ARGS[@]}" \
+  > "/Volumes/CRUZ SSD/ffm-orderflow-depth/temp/chronos2_flow_cause_v3/flow-v3b.out" 2>&1 &
+```
+
 
 ## Order-book reconstruction (v3)
 

@@ -357,7 +357,7 @@
     },
     {
       "change": "model.options.token_linear_delta true: one token channel per minute, (bv - sv) / N_slot over its fold-train std",
-      "reason": "the v2 token channels are log1p/winsorized/standardized bv and sv, so no channel is linear in the signed delta; a ridge on the hidden token's channels explains r0_1 with R^2 0.436 against 0.542 for the raw delta (LIN's own form). Same information as the kept bv/sv channels, in LIN's form (no new indicator); every flow arm gets it (paired); zeroed in the reverse view. With alpha 1.0 (attempt C1): skill over LIN +0.045 [0.035, 0.054]"
+      "reason": "the v2 token channels are log1p/winsorized/standardized bv and sv, so no channel is linear in the signed delta; a ridge on the hidden token's channels explains r0_1 with R^2 0.436 against 0.542 for the raw delta (LIN's own form). Same information as the kept bv/sv channels, in LIN's form (no new indicator); every flow arm gets it (paired); zeroed in the reverse view. With alpha 1.0 (attempt C1): skill over LIN +0.045 [0.035, 0.054]; unclipped (no winsorization: every fold_0inner attempt measured the unclipped channel), divided by max(N_slot, 1)"
     },
     {
       "change": "objective.weights vicreg_var 0.3 (v3: 0.1) and vicreg_cov 0.03 (v3: 0.01)",
