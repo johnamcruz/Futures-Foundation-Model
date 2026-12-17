@@ -15,7 +15,25 @@ from pathlib import Path
 
 import numpy as np
 
+from .report_learning import markdown_section, stage_a_layer2
 from .stats import paired_skill, pinball_rows
+
+
+def _layer2(build):
+    """Layer-2 measurements; a failure is recorded in the report, never raised (report only)."""
+    import traceback
+    try:
+        return build()
+    except Exception:  # noqa: BLE001
+        return {"error": traceback.format_exc()}
+
+
+def layer2_lines(report: dict) -> list[str]:
+    l2 = report.get("layer2") or {}
+    if "error" in l2 or "candidate" not in l2:
+        return ["## Did it learn the relationship? (layer 2; report only, gates nothing)", "",
+                "- not available: " + (l2.get("error", "no layer-2 report").strip().splitlines() or [""])[-1], ""]
+    return markdown_section(l2)
 
 
 def _cell(sel, losses, days, draws):
@@ -137,6 +155,7 @@ def stage_a_report(run_dir: Path, builder, contract: dict, metrics: dict, decisi
         "explained_slope": explained_slope(rows_test, rows_train, preds, lin["test_q"]),
         "occlusion": occlusion(preds, rows_test, builder.tab.norm),
     }
+    report["layer2"] = _layer2(lambda: stage_a_layer2(run_dir, builder, contract, metrics))
     (Path(run_dir) / "report.json").write_text(json.dumps(report, indent=2, default=float))
     return report
 
@@ -144,6 +163,8 @@ def stage_a_report(run_dir: Path, builder, contract: dict, metrics: dict, decisi
 def markdown_fold(stage: str, fold: str, metrics: dict, decision: dict, report: dict) -> str:
     p = metrics["primary"]
     lines = [f"# Stage {stage}, fold {fold}: {decision['outcome']}", ""]
+    lines += layer2_lines(report)
+    lines += ["## Decision", ""]
     lines += [f"- {r}" for r in decision.get("reasons", [])] or ["- every predeclared test passed"]
     lines += ["", "## Primary (relative pinball skill on r0, one-sided 5% lower bound)", "",
               "| Control | Point | Lower | SESOI | Meaningful | Power at SESOI | Seeds | Outcome |",

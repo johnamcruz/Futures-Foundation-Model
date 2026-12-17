@@ -12,6 +12,8 @@ from pathlib import Path
 import numpy as np
 
 from .features import SC
+from .report import _layer2, layer2_lines
+from .report_learning import stage_c_layer2
 from .stats import paired_skill, pinball_rows
 from .temporal import N_WIN, PRIMARY, WIN, window_ends
 
@@ -98,12 +100,14 @@ def stage_c_report(fold_dir: Path, builder, contract, metrics, decision) -> dict
     lin = load_preds(fold_dir, "LIN-history", [0])[0]
     report = {"decision": decision, "slice_grid": slice_grid(builder, preds, lin),
               "pressure_quintiles": pressure_quintiles(builder, preds)}
+    report["layer2"] = _layer2(lambda: stage_c_layer2(fold_dir, builder, contract, metrics))
     (Path(fold_dir) / "report.json").write_text(json.dumps(report, indent=2, default=float))
     return report
 
 
 def markdown_c(fold_id, metrics, decision, report) -> str:
     lines = [f"# Stage C, fold {fold_id}: {decision['outcome']}", ""]
+    lines += layer2_lines(report) + ["## Decision", ""]
     lines += [f"- {r}" for r in decision.get("reasons", [])] or ["- every predeclared test passed"]
     lines += ["", "## Primary: response along/against the built-up pressure at 15 min (d_15), pinball skill", "",
               "| Control | Point | Lower | SESOI | Meaningful | Power | Outcome |", "|---|---|---|---|---|---|---|"]

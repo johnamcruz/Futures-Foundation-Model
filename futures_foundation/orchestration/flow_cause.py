@@ -651,12 +651,28 @@ class Runner:
         summary = {"stage": stage, "run_id": self.run_id, "outcome": outcome, "reasons": reasons,
                    "exit_code": EXIT[outcome], "finished": time.strftime("%Y-%m-%d %H:%M:%S"), **extra}
         _atomic_json(stage_dir / "summary.json", summary)
-        lines = [f"# Stage {stage} ({self.run_id}): {outcome}", ""] + [f"- {r}" for r in reasons]
+        lines = [f"# Stage {stage} ({self.run_id}): {outcome}", ""] + _layer2_summary(stage_dir, stage, extra)
+        lines += [f"- {r}" for r in reasons]
         for fold_id, fold in (extra.get("folds") or {}).items():
             lines.append(f"- fold {fold_id}: {fold['outcome']} (see fold_{fold_id}/REPORT.md)")
         (stage_dir / "SUMMARY.md").write_text("\n".join(lines) + "\n")
         self.log(f"stage {stage}: {outcome} {reasons}")
         return outcome
+
+
+def _layer2_summary(stage_dir: Path, stage: str, extra: dict) -> list[str]:
+    """The stage SUMMARY's 'Did it learn the relationship?' section from each fold's report.json
+    (evaluation-only, read after every fold decision; a failure never changes the outcome)."""
+    folds = {str(k): stage_dir / f"fold_{k}" for k in (extra.get("folds") or {})}
+    if not folds:      # a stage stopped by a fold: summarize every development fold that has a report
+        folds = {p.name[5:]: p for p in sorted(stage_dir.glob("fold_[0-9]")) if (p / "report.json").is_file()}
+    if not folds:
+        return []
+    try:
+        from futures_foundation.finetune.classifiers.chronos2.flow_cause.report_learning import stage_summary_section
+        return stage_summary_section(stage, folds) + ["## Outcome", ""]
+    except Exception as exc:  # noqa: BLE001
+        return [f"(layer-2 summary not available: {exc!r})", ""]
 
 
 def _state_sha(state: dict) -> str:

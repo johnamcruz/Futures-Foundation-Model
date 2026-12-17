@@ -209,6 +209,36 @@ failed (`error.txt`), 3 not ready (without `--wait`).
   a claimed improvement needs lower bound > 0 over Mask and over the arm's shuffle and random
   controls.
 
+## Layer 2: did it learn the relationship? (report only; gates nothing)
+
+`flow_cause/report_learning.py` (with `report_plot.py`, a numpy+zlib PNG writer: the pinned venv has no
+matplotlib) adds a "Did it learn the relationship?" section at the top of every fold's `REPORT.md`
+and of the stage `SUMMARY.md` (read from each fold's `report.json["layer2"]`), written after the fold
+decision. Per fold and seed, FLOW (A) / FLOW-history (C) against named baselines, with a day-block
+bootstrap that resamples seeds in the same draw (5%/95% bounds; "shown" = 5% bound > 0 and every
+seed positive):
+
+1. Beyond linear impact: the primary pinball skills over LIN and SCALAR, plus the median's
+   squared-error skill.
+2. Absorption vs translation: in the strong-effort slice (|A| or |60-min pressure| above the fit
+   top-decile cut) the Spearman (average ranks) and Harrell's concordance of each arm's predicted
+   magnitude (E|r0| or E[m_15] from its quantiles) with the realized magnitude; FLOW minus SCALAR,
+   PROXY, SHUF, LIN and the price-only floor (GEOM / PRICE-history). Every arm shares the hidden
+   window's geometry (N1), so LIN and GEOM are not at zero.
+3. Vacuum: the same in the weak-effort slice (bottom tercile).
+4. Reverse (price -> flow): not available in v1 (no reverse head in the frozen objective); proposed as
+   the next single change.
+5. Learning curves: per epoch, validation-tail SSL skill vs the price-only twin's best validation
+   loss, and the native readout's skill vs init, for FLOW, SHUF, PROXY, SCALAR (from each run's
+   `report.json` history; no interval, as no per-row validation losses are kept per epoch);
+   `layer2_learning_curves.png`.
+6. The effort -> result curve by volume tercile: realized, FLOW, LIN, SCALAR cell means over the
+   fit effort deciles, with inner and outer slopes, flattening (outer/inner), the thin/heavy volume
+   slope ratio and the curve error (FLOW vs LIN); `layer2_effort_result.png`.
+
+Slices use inputs and fit cutpoints only; realized outcomes only score
+(`tests/test_chronos2_flow_cause_layer2.py`: planted-effect and null fixtures, the no-labels closure).
+
 ## Pass rules (frozen; contracts hold the exact text)
 
 Stage A fold: positive control (FLOW's predicted median r0 monotone in deciles of signed
