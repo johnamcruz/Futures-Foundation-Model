@@ -8,7 +8,9 @@ ROOT = Path(__file__).resolve().parents[1]
 PKG = ROOT / "futures_foundation/finetune/classifiers/chronos2/flow_cause"
 TRAINING_AND_SELECTION = ("train", "model", "dataset", "features", "normalize", "lin", "stats",
                           "decision", "evaluate", "checks", "folds", "store", "touch", "price_cache",
-                          "temporal", "temporal_model", "contract", "contrastive")
+                          "temporal", "temporal_model", "contract", "contrastive",
+                          "dataset3", "model3", "train3", "evaluate3", "decision3", "fail_fast3",
+                          "depth_features", "depth_book")
 FORBIDDEN = ("report", "futures_foundation.labels", "futures_foundation.regime", "futures_foundation.trend",
              "futures_foundation.market_context", "futures_foundation.market_context_training",
              "futures_foundation.candle_psychology", "futures_foundation.pivots",
@@ -57,7 +59,8 @@ def test_training_and_selection_never_reach_labels_or_reports():
         if not (PKG / f"{module}.py").is_file():
             continue
         closure = _closure(module)
-        assert "report" not in closure and "report_temporal" not in closure, f"{module} reaches a report module"
+        assert not closure & {"report", "report_temporal", "report3", "report_learning"}, \
+            f"{module} reaches a report module"
         externals = {x[4:] for x in closure if x.startswith("ext:")}
         for banned in FORBIDDEN[1:]:
             assert not any(e == banned or e.startswith(banned + ".") for e in externals), (module, banned)
@@ -71,7 +74,7 @@ def test_report_is_only_called_after_the_decision():
 
 
 def test_no_state_label_words_in_training_code():
-    for module in ("train", "model", "lin", "normalize", "dataset"):
+    for module in ("train", "model", "lin", "normalize", "dataset", "dataset3", "model3", "train3"):
         source = (PKG / f"{module}.py").read_text().lower()
         code = "\n".join(line for line in source.splitlines() if not line.strip().startswith(("#", '"', "'")))
         for word in ("absorption", "exhaustion", "quadrant", "vacuum", "setup"):
@@ -79,18 +82,18 @@ def test_no_state_label_words_in_training_code():
 
 
 def test_hook_modules_import_reports_only_inside_report_methods():
-    for module in ("stage_a", "stage_c"):
+    for module in ("stage_a", "stage_c", "stage_a3"):
         tree = ast.parse((PKG / f"{module}.py").read_text())
         for node in ast.walk(tree):
             if isinstance(node, ast.FunctionDef) and node.name not in ("report", "markdown"):
                 for sub in ast.walk(node):
                     if isinstance(sub, ast.ImportFrom):
                         names = {a.name for a in sub.names} | {sub.module or ""}
-                        assert not names & {"report", "report_temporal"}, (module, node.name)
+                        assert not names & {"report", "report_temporal", "report3"}, (module, node.name)
         top = [n for n in tree.body if isinstance(n, (ast.Import, ast.ImportFrom))]
         for n in top:
             names = {a.name for a in n.names} | {getattr(n, "module", "") or ""}
-            assert not names & {"report", "report_temporal"}, module
+            assert not names & {"report", "report_temporal", "report3"}, module
 
 
 def test_training_and_selection_never_reach_the_probe_atlas():

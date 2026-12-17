@@ -1,0 +1,161 @@
+"""Contract v3 training family for the generic seeded, resumable loop of :mod:`.train` (torch).
+
+What differs from v2: each training row draws its span from the contract's categorical (seeded by
+(seed, epoch, step), so runs reproduce); every flow-encoder step runs both views (forward: r0 pinball + dZ
+MSE + VICReg; reverse: the span's 9 standardized flow and depth totals, MSE, weight ``reverse``); the
+selection loss is that same objective at span 1 (validation rows, both views); the S6 readout reads r0_1
+from frozen ``[Zw(t-1), price_1, z_f]``. The deterministic LIN unit fits LIN and LIND (pinball, spans 1
+and 5) and the closed-form reverse baselines REV_LIN and REV_PRICE (ridge, fold CV) on training rows only.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from .dataset3 import F_ARMS3, SPANS, readout_features3, readout_target3
+from .lin import fit_lin, predict_lin
+from .model3 import build_model3, loss_terms3
+from .stats import ridge_fit_cv, ridge_predict
+from .train import _atomic_json, _atomic_npz, subset, to_device
+
+EVAL_SPANS = (1, 5)          # span 1: headline and pass rule; span 5: secondary (report)
+
+
+def draw_spans(n: int, *, seed: int, epoch: int, step: int, weights: dict) -> np.ndarray:
+    """Per-row training spans from the contract's categorical, reproducible from (seed, epoch, step)."""
+    spans = np.asarray([int(k) for k in weights])
+    p = np.asarray([float(v) for v in weights.values()])
+    if not set(spans.tolist()) <= set(SPANS) or not np.isclose(p.sum(), 1.0):
+        raise ValueError(f"span weights {weights} must be over {SPANS} and sum to 1")
+    return np.random.default_rng([seed, epoch, step, 3]).choice(spans, size=n, p=p)
+
+
+@torch.no_grad()
+def infer3(model, builder, block: str, index: np.ndarray, arm: str, device: str, *, span: int = 1,
+           batch: int = 512, want_rev: bool = True) -> dict:
+    model.eval()
+    out = {"q": [], "dz": [], "zf": [], "rev": []}
+    both = want_rev and model.encoder is not None
+    for lo in range(0, len(index), batch):
+        b = to_device(builder.batch(block, index[lo:lo + batch], arm, spans=span, reverse=both), device)
+        if both:
+            q, dz, zf, rev = model.both(b)
+            out["rev"].append(rev.float().cpu().numpy())
+        else:
+            q, dz, zf = model(b)
+        out["q"].append(q.float().cpu().numpy())
+        out["dz"].append(dz.float().cpu().numpy())
+        if zf is not None:
+            out["zf"].append(zf.float().cpu().numpy())
+    return {k: np.concatenate(v) for k, v in out.items() if v}
+
+
+class StageA3Family:
+    lin_arm = "LIN"
+    occlusion_arm = None
+
+    @staticmethod
+    def build(arm, backbone_factory, device):
+        return build_model3(arm, backbone_factory, device)
+
+    @staticmethod
+    def terms(model, batch, weights, *, train: bool):
+        if model.encoder is not None and "tok_r" in batch:
+            q, dz, zf, rev = model.both(batch)
+        else:
+            (q, dz, zf), rev = model(batch), None
+        return loss_terms3(q, dz, zf, rev, batch, weights, train=train)
+
+    @staticmethod
+    def train_batch(builder, index, arm, *, seed, epoch, step, budget):
+        spans = draw_spans(len(index), seed=seed, epoch=epoch, step=step, weights=budget["span_weights"])
+        return builder.batch("train", index, arm, spans=spans)
+
+    readout_features = staticmethod(readout_features3)
+    readout_target = staticmethod(readout_target3)
+
+    @staticmethod
+    def fit_lin(builder, out_dir, seed, budget, identity):
+        return fit_lin_unit(builder, Path(out_dir), seed, budget, identity)
+
+    @staticmethod
+    def predict_and_save(model, builder, out_dir, arm, device, fit_idx, family):
+        arrays = {}
+        rows = builder.tab.rows
+        if rows.get("validation") is not None:
+            idx = np.arange(len(rows["validation"]["s"]))
+            arrays["validation_q"] = infer3(model, builder, "validation", idx, arm, device, want_rev=False)["q"]
+        if rows.get("test") is not None:
+            idx = np.arange(len(rows["test"]["s"]))
+            for span in EVAL_SPANS:
+                out = infer3(model, builder, "test", idx, arm, device, span=span)
+                sfx = "" if span == 1 else f"_s{span}"
+                arrays[f"test_q{sfx}"] = out["q"]
+                if span == 1:
+                    arrays["test_dz"] = out["dz"].astype(np.float16)
+                    if "zf" in out:
+                        arrays["test_zf"] = out["zf"]
+                if "rev" in out:
+                    arrays[f"test_rev{sfx}"] = out["rev"]
+        if model.encoder is not None:
+            arrays["fit_zf"] = infer3(model, builder, "train", fit_idx, arm, device, want_rev=False)["zf"]
+            arrays["fit_index"] = fit_idx
+        _atomic_npz(Path(out_dir) / "pred.npz", **arrays)
+
+
+def fit_lin_unit(builder, out_dir: Path, seed: int, budget: dict, identity: str) -> dict:
+    """LIN (gating, span 1), LIND (report-only, depth-aware), each at spans 1 and 5, and the reverse
+    baselines REV_LIN and REV_PRICE at spans 1 and 5: deterministic, training rows only."""
+    rows = builder.tab.rows
+    tr = rows["train"]
+    index = np.arange(0, len(tr["s"]), budget.get("lin_train_stride", 1))
+    arrays, fits = {}, {}
+    for name in ("LIN", "LIND"):
+        for span in EVAL_SPANS:
+            k = SPANS.index(span)
+            x = builder.chunks("train", index, name, spans=span)
+            params = fit_lin(x, tr["r0_sp"][index, k], seed=0)          # rows are chronological
+            prefix = "" if name == "LIN" else "lind_"
+            sfx = "" if span == 1 else f"_s{span}"
+            for block in ("validation", "test"):
+                if rows.get(block) is None:
+                    continue
+                idx = np.arange(len(rows[block]["s"]))
+                arrays[f"{prefix}{block}_q{sfx}"] = predict_lin(params, builder.chunks(block, idx, name, spans=span))
+            fits[f"{name}_s{span}"] = {"converged": bool(params["converged"]), "epochs": params["epochs"],
+                                       "heldout_pinball": params["heldout_pinball"]}
+            if name == "LIN" and span == 1:
+                np.savez(out_dir / "lin_params.npz", weight=params["weight"], bias=params["bias"])
+    ridx = subset(len(tr["s"]), budget.get("rev_ridge_rows", 200_000), 13)
+    test = rows.get("test")
+    for span in EVAL_SPANS:
+        spans_tr = np.full(len(ridx), span)
+        y = builder.rev_targets(tr["s"][ridx], tr["t"][ridx], spans_tr)
+        sig_tr = tr["sigma_sp"][ridx, SPANS.index(span)]
+        feats = {"rev_lin": lambda s, t, sp, sg: builder.rev_lin_features(s, t, sp, sg),
+                 "rev_price": lambda s, t, sp, sg: builder.rev_price_features(s, t, sp)}
+        sfx = "" if span == 1 else f"_s{span}"
+        for name, feat in feats.items():
+            model = ridge_fit_cv(feat(tr["s"][ridx], tr["t"][ridx], spans_tr, sig_tr), y)
+            fits[f"{name.upper()}_s{span}"] = {"lambda": float(model["lam"])}
+            if test is not None:
+                sp = np.full(len(test["s"]), span)
+                pred = np.concatenate([
+                    ridge_predict(model, feat(test["s"][lo:lo + 8192], test["t"][lo:lo + 8192], sp[lo:lo + 8192],
+                                              test["sigma_sp"][lo:lo + 8192, SPANS.index(span)]))
+                    for lo in range(0, len(test["s"]), 8192)])
+                arrays[f"{name}_test{sfx}"] = pred.astype(np.float32)
+    _atomic_npz(out_dir / "pred.npz", **arrays)
+    summary = {"arm": "LIN", "seed": seed, "identity": identity, "deterministic": True,
+               "converged": fits["LIN_s1"]["converged"], "fits": fits,
+               "note": "converged = LIN at span 1 (the gating baseline); LIND, span 5 and the reverse ridges are "
+                       "reported in fits"}
+    _atomic_json(out_dir / "report.json", summary)
+    _atomic_json(out_dir / "done.json", summary)
+    return summary
+
+
+def is_flow_arm(arm: str) -> bool:
+    return arm in F_ARMS3

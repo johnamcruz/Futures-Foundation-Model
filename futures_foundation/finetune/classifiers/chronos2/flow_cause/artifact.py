@@ -109,7 +109,8 @@ def _tensors_to_safetensors(path: Path, tensors: dict) -> None:
 
 
 def export_checkpoint(*, out_dir: Path, name: str, stage: str, best_state: dict, encoder_factory,
-                      normalizer, tables: dict, incumbent: Path, report_fields: dict) -> dict:
+                      normalizer, tables: dict, incumbent: Path, report_fields: dict,
+                      config_extra: dict | None = None) -> dict:
     """Write ``out_dir/name`` and ``out_dir/name.report.json``; refuse to overwrite."""
     import torch  # noqa: F401  (safetensors.torch)
     out_dir = Path(out_dir)
@@ -146,8 +147,10 @@ def export_checkpoint(*, out_dir: Path, name: str, stage: str, best_state: dict,
     _tensors_to_safetensors(tmp / "flow" / "heads.safetensors", heads)
     (tmp / "flow" / "normalizer.json").write_text(normalizer.to_json() + "\n")
     np.savez(tmp / "flow" / "tables.npz", **{k: np.asarray(v) for k, v in tables.items()})
-    (tmp / "flow" / "flow_config.json").write_text(
-        json.dumps(flow_config(stage, encoder, normalizer), indent=2, sort_keys=True) + "\n")
+    config = flow_config(stage, encoder, normalizer)
+    if config_extra:                            # contract v3: the depth inputs and the encoder class
+        config["v3"] = config_extra
+    (tmp / "flow" / "flow_config.json").write_text(json.dumps(config, indent=2, sort_keys=True) + "\n")
     sha = tree_sha256(tmp)
     for item in tmp.rglob("*"):
         if item.is_file():

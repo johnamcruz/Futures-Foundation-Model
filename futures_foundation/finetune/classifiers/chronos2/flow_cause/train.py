@@ -188,9 +188,13 @@ def train_arm(*, arm: str, seed: int, builder, out_dir: str | Path, budget: dict
         rng = np.random.default_rng(seed * 100_003 + epoch)
         totals = {}
         t0 = time.time()
-        for _ in range(budget["steps_per_epoch"]):
+        for step in range(budget["steps_per_epoch"]):
             index = np.sort(rng.integers(0, n_train, budget["batch_size"]))
-            batch = to_device(builder.batch("train", index, arm), device)
+            if hasattr(family, "train_batch"):          # contract v3: a span per row, seeded (seed, epoch, step)
+                batch = to_device(family.train_batch(builder, index, arm, seed=seed, epoch=epoch, step=step,
+                                                     budget=budget), device)
+            else:
+                batch = to_device(builder.batch("train", index, arm), device)
             terms = family.terms(model, batch, weights, train=True)
             opt.zero_grad(set_to_none=True)
             terms["total"].backward()
@@ -250,7 +254,7 @@ def train_arm(*, arm: str, seed: int, builder, out_dir: str | Path, budget: dict
                                                   "arm": arm, "best_epoch": [h["epoch"] for h in history if h.get("best")][-1]})
         from .checks import zf_fixture_hash
         report["zf_fixture"] = zf_fixture_hash(model.encoder)
-    _predict_and_save(model, builder, out_dir, arm, device, fit_idx, family)
+    getattr(family, "predict_and_save", _predict_and_save)(model, builder, out_dir, arm, device, fit_idx, family)
     _atomic_json(out_dir / "report.json", report)
     state_path.unlink(missing_ok=True)          # trainer state is discarded after finalization
     summary = {k: report[k] for k in report if k != "history"}
