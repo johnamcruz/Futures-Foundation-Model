@@ -53,7 +53,7 @@ def fold(tmp_path_factory):
     corpus = make_corpus()
     b, split = make_builder3(corpus, make_depth(corpus))
     b.tab.zw = np.concatenate([b.tab.zw, np.zeros(b.tab.zw.shape[:2] + (120,), np.float32)], -1)
-    b.tab.rows["test"] = _keep_days(b.tab.rows["test"], 3)             # CPU time: a few test sessions
+    b.tab.rows["test"] = _keep_days(b.tab.rows["test"], 5)             # CPU time: 5 test sessions (the layer-2 slices need >= 5 days)
     b.tab.rows["validation"] = _keep_days(b.tab.rows["validation"], 1)
     contract = copy.deepcopy(load_contract(ROOT / "configs/flow_cause/chronos2_flow_cause_stage_a_v3.json"))
     contract["training"]["seeds"] = [0, 1]
