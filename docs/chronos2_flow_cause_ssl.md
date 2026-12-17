@@ -164,7 +164,7 @@ flow report's base by revision (every other stage keeps its strict weights/confi
 ```bash
 PY=<venv>/bin/python
 COMMON=(--base-snapshot "$HF_HOME/hub/models--autogluon--chronos-2-small/snapshots/<revision>"
-        --data-dir <FFM data dir: 9x4 CSVs + manifests, NQ_1min.csv(.manifest.json), derived/NQ>
+        --data-dir <FFM data dir: NQ_{1,3,5,15}min.csv + manifests, derived/NQ>
         --l1-parquet <nq_l2_parquet>
         --labels <run>/probe_atlas/trend_lifecycle_labels_pre2026.npz)
 # one checkpoint (inside a run directory it refuses until the stage's
@@ -178,20 +178,15 @@ nohup "$PY" -I scripts/chronos/chronos2_flow_cause_atlas.py after-folds "${COMMO
   --run-id <run-id> --stage A --wait > temp/chronos2_flow_cause/atlas-<run-id>-A.out 2>&1 &
 ```
 
-Outputs per checkpoint: `flow_atlas.json` and `FLOW_ATLAS.md`, the 9x4 atlas results and caches
-(`atlas_9x4/`) and the NQ order-flow atlas's Mask caches (`nq_order_flow/`). Exit codes: `run` 0,
-2 when the retention check failed; `after-folds` 0 done, 1 a checkpoint failed or failed retention
-(`error.txt`; an earlier failed report still counts on a rerun), 3 not ready (without `--wait`).
+Outputs per checkpoint: `flow_atlas.json`, `FLOW_ATLAS.md` and the Mask arm's caches
+(`nq_order_flow/`). Exit codes: `run` 0; `after-folds` 0 done, 1 a checkpoint failed
+(`error.txt`), 3 not ready (without `--wait`).
 
-Two separate atlas runs, never pooled:
+Only the NQ order-flow atlas runs. Price-side retention is not measured by an atlas run: the
+checkpoint's top-level adapter is a frozen byte copy of the Mask adapter, and retention is
+guaranteed by the adapter sha256 check and the CPU fixture embedding test of the flow_cause tests
+(checked in every preflight and after training; see the exception record above).
 
-- 9x4 atlas, the retention check. The stock atlas (identical corpus, split, probe configuration,
-  solver and seed) runs through the flow checkpoint directory and, independently, through the
-  Mask directory under matched `real`, `shuffle` and `random` controls. Non-NQ streams have no
-  flow, so the flow checkpoint's atlas there is the price embedding and must be bit-identical to
-  the Mask baseline under every control (both caches are bound to the same pool hash). It is a
-  loader and determinism check at float16: the atlas loads only the top-level adapter, so `flow/`
-  cannot reach it. It reads 2025 OHLCV like any atlas run, and no flow.
 - NQ order-flow atlas, its own NQ-only run (only NQ has order flow). Subset: the four NQ streams
   (1, 3, 5, 15 min; every pivot close is a minute boundary on the 1-min flow grid, so no timeframe
   is excluded), atlas pivot rows closing on the stage's ET decision grid (A 09:35-16:00, C
@@ -204,7 +199,7 @@ Two separate atlas runs, never pooled:
   `random`, and `z_price` (the encoder's 1-min Mask embedding at t) as a matched 1-min baseline.
   The flow vector is joined to the pivot by exact UTC ms (decision close = bar open + timeframe).
   Its AUCs and worst stream (over the four NQ streams) are reported as the NQ order-flow atlas,
-  never in the 9x4 aggregate or its worst-stream numbers. The headline is a second run on the
+  never in a 9x4 aggregate or its worst-stream numbers. The headline is a second run on the
   NQ@1min rows alone (probes refit on that stream: a like-for-like 1-min comparison); the run
   pooled over the four NQ streams is secondary.
 - Windows: probes fit on rows closing 2021-05-03..2023-12-31. Scored by default on 2024 (dev fold

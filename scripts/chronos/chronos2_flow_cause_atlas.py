@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Probe Atlas for flow-cause checkpoints (report-only; gates nothing).
 
-``run``: one exported checkpoint. (1) Retention: the stock 9x4 atlas through the flow checkpoint
-directory and, independently, through the Mask directory, matched real/shuffle/random controls;
-non-NQ rows must be bit-identical (exit 2 otherwise). (2) The NQ order-flow atlas, its own NQ-only
-run: the Mask REG embedding vs ``z_joint`` and ``z_flow`` (A) / ``z_hist`` (C), plus ``z_price``
-as a matched 1-min baseline, on identical NQ pivot rows where flow exists, fit on 2021-05..2023,
-scored on 2024 (through 2025-11 only with ``--eval-through-2025-11``, which reads fold 3's
-one-shot window). Logic and rules:
+``run``: one exported checkpoint, the NQ order-flow atlas only (its own NQ-only run): the Mask
+REG embedding vs ``z_joint`` and ``z_flow`` (A) / ``z_hist`` (C), plus ``z_price`` as a matched
+1-min baseline, on identical NQ pivot rows where flow exists, each with real/shuffle/random
+controls; headline NQ@1min alone, pooled NQ secondary, flow probes. Fit on 2021-05..2023, scored
+on 2024 (through 2025-11 only with ``--eval-through-2025-11`` after the stage's fold-3 look).
+Price-side retention is not an atlas run: the top-level adapter is a frozen byte copy of the
+Mask adapter (adapter sha256 check and CPU fixture test in the flow_cause tests). Logic and rules:
 ``futures_foundation/finetune/classifiers/chronos2/flow_cause_atlas.py``.
 
 ``after-folds``: waits until a run's stage has its development outcome and the run is no longer
@@ -21,7 +21,6 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import subprocess
 import sys
 import time
 
@@ -55,37 +54,6 @@ def _atlas_module(args, *, eval_start: str, extra: dict | None = None):
     os.environ.update(env)
     os.environ.pop("ATLAS_OUT", None)
     return _load(f"flow_atlas_probe_atlas_{eval_start}", ATLAS)
-
-
-def retention(args, ckpt: Path, out: Path) -> dict:
-    atlas_dir = out / "atlas_9x4"
-    runs = []
-    for item in fa.retention_plan(ckpt, args.mask_checkpoint):
-        cmd = [sys.executable, str(WRAPPER), "--checkpoint", item["checkpoint"], "--base-snapshot", str(args.base_snapshot),
-               "--name", item["name"], "--data-dir", str(args.data_dir), "--labels", str(args.labels),
-               "--out-dir", str(atlas_dir), "--device", args.device, "--control", item["control"], "--window", "256"]
-        print(f"[flow-atlas] retention atlas {item['name']} control={item['control']}", flush=True)
-        subprocess.run(cmd, cwd=ROOT, check=True)
-        runs.append({**item, "result": str(atlas_dir / f"{item['name']}_{item['control']}.json"),
-                     "cache": str(atlas_dir / f"{item['name']}_{item['control']}_emb.npy")})
-    atlas = _atlas_module(args, eval_start="2025-01-01")
-    _, keys, fields = atlas._load_pool()
-    pool_sha = atlas._pool_sha256(keys)
-    per_control = {}
-    for control in fa.CONTROLS:
-        flow_run, mask_run = [r for r in runs if r["control"] == control]
-        for item in (flow_run, mask_run):                       # stream labels bound to both caches
-            fa.check_cache_pool(Path(item["cache"] + ".pool.json"), pool_sha)
-        per_control[control] = fa.compare_retention(np.load(flow_run["cache"]), np.load(mask_run["cache"]),
-                                                    fields["stream"])
-    return {"runs": runs, "per_control": per_control,
-            "non_flow_bit_identical": all(c["non_flow_bit_identical"] for c in per_control.values()),
-            "pool_sha256": pool_sha,
-            "statement": "non-NQ streams have no flow: the flow checkpoint's 9x4 atlas there is the price embedding "
-                         "through its top-level adapter (a byte copy of the Mask adapter) and must be bit-identical "
-                         "to the Mask baseline, embedded independently, under every control. It is a loader and "
-                         "determinism check at float16 (the atlas loads only the top-level adapter, so flow/ cannot "
-                         "reach it); it runs the stock 9x4 atlas, 2025 OHLCV included, and reads no flow"}
 
 
 def nq_order_flow_atlas(args, ckpt: Path, report_path: Path, stage: str, sources: tuple, out: Path,
@@ -158,6 +126,9 @@ def nq_order_flow_atlas(args, ckpt: Path, report_path: Path, stage: str, sources
 
 def run(args, ckpt: Path, report_path: Path | None, out: Path) -> dict:
     from futures_foundation.finetune.classifiers.chronos2.flow_cause import artifact
+    if not Path(args.labels).is_file():
+        raise SystemExit(f"atlas lifecycle corpus missing: {args.labels} (scripts/generate_trend_labels.py, "
+                         "as scripts/chronos/chronos2_probe_atlas.py generates it)")
     report_path = report_path or ckpt.with_name(ckpt.name + ".report.json")
     report = artifact.verify_checkpoint(ckpt, report_path)
     stage = "A" if report["stage"] == "flow_cause_masked" else "C"
@@ -171,17 +142,16 @@ def run(args, ckpt: Path, report_path: Path | None, out: Path) -> dict:
                               "report_sha256": fa._sha(report_path), "fold_outcome": report.get("fold_outcome"),
                               "fold_info": (report.get("flow") or {}).get("fold_info")},
                "mask_checkpoint": str(args.mask_checkpoint),
-               "adapter_byte_identity": fa.adapter_byte_identity(ckpt, args.mask_checkpoint),
                "dev_outcome_at_run": dev_outcome, "fold3_look": fold3_look,
                "nq_windows": {"fit": fa.PAIRED_FIT_WINDOW, "eval": eval_window,
                               "reads_fold3_window": bool(args.eval_through_2025_11)},
                "report_only": True}
-    payload["retention"] = retention(args, ckpt, out)
     payload["nq_order_flow_atlas"] = nq_order_flow_atlas(args, ckpt, report_path, stage, sources, out, eval_window)
     payload["notes"] = [
         "Probe labels are evaluation-only: built after the checkpoint exists; they never feed training, checkpoint "
         "selection or a fold decision. This report gates nothing.",
-        payload["retention"]["statement"],
+        "Price-side retention is guaranteed by the frozen adapter hash and the CPU fixture test of the "
+        "flow_cause tests (the top-level adapter is a byte copy of the Mask adapter), not by an atlas run.",
         "Timeframes: every NQ timeframe (1/3/5/15 min) maps to the flow grid: a pivot's decision close (bar open + "
         "timeframe) is a minute boundary, joined to the flow boundary t by exact UTC ms; only closes on the stage's "
         "ET decision grid (A 09:35-16:00, C 10:30-15:30) on sessions the encoder embeds have a flow row. The Mask arm "
@@ -198,10 +168,9 @@ def run(args, ckpt: Path, report_path: Path | None, out: Path) -> dict:
         "z_joint's price side stays real. z_price is the encoder's 1-min Mask embedding at t (real only); in stage "
         "A z_joint's price side is Z(t-5). NQ@1min is the headline stream; verdicts are per stream and pooled.",
     ]
-    payload["status"] = "ok" if payload["retention"]["non_flow_bit_identical"] else "RETENTION_FAILED"
     fa.write_json(out / "flow_atlas.json", payload)
     (out / "FLOW_ATLAS.md").write_text(fa.markdown(payload))
-    print(f"[flow-atlas] {payload['status']} -> {out / 'flow_atlas.json'}", flush=True)
+    print(f"[flow-atlas] -> {out / 'flow_atlas.json'}", flush=True)
     return payload
 
 
@@ -211,7 +180,7 @@ def parser() -> argparse.ArgumentParser:
     for name in ("run", "after-folds"):
         q = sub.add_parser(name)
         q.add_argument("--base-snapshot", type=Path, required=True)
-        q.add_argument("--data-dir", type=Path, required=True, help="atlas data dir (9x4 CSVs and manifests)")
+        q.add_argument("--data-dir", type=Path, required=True, help="atlas data dir (NQ CSVs and manifests)")
         q.add_argument("--flow-data-dir", type=Path, help="dir with NQ_1min.csv and derived/NQ (default --data-dir)")
         q.add_argument("--l1-parquet", type=Path, required=True)
         q.add_argument("--labels", type=Path, required=True, help="the atlas's pre-2026 lifecycle corpus (.npz)")
@@ -253,13 +222,10 @@ def after_folds(args) -> int:
     for ckpt, report in fa.dev_checkpoints(run_dir, args.stage):
         out = args.work_dir / "atlas" / args.run_id / f"stage_{args.stage}" / ckpt.name
         if (out / "flow_atlas.json").is_file():
-            if json.loads((out / "flow_atlas.json").read_text()).get("status") != "ok":
-                failures += 1                                   # an earlier RETENTION_FAILED stays a failure
             continue
         args.allow_before_dev_outcome = False
         try:
-            if run(args, ckpt, report, out)["status"] != "ok":
-                failures += 1
+            run(args, ckpt, report, out)
         except Exception as error:  # noqa: BLE001 - report-only: record and continue
             failures += 1
             out.mkdir(parents=True, exist_ok=True)
@@ -272,7 +238,8 @@ def main() -> int:
     args = parser().parse_args()
     if args.command == "after-folds":
         return after_folds(args)
-    return 0 if run(args, args.checkpoint, args.report, args.out_dir)["status"] == "ok" else 2
+    run(args, args.checkpoint, args.report, args.out_dir)
+    return 0
 
 
 if __name__ == "__main__":

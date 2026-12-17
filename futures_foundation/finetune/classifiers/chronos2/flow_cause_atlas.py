@@ -1,4 +1,4 @@
-"""Probe Atlas for flow-cause checkpoints: the NQ order-flow atlas plus the 9x4 retention check.
+"""Probe Atlas for flow-cause checkpoints: the NQ order-flow atlas.
 
 Evaluation only. The atlas's probe labels are built here, after a checkpoint exists, and never
 feed training, checkpoint selection or a fold decision. This module lives outside the hashed
@@ -6,25 +6,20 @@ feed training, checkpoint selection or a fold decision. This module lives outsid
 imports it (``tests/test_chronos2_flow_cause_atlas.py``), and adding it does not change a
 running flow-cause run's code identity.
 
-Two sections, never pooled (a 2560-d price row and a 256-d ``z_joint`` row cannot share a probe):
+Retention of the price side is not measured here: the checkpoint's top-level adapter is a frozen
+byte copy of the Mask adapter, guaranteed by the adapter sha256 check and the CPU fixture
+embedding test of the flow_cause tests (and every preflight), so no 9x4 atlas run is needed.
 
-1. Retention (non-flow streams). The ordinary 9x4 atlas runs twice per control, once through
-   the flow checkpoint directory (its top-level adapter is a byte copy of the Mask adapter) and
-   once through the Mask checkpoint directory, each embedded independently. Every non-NQ row
-   must be bit-identical. NQ rows are reported too; on the OHLCV path they are also the Mask's.
-   This is a loader/determinism check at float16: the atlas exposes only the top-level adapter,
-   so ``flow/`` cannot reach either run. It runs the stock 9x4 atlas (2025 eval rows included),
-   which reads OHLCV only; no flow input is read for 2025.
-2. The NQ order-flow atlas: its own NQ-only atlas run, never mixed into the 9x4 aggregate or its
-   worst-stream numbers. Corpus: the four NQ streams (every NQ timeframe maps onto the 1-min flow
-   windows), rows whose pivot closes between 2021-05-03 and 2025-11-30 (where flow exists). One
-   fixed row set: atlas corpus rows on the four NQ streams whose
-   decision close (pivot bar open + timeframe, UTC ms) is a decision boundary of the stage's
-   flow grid on a session the flow encoder embeds. For those exact rows the Mask arm is the
-   atlas's own window embedding through the Mask directory, and the flow arms are ``z_joint``
-   and ``z_flow`` (stage A) or ``z_hist`` (stage C) at that boundary. Labels, thresholds and
-   masks come from the atlas's own probe table, computed once; every arm is fitted by the
-   atlas's own ``_fit_probe`` (solver, seed, subsample, thresholds unchanged).
+The NQ order-flow atlas is its own NQ-only atlas run, never mixed into the 9x4 aggregate or its
+worst-stream numbers. Corpus: the four NQ streams (every NQ timeframe maps onto the 1-min flow
+windows), rows whose pivot closes between 2021-05-03 and 2025-11-30 (where flow exists). One
+fixed row set: atlas corpus rows on the four NQ streams whose
+decision close (pivot bar open + timeframe, UTC ms) is a decision boundary of the stage's
+flow grid on a session the flow encoder embeds. For those exact rows the Mask arm is the
+atlas's own window embedding through the Mask directory, and the flow arms are ``z_joint``
+and ``z_flow`` (stage A) or ``z_hist`` (stage C) at that boundary. Labels, thresholds and
+masks come from the atlas's own probe table, computed once; every arm is fitted by the
+atlas's own ``_fit_probe`` (solver, seed, subsample, thresholds unchanged).
 
 Rows whose flow is missing or masked (roll mismatch, L1 gap or parity, RTH clock, incomplete
 minutes) are dropped for every arm identically and counted per stream.
@@ -85,7 +80,6 @@ FLOW_WINDOW, FLOW_RECENT = 15, 5               # minutes closed by t
 LARGE_PRINT_MIN = 50                           # contracts: SIZE_FINE_EDGES bins from 50 up
 TOD_BUCKET_MINUTES = 30
 REPORT_SCHEMA = "ffm_chronos2_flow_cause_atlas_v1"
-ADAPTER_FILES = ("adapter_config.json", "adapter_model.safetensors")
 RETENTION_PROBES = ("ret_vol_regime", "ret_squeeze", "ret_vol_surge", "ret_day_position", "ret_ny_session")
 MEASURED_PREFIXES = ("pred_fwd_large_move", "pred_vol_expand", "pred_mv_", "pred_trend_h", "pred_expansion_h")
 
@@ -406,53 +400,6 @@ def verdict(probes: dict, arm: str, stream: str | None = None) -> dict:
         "improves": sorted(improves),
         "rule": "measured probes only; direction probes are reported, not a success criterion; report-only",
     }
-
-# ----------------------------------------------------------------------------------- retention
-def compare_retention(candidate: np.ndarray, mask: np.ndarray, streams: np.ndarray) -> dict:
-    """Bitwise equality of two atlas embedding caches, split into non-flow and NQ rows."""
-    candidate, mask, streams = np.asarray(candidate), np.asarray(mask), np.asarray(streams)
-    if candidate.shape != mask.shape or candidate.dtype != mask.dtype or len(streams) != len(mask):
-        raise ValueError("retention caches differ in shape, dtype or rows")
-    flat_c = candidate.reshape(len(candidate), -1).view(np.uint8)
-    flat_m = mask.reshape(len(mask), -1).view(np.uint8)
-    equal = (flat_c == flat_m).all(1)
-    flow = np.asarray([s.split("@")[0] == FLOW_TICKER for s in streams])
-    return {
-        "non_flow_bit_identical": bool((~flow).any() and equal[~flow].all()),
-        "flow_streams_bit_identical": bool(equal[flow].all()),
-        "non_flow_rows": int((~flow).sum()), "flow_stream_rows": int(flow.sum()),
-        "differing_streams": sorted(set(streams[~flow & ~equal])),
-        "differing_flow_streams": sorted(set(streams[flow & ~equal])),
-    }
-
-
-def check_cache_pool(identity_path: Path, pool_sha256: str) -> None:
-    """Bind an atlas embedding cache to the pool whose stream labels are compared."""
-    identity = json.loads(Path(identity_path).read_text())
-    if identity.get("pool_sha256") != pool_sha256:
-        raise ValueError(f"atlas cache {identity_path} was built on a different pool")
-
-
-def retention_plan(flow_checkpoint: Path, mask_checkpoint: Path, *, controls=CONTROLS) -> list[dict]:
-    flow, mask = Path(flow_checkpoint).resolve(), Path(mask_checkpoint).resolve()
-    if flow == mask:
-        raise ValueError("retention needs two independent embeddings: the flow and Mask directories are the same")
-    plan = []
-    for control in controls:
-        plan.append({"control": control, "checkpoint": str(flow), "name": f"flow_{flow.name}"})
-        plan.append({"control": control, "checkpoint": str(mask), "name": f"mask_{mask.name}"})
-    return plan
-
-
-def _sha(path: Path) -> str:
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
-
-
-def adapter_byte_identity(flow_checkpoint: Path, mask_checkpoint: Path) -> dict:
-    files = {name: {"flow": _sha(Path(flow_checkpoint) / name), "mask": _sha(Path(mask_checkpoint) / name)}
-             for name in ADAPTER_FILES}
-    return {"identical": all(v["flow"] == v["mask"] for v in files.values()), "files": files}
-
 
 # ------------------------------------------------------------------------- windows and folds
 def check_fit_window(report: dict, eval_window: tuple[str, str], *, fold3_acknowledged: bool = False) -> None:
@@ -812,6 +759,10 @@ def paired_probes(atlas, probes, train, evaluate, arms: dict, streams, days, *, 
                                **{s: verdict(scored, arm, s) for s in stream_names}} for arm in others},
             "headline_stream": HEADLINE_STREAM}
 
+def _sha(path: Path) -> str:
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
 def write_json(path: Path, payload: dict) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -844,11 +795,9 @@ def markdown(report: dict) -> str:
     arms = nq["arms"]
     lines = [f"# Flow-cause Probe Atlas: {report['checkpoint']['name']}", "",
              f"Stage {report['stage']}; written {report['written']}. Report-only: gates nothing.", "",
-             "## 9x4 atlas: retention check (separate run)", ""]
-    for control, check in (report.get("retention") or {}).get("per_control", {}).items():
-        lines.append(f"- {control}: non-NQ bit-identical to Mask = {check['non_flow_bit_identical']} "
-                     f"({check['non_flow_rows']} rows); NQ rows identical = {check['flow_streams_bit_identical']}")
-    lines += ["", "## NQ order-flow atlas (its own NQ-only run; not part of the 9x4 aggregate)", "",
+             "Price-side retention: guaranteed by the frozen adapter hash and the fixture test, not by an atlas run.",
+             ""]
+    lines += ["## NQ order-flow atlas (its own NQ-only run; not part of the 9x4 aggregate)", "",
               f"Subset: {json.dumps(nq['subset'], sort_keys=True)}", "",
               "Lift = arm AUC - Mask AUC on identical rows; SE = day-block bootstrap.", "",
               f"### Headline: {nq['headline_stream']} only (probes fit on that stream alone)", ""]

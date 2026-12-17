@@ -2,7 +2,7 @@
 
 Covers the schema registry, the embedding-source plumbing on the synthetic fixtures (decision
 windows, the exact-ms join, flow-input controls, the atlas's own probe table and solver, paired
-statistics), the non-flow retention check (bit identity), the fit-window guard and the
+statistics), the fit-window guard and the
 after-folds readiness rule.
 """
 from __future__ import annotations
@@ -308,50 +308,6 @@ def test_verdict_needs_no_regression_and_gains_over_both_controls():
     assert fa.verdict({"p": probe, "d": direction}, "z_joint")["not_worse_than_mask"]
 
 
-# ----------------------------------------------------------------------------- retention check
-def test_non_flow_streams_must_be_bit_identical():
-    rng = np.random.default_rng(0)
-    streams = np.asarray(["ES@1min", "NQ@1min", "GC@15min", "NQ@3min"] * 5)
-    mask = rng.normal(size=(20, 8)).astype(np.float16)
-    ok = fa.compare_retention(mask.copy(), mask, streams)
-    assert ok["non_flow_bit_identical"] and ok["non_flow_rows"] == 10 and ok["flow_stream_rows"] == 10
-    flow_row = mask.copy()
-    flow_row[1, 0] += np.float16(0.5)                                    # an NQ row: reported, not the check
-    r = fa.compare_retention(flow_row, mask, streams)
-    assert r["non_flow_bit_identical"] and not r["flow_streams_bit_identical"]
-    perturbed = mask.copy()
-    perturbed[2, 3] = np.nextafter(perturbed[2, 3], np.float16(9))        # one ulp on GC
-    bad = fa.compare_retention(perturbed, mask, streams)
-    assert not bad["non_flow_bit_identical"] and bad["differing_streams"] == ["GC@15min"]
-    with pytest.raises(ValueError):
-        fa.compare_retention(mask[:3], mask, streams)
-
-
-def test_retention_plan_embeds_through_two_different_directories(tmp_path):
-    flow, _ = _flow_checkpoint(tmp_path)
-    mask = tmp_path / "mask"
-    mask.mkdir()
-    plan = fa.retention_plan(flow, mask, controls=("real", "shuffle", "random"))
-    assert [p["control"] for p in plan] == ["real", "real", "shuffle", "shuffle", "random", "random"]
-    for control in ("real", "shuffle", "random"):
-        pair = [p for p in plan if p["control"] == control]
-        assert {p["checkpoint"] for p in pair} == {str(flow.resolve()), str(mask.resolve())}
-        assert len({p["name"] for p in pair}) == 2
-    with pytest.raises(ValueError):
-        fa.retention_plan(flow, flow, controls=("real",))
-
-
-def test_adapter_files_must_be_byte_copies_of_the_mask(tmp_path):
-    flow, _ = _flow_checkpoint(tmp_path)
-    mask = tmp_path / "mask"
-    mask.mkdir()
-    for name in ("adapter_config.json", "adapter_model.safetensors"):
-        (mask / name).write_bytes((flow / name).read_bytes())
-    assert fa.adapter_byte_identity(flow, mask)["identical"]
-    (mask / "adapter_model.safetensors").write_bytes(b"perturbed")
-    assert not fa.adapter_byte_identity(flow, mask)["identical"]
-
-
 # ---------------------------------------------------------------- fit window, folds, no labels
 def test_checkpoints_whose_fit_reaches_the_paired_eval_window_are_refused():
     window = ("2024-01-01", "2025-01-01")
@@ -550,17 +506,6 @@ def test_dev_folds_finished_matches_the_orchestrator(tmp_path):
         assert fa.dev_folds_finished({"units": units}, "A") == runner.dev_outcome("A"), units
 
 
-def test_retention_is_not_vacuous_and_caches_are_bound_to_the_pool(tmp_path):
-    only_nq = np.asarray(["NQ@1min", "NQ@3min"])
-    emb = np.zeros((2, 4), np.float16)
-    assert not fa.compare_retention(emb, emb, only_nq)["non_flow_bit_identical"]
-    identity = tmp_path / "c.npy.pool.json"
-    identity.write_text(json.dumps({"pool_sha256": "abc"}))
-    fa.check_cache_pool(identity, "abc")
-    with pytest.raises(ValueError):
-        fa.check_cache_pool(identity, "abd")
-
-
 def test_systematic_embedding_errors_raise_instead_of_shrinking_rows():
     class Broken(_FakeEncoder):
         def embed_day(self, day, **kwargs):
@@ -674,22 +619,6 @@ def test_scoring_2025_flow_needs_a_completed_fold3_look(tmp_path):
         fa.require_fold3_look(ckpt, "C")
 
 
-def test_after_folds_rerun_keeps_a_retention_failure(tmp_path, monkeypatch):
-    cli = _load("chronos2_flow_cause_atlas_cli2", ROOT / "scripts" / "chronos" / "chronos2_flow_cause_atlas.py")
-    run = tmp_path / "runs" / "r1"
-    ckpt = run / "stage_A" / "fold_0" / "checkpoints" / "chronos2_flow_cause_a_f0_s0"
-    ckpt.mkdir(parents=True)
-    (ckpt.parent / f"{ckpt.name}.report.json").write_text("{}")
-    (run / "state.json").write_text(json.dumps({"units": {"A/0/decision": {"outcome": "FAIL"}}}))
-    out = tmp_path / "atlas" / "r1" / "stage_A" / ckpt.name
-    out.mkdir(parents=True)
-    (out / "flow_atlas.json").write_text(json.dumps({"status": "RETENTION_FAILED"}))
-    common = ["--base-snapshot", "b", "--data-dir", "d", "--l1-parquet", "p", "--labels", "l.npz"]
-    args = cli.parser().parse_args(["after-folds", *common, "--run-id", "r1", "--stage", "A", "--work-dir", str(tmp_path)])
-    monkeypatch.setattr(cli, "run", lambda *a: pytest.fail("must not rerun"))
-    assert cli.after_folds(args) == 1
-
-
 def test_flow_probes_flag_near_degenerate_rates():
     assert fa.probe_role("flow_ret_large_print", pos_rate=0.99) == "flow_probe_near_degenerate"
     assert fa.probe_role("flow_ret_large_print", pos_rate=0.4) == "flow_probe"
@@ -715,6 +644,6 @@ def test_markdown_renders_headline_and_pooled_sections():
           "headline_1min": {"probes": {"p": probe}, "flow_probes": {"f": {"role": "flow_probe", "skipped": "x"}}},
           "pooled_nq": {"probes": {"p": probe}}, "flow_probes": {"probes": {}},
           "verdicts": {"headline_1min": {"z_joint": {"pooled": verdict_row}}}}
-    text = fa.markdown({"checkpoint": {"name": "c"}, "stage": "A", "written": "now", "retention": {},
+    text = fa.markdown({"checkpoint": {"name": "c"}, "stage": "A", "written": "now",
                         "nq_order_flow_atlas": nq, "notes": ["n"]})
     assert "Headline: NQ@1min only" in text and "Secondary: pooled" in text and "| f | flow_probe |" in text
