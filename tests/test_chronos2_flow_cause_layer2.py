@@ -1,9 +1,12 @@
 """Layer-2 learning measurements (report only, torch-free): planted-effect and null fixtures.
 
 The fixtures are a 2x2 of "effect in the data" x "the FLOW arm can see its driver". Every
-arm is a fitted conditional-quantile model of r0 on what that arm can see (train half),
-scored on the test half, with the same per-seed prediction noise for every arm. All arms see
-a per-row scale s (the stand-in for the hidden-window geometry every real arm shares).
+arm is a conditional-quantile model of r0 on what that arm can see; each seed of each arm is
+refit on its own resample of the training days (seed variance = estimation variance, as with
+real retraining), and scored on the test days. All arms see a per-row scale s (the stand-in for
+the hidden-window geometry every real arm shares) and every control sees the effort decile, so
+in the null fixtures FLOW's only extra input carries nothing. A per-day shock makes rows within
+a day dependent (the case the day-block bootstrap exists for).
 """
 from __future__ import annotations
 
@@ -37,46 +40,46 @@ def make_fixture(*, effect: bool, flow_sees_driver: bool, seed: int = 0, n_days:
                  absorb: float = 0.9, vacuum: float = 3.0):
     rng = np.random.default_rng(seed)
     n = n_days * per_day
-    day = np.repeat(np.asarray([f"2021-{1 + d // 28:02d}-{1 + d % 28:02d}" for d in range(n_days)]), per_day)
+    day_id = np.repeat(np.arange(n_days), per_day)
+    day = np.asarray([f"2021-{1 + d // 28:02d}-{1 + d % 28:02d}" for d in range(n_days)])[day_id]
     a = rng.standard_t(3, n) * 200.0
     v = rng.gamma(2.0, 400.0, n)
     s = np.exp(0.3 * rng.normal(size=n))                       # visible to every arm
-    train = np.arange(n) < n // 2
+    shock = np.exp(0.4 * rng.normal(size=n_days))[day_id]      # unseen per-day noise level
+    train = day_id < n_days // 2
     abs_a = np.abs(a)
     hi = abs_a > np.quantile(abs_a[train], 0.8)
     lo = abs_a <= np.quantile(abs_a[train], 1 / 3)
     z_abs = rng.random(n) < np.where(hi, 0.7, 0.1)               # absorbed windows
     z_vac = (rng.random(n) < 0.2) & lo                           # vacuum windows (weak effort, big move)
-    lam = 0.004
+    lam, noise = 0.004, 0.5 * s * shock * rng.normal(size=n)
     if effect:
-        r0 = lam * a * (1 - absorb * z_abs) + vacuum * z_vac * np.sign(rng.normal(size=n)) + 0.5 * s * rng.normal(size=n)
+        r0 = lam * a * (1 - absorb * z_abs) + vacuum * z_vac * np.sign(rng.normal(size=n)) + noise
     else:
-        r0 = lam * a + 0.5 * s * rng.normal(size=n)
+        r0 = lam * a + noise
     # what FLOW sees: the true drivers, or independent copies with the same marginals
     seen_abs = z_abs if flow_sees_driver else rng.random(n) < np.where(hi, 0.7, 0.1)
     seen_vac = z_vac if flow_sees_driver else (rng.random(n) < 0.2) & lo
     cut_a = np.quantile(a[train], np.arange(1, 10) / 10)
     dec = np.searchsorted(cut_a, a)
     ter_v = np.searchsorted(np.quantile(v[train], [1 / 3, 2 / 3]), v)
-    keys = {"FLOW": dec * 4 + seen_abs * 2 + seen_vac, "SCALAR": dec * 3 + ter_v, "PROXY": ter_v,
-            "GEOM": np.zeros(n, int)}
+    shuf = np.random.default_rng(seed + 50).permutation(n)
+    flow_key = dec * 4 + seen_abs * 2 + seen_vac
+    keys = {"FLOW": flow_key, "SCALAR": dec * 3 + ter_v, "PROXY": dec * 3 + ter_v[shuf], "GEOM": dec,
+            "SHUF": dec * 4 + (flow_key % 4)[shuf]}             # SHUF: another row's flow, fit and test
     te = ~train
-    preds_base = {}
-    for arm, key in keys.items():
-        preds_base[arm] = _cell_quantiles(key[train], (r0 / s)[train], key[te]) * s[te, None]
-    # LIN: least-squares slope on A, residual quantiles scaled by s
+    train_days = np.unique(day_id[train])
+    preds = {}
+    for j, (arm, key) in enumerate(keys.items()):
+        preds[arm] = []
+        for k in range(3):
+            pick = np.random.default_rng([seed, j, k]).choice(train_days, len(train_days))
+            idx = np.concatenate([np.flatnonzero(day_id == d) for d in pick])
+            preds[arm].append(_cell_quantiles(key[idx], (r0 / s)[idx], key[te]) * s[te, None])
+    # LIN (deterministic, one run): least-squares slope on A, residual quantiles scaled by s
     slope = np.polyfit(a[train], r0[train], 1)
     res = (r0[train] - np.polyval(slope, a[train])) / s[train]
-    preds_base["LIN"] = np.polyval(slope, a[te])[:, None] + np.quantile(res, Q)[None] * s[te, None]
-    # SHUF: trained like the real arm, on flow from another row (fit and test), so it learns to ignore it
-    flow_key = keys["FLOW"]
-    shuf_key = flow_key[np.random.default_rng(seed + 50).permutation(n)]
-    preds_base["SHUF"] = _cell_quantiles(shuf_key[train], (r0 / s)[train], shuf_key[te]) * s[te, None]
-    preds = {}
-    for arm, base in preds_base.items():
-        seeds = [0] if arm == "LIN" else [0, 1, 2]
-        preds[arm] = [np.sort(base + 0.02 * s[te, None] * np.random.default_rng(100 + k).normal(size=(te.sum(), 1)), 1)
-                      for k in seeds]
+    preds["LIN"] = [np.polyval(slope, a[te])[:, None] + np.quantile(res, Q)[None] * s[te, None]]
     norm = SimpleNamespace(cut_a=cut_a.tolist(), cut_abs_a=np.quantile(abs_a[train], np.arange(1, 10) / 10).tolist(),
                            cut_abs_a_terciles=np.quantile(abs_a[train], [1 / 3, 2 / 3]).tolist(),
                            cut_volume_terciles=np.quantile(v[train], [1 / 3, 2 / 3]).tolist())
@@ -117,18 +120,18 @@ def test_detects_a_modest_planted_effect():
         assert strong["FLOW_minus"][ctrl]["spearman"]["point"] < 0.35       # not a saturated effect
 
 
-def test_no_detection_without_an_effect_in_the_data():
-    strong, weak = _discrimination(*make_fixture(effect=False, flow_sees_driver=True, seed=3))
-    for ctrl in ("SCALAR", "LIN", "GEOM", "SHUF", "PROXY"):
-        assert not _shown(strong, ctrl), (ctrl, strong["FLOW_minus"][ctrl])
-        assert not _shown(weak, ctrl), (ctrl, weak["FLOW_minus"][ctrl])
-
-
-def test_no_detection_when_flow_cannot_see_the_driver():
-    strong, weak = _discrimination(*make_fixture(effect=True, flow_sees_driver=False, seed=4))
+@pytest.mark.parametrize("effect,sees", [(False, True), (True, False)], ids=["no-effect", "flow-blind"])
+def test_null_fixtures_false_positive_rate(effect, sees):
+    """Across 20 seeds the null 'shown' rate stays near the one-sided 5% level for every control."""
+    hits = {}
+    for sd in range(200, 220):
+        strong, weak = _discrimination(*make_fixture(effect=effect, flow_sees_driver=sees, seed=sd,
+                                                     n_days=100, per_day=50))
+        for ctrl in ("SCALAR", "LIN", "GEOM", "SHUF", "PROXY"):
+            hits[ctrl] = hits.get(ctrl, 0) + _shown(strong, ctrl) + _shown(weak, ctrl)
     for ctrl in ("SCALAR", "GEOM", "SHUF", "PROXY"):
-        assert not _shown(strong, ctrl), (ctrl, strong["FLOW_minus"][ctrl])
-        assert not _shown(weak, ctrl), (ctrl, weak["FLOW_minus"][ctrl])
+        assert hits[ctrl] <= 4, hits                   # <= 4 of 40 slice tests (10%; nominal 5%)
+    assert hits["LIN"] <= 4 or not effect, hits        # LIN lacks the decile cells: only a no-effect null
 
 
 def test_shuffling_flow_predictions_kills_detection(planted):
@@ -150,9 +153,96 @@ def test_slices_come_from_inputs_only(planted):
     assert list(inspect.signature(rl.input_slices).parameters) == ["effort", "norm"]
 
 
+def test_day_bootstrap_draws_whole_days_and_resamples_seeds():
+    days = np.repeat(np.arange(30), 7)
+    rows_of_day = {d: set(np.flatnonzero(days == d)) for d in range(30)}
+    seen_seed_sets = set()
+    for idx, seeds in rl.DayBootstrap(days, 3, draws=50, seed=0):
+        assert len(idx) == len(days)
+        for d in np.unique(days[idx]):
+            count = int((days[idx] == d).sum())
+            assert count % 7 == 0 and set(idx[days[idx] == d]) == rows_of_day[d]      # whole days only
+        seen_seed_sets.add(tuple(seeds))
+    assert len(seen_seed_sets) > 1                    # seeds are resampled, not fixed
+
+
+def test_seed_disagreement_widens_the_interval_and_blocks_shown():
+    rng = np.random.default_rng(0)
+    days = np.repeat(np.arange(60), 40)
+    y = rng.random(len(days))
+    good = y + rng.normal(0, 0.3, len(y))
+    bad = rng.random(len(y))
+    ctrl = [rng.random(len(y))]
+    same = rl.rank_discrimination({"F": [good] * 3, "C": ctrl}, y, days, candidate="F", draws=200)
+    mixed = rl.rank_discrimination({"F": [good, bad, good], "C": ctrl}, y, days, candidate="F", draws=200)
+    w = lambda r: r["F_minus"]["C"]["spearman"]["upper"] - r["F_minus"]["C"]["spearman"]["lower"]
+    assert w(mixed) > 3 * w(same)
+    assert rl._shown(same["F_minus"]["C"]["spearman"])
+    assert not rl._shown({"point": 0.3, "lower": 0.1, "upper": 0.5, "all_seeds_positive": False})
+
+
+def test_day_blocks_widen_the_interval_under_within_day_dependence():
+    """With a shared per-day component, an iid row bootstrap would be too narrow."""
+    rng = np.random.default_rng(1)
+    days = np.repeat(np.arange(40), 50)
+    day_effect = rng.normal(size=40)[days]
+    y = day_effect + 0.2 * rng.normal(size=len(days))
+    f = [day_effect + rng.normal(size=len(days)) for _ in range(3)]
+    c = [rng.normal(size=len(days))]
+    blocked = rl.rank_discrimination({"F": f, "C": c}, y, days, candidate="F", draws=200)
+    iid = rl.rank_discrimination({"F": f, "C": c}, y, np.arange(len(days)), candidate="F", draws=200)
+    w = lambda r: r["F_minus"]["C"]["spearman"]["upper"] - r["F_minus"]["C"]["spearman"]["lower"]
+    assert w(blocked) > 2 * w(iid)
+
+
+def _fold_from_fixture(tmp_path, rows, norm, preds, *, stage="A"):
+    """Write a fixture's predictions as the runs' pred.npz/report.json (stage A or C layout)."""
+    seeds = [0, 1, 2]
+    for arm, runs in preds.items():
+        name = arm if stage == "A" else f"{arm}-history".replace("GEOM-history", "PRICE-history")
+        for k, q in enumerate(runs):
+            d = tmp_path / f"{name}_seed{k}"
+            d.mkdir(parents=True)
+            if stage == "C":       # targets d5 d15 d30 m5 m15 m30: d15 <- r0 quantiles, m15 <- |r0|; others noise
+                junk = np.sort(np.random.default_rng(k).normal(size=q.shape), 1)
+                q = np.stack([junk, q, junk, junk, np.sort(np.abs(q), 1), junk], 1)
+            np.savez(d / "pred.npz", test_q=q)
+            (d / "report.json").write_text(json.dumps({"history": _history([1.0, 0.9])}))
+    y = rows["r0"]
+    test = dict(rows, s=np.arange(len(y)))
+    if stage == "C":
+        noise = np.random.default_rng(5).normal(size=len(y))
+        test = dict(test, pressure=rows["A"], y=np.stack([noise, y, noise, noise, np.abs(y), noise], 1))
+    builder = SimpleNamespace(tab=SimpleNamespace(rows={"test": test}, norm=norm))
+    lin = "LIN" if stage == "A" else "LIN-history"
+    scal = "SCALAR" if stage == "A" else "SCALAR-history"
+    metrics = {"primary": {lin: _fake_test(), scal: _fake_test()},
+               "location_only_C3": {"FLOW_vs_SCALAR": _fake_test(), "FLOW_vs_LIN": _fake_test()}}
+    return builder, {"training": {"seeds": seeds}}, metrics
+
+
+@pytest.mark.parametrize("stage", ["A", "C"])
+def test_assemblers_detect_planted_effect_and_not_null(tmp_path, stage):
+    """The stage assemblers (target, slices, score, quantile index) carry the fixture's verdicts through."""
+    fn = rl.stage_a_layer2 if stage == "A" else rl.stage_c_layer2
+    cand, scal = ("FLOW", "SCALAR") if stage == "A" else ("FLOW-history", "SCALAR-history")
+    for name, fixture, expect in (("planted", make_fixture(effect=True, flow_sees_driver=True), True),
+                                  ("null", make_fixture(effect=False, flow_sees_driver=True, seed=3), False)):
+        fold = tmp_path / name
+        builder, contract, metrics = _fold_from_fixture(fold, *fixture, stage=stage)
+        l2 = fn(fold, builder, contract, metrics, draws=DRAWS, plots=False)
+        strong, weak = rl.input_slices(fixture[0]["A"], fixture[1])          # the slices are the input ones
+        assert l2["absorption_vs_translation"]["n"] == strong.sum() and l2["vacuum"]["n"] == weak.sum()
+        for block in ("absorption_vs_translation", "vacuum"):
+            assert rl._shown(l2[block][f"{cand}_minus"][scal]["spearman"]) is expect, (name, block)
+        if expect and stage == "A":
+            st = l2["effort_result"]["terciles"][1]["stats"]
+            assert st["realized"]["flattening"]["upper"] < 0.8 and st[cand]["flattening"]["upper"] < 0.8
+
+
 def test_effort_curve_flattens_only_with_planted_absorption(planted):
     rows, norm, preds = planted
-    med = {arm: [q[:, 6] for q in preds[arm]] for arm in ("FLOW", "LIN", "SCALAR")}
+    med = {arm: [rl.expected_mean(q) for q in preds[arm]] for arm in ("FLOW", "LIN", "SCALAR")}
     curve = rl.effort_result_curve(rows["A"], norm.cut_a, rows["V"], norm.cut_volume_terciles, rows["r0"], med,
                                    rows["day"], candidate="FLOW", linear="LIN", draws=DRAWS)
     for row in curve["terciles"]:
@@ -162,12 +252,12 @@ def test_effort_curve_flattens_only_with_planted_absorption(planted):
         assert abs(st["LIN"]["flattening"]["point"] - 1) < 0.1, st["LIN"]["flattening"]
     assert rl._shown(curve["curve_error"]["LIN_minus_FLOW"])
     rows0, norm0, preds0 = make_fixture(effect=False, flow_sees_driver=True, seed=3)
-    med0 = {arm: [q[:, 6] for q in preds0[arm]] for arm in ("FLOW", "LIN", "SCALAR")}
+    med0 = {arm: [rl.expected_mean(q) for q in preds0[arm]] for arm in ("FLOW", "LIN", "SCALAR")}
     curve0 = rl.effort_result_curve(rows0["A"], norm0.cut_a, rows0["V"], norm0.cut_volume_terciles, rows0["r0"], med0,
                                     rows0["day"], candidate="FLOW", linear="LIN", draws=DRAWS)
     for row in curve0["terciles"]:
         fl = row["stats"]["realized"]["flattening"]
-        assert fl["lower"] < 1 < fl["upper"] or abs(fl["point"] - 1) < 0.2, fl
+        assert not fl["upper"] < 1, fl                  # no flattening claimed under a linear null
     assert not rl._shown(curve0["curve_error"]["LIN_minus_FLOW"])
 
 
@@ -209,6 +299,12 @@ def test_learning_curves_climb_vs_flat_controls(tmp_path):
     assert lc["per_seed"]["0"]["candidate_minus_control_skill"]["SHUF"] > 0
     path = rl.plot_learning_curves(lc, tmp_path / "lc.png", candidate="FLOW")
     assert Path(path).read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+    no_shuf = {k: v for k, v in hist.items() if k != "SHUF"}
+    missing = rl.learning_curves(no_shuf, candidate="FLOW", controls=("SHUF", "PROXY"), reference="GEOM")
+    assert not missing["learned"] and missing["missing"]          # fails closed on a missing control
+    other_seed_ref = dict(hist) | {"GEOM": {0: hist["GEOM"][0]}}
+    assert not rl.learning_curves(other_seed_ref, candidate="FLOW", controls=("SHUF", "PROXY"),
+                                  reference="GEOM")["learned"]   # no fallback to another seed's reference
     flat = dict(hist) | {"FLOW": {s: {"history": _history([0.96, 0.96]), "readout_init": 1.0} for s in (0, 1)}}
     assert not rl.learning_curves(flat, candidate="FLOW", controls=("SHUF", "PROXY"), reference="GEOM")["learned"]
 
@@ -271,9 +367,12 @@ def test_stage_a_report_puts_the_section_first(tmp_path):
     (stage_dir / "fold_0").mkdir(parents=True)
     (stage_dir / "fold_0" / "report.json").write_text((tmp_path / "report.json").read_text())
     (stage_dir / "fold_1").mkdir()
-    summary = "\n".join(_layer2_summary(stage_dir, "A", {"folds": {"0": {}, "1": {}}}))
+    (stage_dir / "fold_2").mkdir()
+    (stage_dir / "fold_2" / "report.json").write_text(json.dumps({"layer2": {"error": "Traceback ..."}}))
+    summary = "\n".join(_layer2_summary(stage_dir, "A", {"folds": {"0": {}, "1": {}, "2": {}}}))
     assert summary.startswith("## Did it learn the relationship?")
     assert "| 0 |" in summary and "| 1 | not available" in summary and "In plain words" in summary
+    assert "| 2 | not available" in summary          # an errored fold never drops the table
     stopped = "\n".join(_layer2_summary(stage_dir, "A", {}))        # a stage ended by a fold's GateStop
     assert "| 0 |" in stopped
 

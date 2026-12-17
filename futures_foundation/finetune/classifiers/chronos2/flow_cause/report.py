@@ -33,7 +33,11 @@ def layer2_lines(report: dict) -> list[str]:
     if "error" in l2 or "candidate" not in l2:
         return ["## Did it learn the relationship? (layer 2; report only, gates nothing)", "",
                 "- not available: " + (l2.get("error", "no layer-2 report").strip().splitlines() or [""])[-1], ""]
-    return markdown_section(l2)
+    try:
+        return markdown_section(l2)
+    except Exception as exc:  # noqa: BLE001 - a formatting error never loses the rest of REPORT.md
+        return ["## Did it learn the relationship? (layer 2; report only, gates nothing)", "",
+                f"- not available: formatting failed ({exc!r}); the numbers are in report.json", ""]
 
 
 def _cell(sel, losses, days, draws):

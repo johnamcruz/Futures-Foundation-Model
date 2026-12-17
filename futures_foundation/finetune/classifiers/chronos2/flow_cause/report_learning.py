@@ -66,6 +66,11 @@ def _quantile_weights(levels=QUANTILES) -> np.ndarray:
 Q_WEIGHTS = _quantile_weights()
 
 
+def expected_mean(q: np.ndarray) -> np.ndarray:
+    """E[Y] from a predicted quantile vector (same Riemann sum as :func:`expected_abs`)."""
+    return (q * Q_WEIGHTS).sum(-1)
+
+
 def expected_abs(q: np.ndarray) -> np.ndarray:
     """E|Y| from a predicted quantile vector (Riemann sum of |Q(u)| over u)."""
     return (np.abs(q) * Q_WEIGHTS).sum(-1)
@@ -210,9 +215,10 @@ def _curve_stats(xm: np.ndarray, ym: np.ndarray, tails: str, inner=(3, 7)) -> di
 def effort_result_curve(x: np.ndarray, x_cuts, volume: np.ndarray, v_cuts, realized: np.ndarray,
                         preds: dict, days: np.ndarray, *, candidate: str, linear: str, tails: str = "both",
                         x_scale: float = 1000.0, draws: int = DRAWS) -> dict:
-    """Mean realized response and each arm's mean predicted median per (volume tercile, effort decile).
+    """Mean realized response and each arm's mean predicted response per (volume tercile, effort decile).
 
-    ``preds[arm]`` is a list over seeds of predicted medians. Summary per tercile and curve: inner
+    ``preds[arm]`` is a list over seeds of predicted means (:func:`expected_mean`, like for like with
+    the realized cell means). Summary per tercile and curve: inner
     and outer slope (response per ``x_scale`` units of effort), flattening, and the curve error
     (row-weighted mean |predicted - realized| cell mean) of the candidate vs the linear baseline.
     """
@@ -241,8 +247,9 @@ def effort_result_curve(x: np.ndarray, x_cuts, volume: np.ndarray, v_cuts, reali
                 sl = slice(t * n_dec, (t + 1) * n_dec)
                 out[(name, t)] = _curve_stats(xm[sl], ym[sl], tails)
         w = cnt / max(cnt.sum(), 1)
-        for name in (candidate, linear):
-            out[(name, "error")] = float(np.nansum(w * np.abs(mean_of[name] - mean_of["realized"])))
+        for name in (candidate, linear):     # mean over the (picked) seeds of each seed's own curve error
+            errs = [np.nansum(w * np.abs(means(idx, [a])[2][0] - mean_of["realized"])) for a in arrays[name]]
+            out[(name, "error")] = float(np.mean(errs))
         return out, xm, mean_of, cnt
 
     all_idx = np.arange(len(x))
@@ -315,7 +322,7 @@ def learning_curves(histories: dict, *, candidate: str, controls, reference: str
     seeds = sorted(histories.get(candidate, {}))
     out = {"reference": reference, "per_seed": {}}
     for seed in seeds:
-        ref = histories.get(reference, {}).get(seed) or next(iter(histories.get(reference, {}).values()), None)
+        ref = histories.get(reference, {}).get(seed)          # same seed only; none -> no skill
         ref_best = min(h["val_ssl"] for h in ref["history"]) if ref else None
         per_arm = {}
         for arm in (candidate,) + tuple(controls):
@@ -344,13 +351,17 @@ def learning_curves(histories: dict, *, candidate: str, controls, reference: str
                    and v.get("readout_skill_at_best") is not None}
         out["per_seed"][str(seed)] = {"arms": per_arm, "candidate_minus_control_skill": gaps,
                                       "candidate_minus_control_readout_skill": ro_gaps}
-    shown = bool(seeds) and all(
+    missing = sorted({f"{c} seed {sd}" for sd, s in out["per_seed"].items() for c in controls
+                      if s["candidate_minus_control_skill"].get(c) is None})
+    shown = bool(seeds) and not missing and all(
         (s["arms"].get(candidate, {}).get("climb") or 0) > 0
-        and all(s["candidate_minus_control_skill"].get(c, -1) > 0 for c in controls if c in s["arms"])
+        and all(s["candidate_minus_control_skill"][c] > 0 for c in controls)
         for s in out["per_seed"].values())
-    out["learned"] = shown
+    out["learned"] = shown          # descriptive: no interval, no margin (fails closed on a missing run)
+    out["missing"] = missing
     out["rule"] = (f"{candidate} improves on its first epoch and, at its best epoch, beats every control's best "
-                   "held-out skill, on every seed (descriptive; validation tail)")
+                   f"held-out skill, on every seed, with every control and the same-seed {reference} present "
+                   "(descriptive, no interval; validation tail)")
     return out
 
 
@@ -434,9 +445,9 @@ def stage_a_layer2(fold_dir: Path, builder, contract: dict, metrics: dict, draws
     hist = load_histories(fold_dir, ("FLOW", "SHUF", "PROXY", "SCALAR", "GEOM"), seeds)
     out["learning_curves"] = learning_curves(hist, candidate="FLOW", controls=("SHUF", "PROXY", "SCALAR"),
                                              reference="GEOM")
+    mean = {arm: [expected_mean(p["test_q"]) for p in preds[arm]] for arm in ("FLOW", "LIN", "SCALAR")}
     out["effort_result"] = effort_result_curve(
-        rows["A"], norm.cut_a, rows["V"], norm.cut_volume_terciles, y,
-        {"FLOW": med["FLOW"], "LIN": med["LIN"], "SCALAR": med["SCALAR"]}, days,
+        rows["A"], norm.cut_a, rows["V"], norm.cut_volume_terciles, y, mean, days,
         candidate="FLOW", linear="LIN", tails="both", draws=draws)
     out["effort_result"]["units"] = "x: signed aggression A per 1000 contracts; y: r0 (sigma units)"
     out["plots"] = _plots(out, fold_dir, plots, "FLOW", ("realized", "FLOW", "LIN", "SCALAR"), "R0 VS SIGNED A")
@@ -475,11 +486,10 @@ def stage_c_layer2(fold_dir: Path, builder, contract: dict, metrics: dict, draws
     out["learning_curves"] = learning_curves(hist, candidate="FLOW-history",
                                              controls=("SHUF-history", "PROXY-history", "SCALAR-history"),
                                              reference="PRICE-history")
-    med = {arm: [p["test_q"][:, d15, 6] for p in v] for arm, v in preds.items()}
+    mean = {arm: [expected_mean(p["test_q"][:, d15]) for p in preds[arm]]
+            for arm in ("FLOW-history", "LIN-history", "SCALAR-history")}
     out["effort_result"] = effort_result_curve(
-        abs_p, norm.cut_abs_a, rows["V"], norm.cut_volume_terciles, y[:, d15],
-        {"FLOW-history": med["FLOW-history"], "LIN-history": med["LIN-history"],
-         "SCALAR-history": med["SCALAR-history"]}, days,
+        abs_p, norm.cut_abs_a, rows["V"], norm.cut_volume_terciles, y[:, d15], mean, days,
         candidate="FLOW-history", linear="LIN-history", tails="upper", draws=draws)
     out["effort_result"]["units"] = ("x: |60-min pressure| per 1000 contracts; y: d_15, the response along (+) or "
                                      "against (-) the built-up pressure (sigma units)")
@@ -518,6 +528,14 @@ def _iv(t, fmt="{:.3f}"):
     return f"{_f(t['point'], fmt)} [{_f(t.get('lower'), fmt)}, {_f(t.get('upper'), fmt)}]"
 
 
+def _flat(st) -> str:
+    inner = st["inner_slope"]
+    lo, hi = inner.get("lower", np.nan), inner.get("upper", np.nan)
+    if not (np.isfinite(lo) and np.isfinite(hi)) or lo <= 0 <= hi:
+        return "n/a (inner slope interval includes 0)"
+    return _iv(st["flattening"], "{:.2f}")
+
+
 def _shown(t) -> bool:
     return bool(t) and np.isfinite(t.get("lower", np.nan)) and t["lower"] > 0 and t.get("all_seeds_positive", False)
 
@@ -538,8 +556,9 @@ def _slice_lines(name, block, cand, floor) -> list[str]:
     for a in order[1:]:
         d = diffs[a]
         verdict = "shown" if _shown(d["spearman"]) else "not shown"
-        lines.append(f"  - {cand} minus {a}: Spearman {_iv(d['spearman'])} (seeds {_seeds(d['spearman'])}), "
-                     f"concordance {_iv(d['concordance'])}: {verdict}" + (" (the price-only floor)" if a == floor else ""))
+        lines.append(f"  - {cand} minus {a}" + (" (the price-only floor)" if a == floor else "")
+                     + f": Spearman {_iv(d['spearman'])} (seeds {_seeds(d['spearman'])}): {verdict} on Spearman; "
+                     f"concordance {_iv(d['concordance'])}")
     return lines
 
 
@@ -550,7 +569,8 @@ def markdown_section(l2: dict) -> list[str]:
     scal = "SCALAR" if l2["stage"] == "A" else "SCALAR-history"
     lines = ["## Did it learn the relationship? (layer 2; report only, gates nothing)", "",
              "Intervals: point [5%, 95%] from a day-block bootstrap with seeds resampled; \"shown\" = 5% bound > 0 "
-             "and every seed positive. Slices are input-defined (fit cutpoints); realized outcomes only score.", ""]
+             "and every seed positive. About ten \"shown\" calls per fold, none adjusted for multiplicity: read "
+             "them as descriptive. Slices are input-defined (fit cutpoints); realized outcomes only score.", ""]
     bl = l2["beyond_linear"]
     pin, sq = bl["pinball"], bl["median_squared_error"]
     target = "r0" if l2["stage"] == "A" else "d_15 (along/against the built-up pressure)"
@@ -577,7 +597,9 @@ def markdown_section(l2: dict) -> list[str]:
                      f"(readout {_f(c.get('readout_skill_at_best'), '{:+.3f}')}); gap {gaps}")
     lines.append(f"5. **Learning curves** (held-out skill vs {lc['reference']}'s best validation loss; validation "
                  f"tail, no interval): {'; '.join(parts) or 'no histories'}. Learned: "
-                 f"{'yes' if lc['learned'] else 'not shown'} ({lc['rule']}). Plot: "
+                 f"{'yes (descriptive)' if lc['learned'] else 'not shown'}"
+                 + (f" (missing: {', '.join(lc['missing'])})" if lc.get("missing") else "")
+                 + f" ({lc['rule']}). Plot: "
                  f"{(l2.get('plots') or {}).get('learning_curves') or 'not written'}"
                  f" ({(l2.get('plots') or {}).get('legend', {}).get('learning_curves', '')}).")
     er = l2["effort_result"]
@@ -588,10 +610,11 @@ def markdown_section(l2: dict) -> list[str]:
         st = row["stats"]
         tl.append(f"tercile {row['tercile']} (n {row['n']}): inner slope realized {_iv(st['realized']['inner_slope'])}, "
                   f"{cand} {_iv(st[cand]['inner_slope'])}, {lin} {_iv(st[lin]['inner_slope'])}; flattening "
-                  f"(outer/inner, < 1 = absorption at the extremes) realized {_iv(st['realized']['flattening'], '{:.2f}')}, "
-                  f"{cand} {_iv(st[cand]['flattening'], '{:.2f}')}, {lin} {_iv(st[lin]['flattening'], '{:.2f}')}")
+                  f"(outer/inner, < 1 = absorption at the extremes; read only where the inner slope's interval "
+                  f"excludes 0) realized {_flat(st['realized'])}, {cand} {_flat(st[cand])}, {lin} {_flat(st[lin])}")
     th = er["thin_over_heavy_inner_slope"]
-    lines.append(f"6. **Effort -> result curve** ({er['units']}). Curve error (mean |predicted - realized| cell mean): "
+    lines.append(f"6. **Effort -> result curve** ({er['units']}; predicted = each arm's quantile-weighted mean). "
+                 f"Curve error (row-weighted mean |predicted - realized| cell mean, averaged over seeds): "
                  f"{cand} {_iv(lin_e[cand])}, {lin} {_iv(lin_e[lin])}; {lin} minus {cand} {_iv(lin_e[diff_key])}: "
                  f"{'closer to the realized curve: shown' if _shown(lin_e[diff_key]) else 'not shown'}. Thin/heavy "
                  f"volume inner-slope ratio: realized {_f(th.get('realized'), '{:.2f}')}, {cand} "
@@ -621,7 +644,7 @@ def headline(l2: dict) -> dict:
             "absorption_vs_floor": sl(l2["absorption_vs_translation"], l2["floor"]),
             "vacuum_vs_SCALAR": sl(l2["vacuum"], scal),
             "reverse": (l2["reverse_price_to_flow"]["status"], False),
-            "learning": ("yes" if l2["learning_curves"]["learned"] else "not shown", l2["learning_curves"]["learned"]),
+            "learning": ("yes (descriptive)" if l2["learning_curves"]["learned"] else "no", l2["learning_curves"]["learned"]),
             "curve_closer_than_LIN": (_iv(er[dk]), _shown(er[dk]))}
 
 
@@ -640,11 +663,12 @@ def stage_summary_section(stage: str, fold_dirs: dict) -> list[str]:
                 l2 = json.loads(path.read_text()).get("layer2")
             except (OSError, ValueError):
                 l2 = None
-        if not l2:
+        if not l2 or "candidate" not in l2:          # missing or errored layer 2
             lines.append(f"| {fold_id} | not available (no layer-2 report) |  |  |  |  |  |  |  |")
             continue
         h = headline(l2)
-        cells = [f"{v} ({'shown' if ok else 'not shown'})" if key != "reverse" else v for key, (v, ok) in h.items()]
+        cells = [v if key in ("reverse", "learning") else f"{v} ({'shown' if ok else 'not shown'})"
+                 for key, (v, ok) in h.items()]
         verdicts.append(h)
         lines.append(f"| {fold_id} | " + " | ".join(cells) + " |")
     if verdicts:
@@ -654,7 +678,7 @@ def stage_summary_section(stage: str, fold_dirs: dict) -> list[str]:
                   f"and beyond scalar flow on {count('vs_SCALAR')}; it ranked which strong-effort windows moved and "
                   f"which were absorbed better than scalar flow on {count('absorption_vs_SCALAR')} and better than "
                   f"price alone on {count('absorption_vs_floor')}; it ranked weak-effort moves (vacuum) better than "
-                  f"scalar flow on {count('vacuum_vs_SCALAR')}; its learning curve rose above every control on "
+                  f"scalar flow on {count('vacuum_vs_SCALAR')}; its learning curve (descriptive) rose above every control on "
                   f"{count('learning')}; its effort -> result curve was closer to the realized one than linear "
                   f"impact on {count('curve_closer_than_LIN')}. The reverse direction (price -> flow) is not "
                   "available in v1. See each fold's REPORT.md for seeds and intervals."]
