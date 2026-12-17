@@ -420,8 +420,14 @@ and `artifact.export_checkpoint(config_extra=...)`.
     | span-1 aggregate trade ladder | 0.599 | 0.052 | zeroed |
     | span geometry | 0.272 | 0.044 | zeroed, in every arm |
 
-    Kept: the hidden minutes' v2 trade channels (the flow under study) and their L1 touch sizes (R^2
-    0.002 alone).
+    Kept, and measured: the hidden minutes' v2 trade channels and their L1 touch sizes (R^2 0.002 alone).
+    The print-size buckets reach R^2 0.445 alone, with a gain of 0.026. They are kept on purpose,
+    because they are signed trade aggression by print size: the same cause channel as the kept bv/sv
+    (whose delta is the gate's baseline), and the v2 footprint hypothesis. The gate is for inputs that
+    can carry the move as an effect: book consumption behind the touch, snapshots, the span's price
+    range, and a price-located trade ladder. FLOW keeps the sizes too, so FLOWD vs FLOW is unaffected.
+    With the geometry zeroed, the GEOM arm is the head on Zw(t-s) and the context price (the name is
+    kept from v2).
   - Other forward-view checks: `test_hidden_span_price_never_reaches_forward_inputs` (shift the
     span's prices) and `test_hidden_span_price_shape_never_reaches_forward_inputs` (change its shape:
     close, high, vwap, aggregate ladder); no input changes in either. `test_no_lookahead_minutes_at_or_after_t_never_reach_a_row`,

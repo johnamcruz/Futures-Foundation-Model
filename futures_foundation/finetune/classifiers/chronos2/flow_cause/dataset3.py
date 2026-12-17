@@ -56,7 +56,9 @@ GATE_RESULT = {"sessions": "fold-0 fit 2021-05-03..2021-12-31, chronological 70/
                "rule": "keep d0 iff standalone < 0.05 and gain < 0.01", "branch": "zero all hidden depth",
                # the same gate, same split, applied after the review to the other span-derived inputs
                "aggregate_trade_ladder_span1": {"standalone_r2": 0.5987, "gain": 0.0521, "branch": "zero"},
-               "span_geometry": {"standalone_r2": 0.2716, "gain": 0.0439, "branch": "zero"}}
+               "span_geometry": {"standalone_r2": 0.2716, "gain": 0.0439, "branch": "zero"},
+               # measured, kept (review round 2): trade aggression by print size is the cause under study
+               "hidden_print_size_buckets": {"standalone_r2": 0.4453, "gain": 0.0263, "branch": "keep (cause)"}}
 SPAN_GEOMETRY_INPUT = False      # gate: the span's high-vwap / vwap-low columns are zero (layout kept, PRICE_DIM 182)
 AGG_LADDER_INPUT = False         # gate: the aggregate token's trade ladder is zero in the forward view
 CONTEXT_TOUCH_SUMS = ("bid_add", "bid_rem", "ask_add", "ask_rem")
