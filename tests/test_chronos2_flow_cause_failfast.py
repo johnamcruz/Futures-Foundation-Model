@@ -72,13 +72,14 @@ class FakeNorm(SimpleNamespace):
 class FakeHooks(StageAHooks):
     """Stage A hooks: fixture builder, fake trainer, the real pass metrics and decision."""
 
-    def __init__(self, fixture, crash_after=None, collapsed=()):
+    def __init__(self, fixture, crash_after=None, collapsed=(), lin_unconverged=False, readout_flat=()):
         rows, norm, preds = fixture
         self.rows, self.norm = rows, FakeNorm(**norm.__dict__)
         self.preds = dict(preds)
         for arm in ARMS_A:
             self.preds.setdefault(arm, preds.get("GEOM"))
         self.calls, self.crash_after, self.collapsed = [], crash_after, set(collapsed)
+        self.lin_unconverged, self.readout_flat = lin_unconverged, set(readout_flat)
         self.trainer = self._train
 
     def builder(self, runner, contract, fold_id, override):
@@ -101,8 +102,8 @@ class FakeHooks(StageAHooks):
             zf = np.repeat(zf[:, :1], 32, 1) * 1e-3
         np.savez(out_dir / "pred.npz", test_q=q, test_zf=zf)
         hist = [{"epoch": e, "val_ssl": 1.0 - 0.01 * e} for e in range(3)]
-        report = {"history": hist, "converged": True, "representation_not_improved": False,
-                  "readout_val_mse_init": 1.0}
+        report = {"history": hist, "converged": not (arm == "LIN" and self.lin_unconverged),
+                  "representation_not_improved": (arm, seed) in self.readout_flat, "readout_val_mse_init": 1.0}
         (out_dir / "report.json").write_text(json.dumps(report))
         return {k: v for k, v in report.items() if k != "history"}
 
@@ -117,7 +118,8 @@ class FakeHooks(StageAHooks):
         primary, slices = primary_and_slices(loss("FLOW", seeds), loss("LIN", [0]) * len(seeds),
                                              loss("SCALAR", seeds), days, self.rows, self.norm, ev)
         col = ev["collapse"]
-        return {"primary": primary, "departure_slices": slices, "lin_converged": True, "secondary": {},
+        lin_converged = json.loads((Path(fold_dir) / "LIN_seed0" / "report.json").read_text())["converged"]
+        return {"primary": primary, "departure_slices": slices, "lin_converged": lin_converged, "secondary": {},
                 "positive_control": positive_control(np.mean([p["test_q"][:, 6] for p in flow], 0), self.rows["A"],
                                                      self.rows["V"], self.norm, ev["positive_control_spearman"]),
                 "collapse": [collapse_check(p["test_zf"], rank_min=col["effective_rank_min"], std_min=col["std_min"],
@@ -128,7 +130,8 @@ class FakeHooks(StageAHooks):
         from futures_foundation.finetune.classifiers.chronos2.flow_cause.decision import stage_a_fold
         return stage_a_fold(metrics, reports)
 
-    def report(self, *a, **k):
+    def report(self, runner, fold_dir, *a, **k):
+        (Path(fold_dir) / "report.json").write_text("{}")
         return {}
 
     def markdown(self, *a, **k):
@@ -307,6 +310,64 @@ def test_fold3_runs_its_full_plan_without_stops(tmp_path, monkeypatch, null):
     result = _fold(runner, contract, hooks, fold_id="3")
     assert hooks.calls == ff.plan(contract, StageAHooks) and result["outcome"] != "PASS"
     assert not any(r.startswith("fail-fast") for r in result["reasons"])
+
+
+@pytest.mark.parametrize("flag", ["lin", "readout"])
+def test_fold3_runs_past_the_v1_early_stops(tmp_path, monkeypatch, planted, flag):
+    """On fold 3 the v1 early stops do not break the plan (stage C's look needs every A encoder);
+    the decision still STOPs. On a development fold they stop at once, as in v1."""
+    kw = {"lin_unconverged": True} if flag == "lin" else {"readout_flat": {("FLOW", 0)}}
+    runner, contract = _runner(tmp_path / "f3", monkeypatch)
+    hooks = FakeHooks(planted, **kw)
+    result = _fold(runner, contract, hooks, fold_id="3")
+    assert hooks.calls == ff.plan(contract, StageAHooks) and result["outcome"] == "STOP"
+    runner, contract = _runner(tmp_path / "f0", monkeypatch)
+    hooks = FakeHooks(planted, **kw)
+    result = _fold(runner, contract, hooks, fold_id="0")
+    assert result["outcome"] == "STOP" and len(hooks.calls) == (1 if flag == "lin" else 2)
+
+
+def test_report_regenerated_after_a_crash_between_decision_and_report(tmp_path, monkeypatch, planted):
+    runner, contract = _runner(tmp_path, monkeypatch)
+    hooks = FakeHooks(planted)
+    assert _fold(runner, contract, hooks)["outcome"] == "PASS"
+    fold = runner.run_dir / "stage_A" / "fold_0"
+    (fold / "report.json").unlink()
+    (fold / "REPORT.md").unlink()
+    assert _fold(Runner(runner.paths, "ff", device="cpu"), contract, hooks)["outcome"] == "PASS"
+    assert (fold / "report.json").is_file() and (fold / "REPORT.md").is_file()
+    assert len(hooks.calls) == 12                                            # nothing retrained
+
+
+def test_refused_keeps_a_finished_summary(tmp_path, monkeypatch, null):
+    runner, contract = _runner(tmp_path, monkeypatch)
+    assert _stage(runner, contract, FakeHooks(null), monkeypatch) == "STOP"
+    stage_dir = runner.run_dir / "stage_A"
+    before = (stage_dir / "summary.json").read_text()
+    runner._finish(stage_dir, "A", "REFUSED", ["code changed"], {})
+    assert (stage_dir / "summary.json").read_text() == before and "code changed" in (stage_dir / "refused.log").read_text()
+
+
+def test_quick_smoke_is_not_resumed_as_a_full_run(tmp_path, monkeypatch, planted):
+    runner, contract = _runner(tmp_path, monkeypatch)
+    runner.mark("smoke_A", {"budget": {}, "quick": True})
+    for name in ("preflight", "ensure_features", "sessions", "ensure_price_cache"):
+        monkeypatch.setattr(runner, name, lambda *a, **k: {})
+    monkeypatch.setattr(runner, "contract", lambda stage: contract)
+    monkeypatch.setattr(runner, "power", lambda *a, **k: {"underpowered": []})
+    hooks = FakeHooks(planted)
+    assert runner.run_stage("A", hooks) == "REFUSED" and hooks.calls == []
+
+
+def test_final_refuses_changed_code(tmp_path, monkeypatch):
+    from futures_foundation.orchestration import flow_cause_cli as cli
+    runner, _ = _runner(tmp_path, monkeypatch)
+    (runner.run_dir).mkdir(parents=True, exist_ok=True)
+    (runner.run_dir / "fold3_summary.json").write_text(json.dumps({"outcomes": {"A": "PASS"}}))
+    runner.state["code_sha256"] = "0" * 64
+    called = []
+    monkeypatch.setattr(runner, "train_unit", lambda *a, **k: called.append(1))
+    assert cli.final(runner, "A") == "REFUSED" and not called
 
 
 def test_resume_mid_sequence(tmp_path, monkeypatch, planted):

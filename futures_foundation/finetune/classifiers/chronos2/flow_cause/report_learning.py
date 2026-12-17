@@ -593,7 +593,10 @@ def markdown_section(l2: dict) -> list[str]:
     lines = ["## Did it learn the relationship? (layer 2; report only, gates nothing)", "",
              "Intervals: point [5%, 95%] from a day-block bootstrap with seeds resampled; \"shown\" = 5% bound > 0 "
              "and every seed positive. About ten \"shown\" calls per fold, none adjusted for multiplicity: read "
-             "them as descriptive. Slices are input-defined (fit cutpoints); realized outcomes only score.", ""]
+             "them as descriptive. Under fail-fast contracts (v2) PROXY, SHUF and the price-only floor train on "
+             "seed 0 only and are paired with every candidate seed as fixed controls, so their seed variance is "
+             "not in those intervals, and learning curves are scored on the seeds that have every control. "
+             "Slices are input-defined (fit cutpoints); realized outcomes only score.", ""]
     bl = l2["beyond_linear"]
     pin, sq = bl["pinball"], bl["median_squared_error"]
     target = "r0" if l2["stage"] == "A" else "d_15 (along/against the built-up pressure)"
@@ -691,7 +694,7 @@ def stage_summary_section(stage: str, fold_dirs: dict) -> list[str]:
                   f"and beyond scalar flow on {count('vs_SCALAR')}; it ranked which strong-effort windows moved and "
                   f"which were absorbed better than scalar flow on {count('absorption_vs_SCALAR')} and better than "
                   f"price alone on {count('absorption_vs_floor')}; it ranked weak-effort moves (vacuum) better than "
-                  f"scalar flow on {count('vacuum_vs_SCALAR')}; its learning curve (descriptive) rose above every control on "
+                  f"scalar flow on {count('vacuum_vs_SCALAR')}; its learning curve (descriptive; scored seeds only) rose above every control on "
                   f"{count('learning')}; its effort -> result curve was closer to the realized one than linear "
                   f"impact on {count('curve_closer_than_LIN')}. The reverse direction (price -> flow) is not "
                   "available in v1. See each fold's REPORT.md for seeds and intervals."]

@@ -138,6 +138,12 @@ def final(runner: Runner, stage: str) -> str:
         runner.log(f"final refused: stage {stage} has no passed fold-3 look in this run")
         return "REFUSED"
     contract = runner.contract(stage)
+    try:
+        fc_contract.require_frozen(contract)
+        runner.check_code()                 # the final artifact is trained only under the run's own code
+    except (RuntimeError, Refused) as refused:
+        runner.log(f"final refused: {refused}")
+        return "REFUSED"
     hooks = hooks_for(stage)
     budget = hooks.budget(runner.done(f"smoke_{stage}"))
     builder, split, info, norm = hooks.builder(runner, contract, "final", None)

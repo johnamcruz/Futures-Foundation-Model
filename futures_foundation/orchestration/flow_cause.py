@@ -498,6 +498,9 @@ class Runner:
             if pre is not None:
                 raise GateStop(pre["outcome"], pre["reasons"] + ["(terminal for this run id; use a new run id)"])
             smoke = self.smoke(contract, stage_dir, hooks)
+            if bool(smoke.get("quick", False)) != bool(self.quick):
+                raise Refused(f"the recorded smoke of this run id was {'quick' if smoke.get('quick') else 'full'}; "
+                              "resume it with the same --quick setting (or use a new run id)")
             budget = hooks.budget(smoke)
             power = self.power(contract, stage_dir, budget, hooks)
             if smoke_only:
@@ -538,6 +541,10 @@ class Runner:
                             for s_ in contract["training"]["seeds"]):
                 builder, split, info, norm = hooks.builder(self, contract, fold_id, None)
                 self._safe_export(contract, stage_dir, fold_id, builder, norm, info, hooks, self.done(unit))
+            fold_dir = stage_dir / f"fold_{fold_id}"
+            if self.done(unit)["outcome"] != "STOP" and not (fold_dir / "report.json").is_file() \
+                    and (fold_dir / "metrics.json").is_file() and (fold_dir / "decision.json").is_file():
+                self._write_report(stage, fold_id, fold_dir, contract, hooks, None)    # crashed before the report
             return self.done(unit)
         builder, split, info, norm = hooks.builder(self, contract, fold_id, None)
         fold_dir = stage_dir / f"fold_{fold_id}"
@@ -545,11 +552,14 @@ class Runner:
         (fold_dir / "normalizer.json").write_text(norm.to_json())
         runs = ff.plan(contract, hooks)
         stops = ff.stops_apply(contract, fold_id)           # dev folds only; fold 3 runs its full plan
+        one_shot = ff.enabled(contract) and str(fold_id) in ("3", "final")
         interim = {}
         early = (ff.before_training(contract, hooks, builder) or [None])[0] if stops else None
         for arm, seed in ([] if early else runs):
             summary = self.train_unit(contract, stage_dir, fold_id, arm, seed, builder, budget, info,
                                       warm=hooks.warm(self, contract, fold_id, arm, seed), trainer=hooks.trainer)
+            if one_shot:
+                continue                # fold 3 runs its full plan; decision.py STOPs on both v1 conditions
             if hooks.deterministic(arm) and not summary.get("converged", False):
                 early = f"{arm} did not converge (fold {fold_id})"
             elif arm == hooks.timing_arm and summary.get("representation_not_improved"):
@@ -593,17 +603,24 @@ class Runner:
             result["compute"] = decision["compute"]
         self.mark(unit, result)
         # evaluation-only reports, strictly after the decision is written; they gate nothing
-        try:
-            report = hooks.report(self, fold_dir, builder, contract, metrics, decision, split)
-            (fold_dir / "REPORT.md").write_text(hooks.markdown(stage, fold_id, metrics, decision, report))
-        except Exception:  # noqa: BLE001 - a report failure never changes the decision
-            (fold_dir / "report_error.txt").write_text(traceback.format_exc())
-            self.log(f"stage {stage} fold {fold_id}: report failed (decision kept); see report_error.txt")
+        self._write_report(stage, fold_id, fold_dir, contract, hooks, (builder, split))
         if decision["outcome"] != "STOP" or any((fold_dir / f"{hooks.timing_arm}_seed{s_}" / "best_state.pt").is_file()
                                                 for s_ in contract["training"]["seeds"]):
             self._safe_export(contract, stage_dir, fold_id, builder, norm, info, hooks, decision)
         self.log(f"stage {stage} fold {fold_id}: {decision['outcome']} {decision['reasons']}")
         return result
+
+    def _write_report(self, stage, fold_id, fold_dir: Path, contract, hooks, built) -> None:
+        """Evaluation-only reports, after the decision is written; a failure never changes it."""
+        try:
+            metrics = json.loads((fold_dir / "metrics.json").read_text())
+            decision = json.loads((fold_dir / "decision.json").read_text())
+            builder, split = built if built else hooks.builder(self, contract, fold_id, None)[:2]
+            report = hooks.report(self, fold_dir, builder, contract, metrics, decision, split)
+            (fold_dir / "REPORT.md").write_text(hooks.markdown(stage, fold_id, metrics, decision, report))
+        except Exception:  # noqa: BLE001 - a report failure never changes the decision
+            (fold_dir / "report_error.txt").write_text(traceback.format_exc())
+            self.log(f"stage {stage} fold {fold_id}: report failed (decision kept); see report_error.txt")
 
     # ------------------------------------------------------------ fail-fast
     def fold_compute(self, contract, hooks, fold_id: str) -> dict:
@@ -732,6 +749,12 @@ class Runner:
         return written
 
     def _finish(self, stage_dir: Path, stage: str, outcome: str, reasons: list[str], extra: dict) -> str:
+        if outcome == "REFUSED" and (stage_dir / "summary.json").is_file():
+            # keep the finished stage's summary; record the refusal beside it
+            with (stage_dir / "refused.log").open("a") as f:
+                f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {self.run_id}: {'; '.join(reasons)}\n")
+            self.log(f"stage {stage}: REFUSED {reasons} (summary kept)")
+            return outcome
         summary = {"stage": stage, "run_id": self.run_id, "outcome": outcome, "reasons": reasons,
                    "exit_code": EXIT[outcome], "finished": time.strftime("%Y-%m-%d %H:%M:%S"), **extra}
         _atomic_json(stage_dir / "summary.json", summary)

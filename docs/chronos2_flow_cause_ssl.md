@@ -78,15 +78,17 @@ Environment: a Python 3.12 venv (pins in
 cd <worktree>
 export HF_HOME=<dir holding the pinned chronos-2-small snapshot> HF_HUB_OFFLINE=1
 PY=<venv>/bin/python
-ARGS=(--data-dir <FFM data dir with NQ_1min.csv and derived/NQ> --l1-parquet <nq_l2_parquet>)
-"$PY" -I scripts/chronos/chronos2_ssl_flow_cause.py run --stage A --smoke-only --run-id flow-v1 "${ARGS[@]}"
+ARGS=(--data-dir <FFM data dir with NQ_1min.csv and derived/NQ> --l1-parquet <nq_l2_parquet>
+      --work-dir <existing work dir to reuse its feature and price caches and its fold-3 ledger>)
+RUN=<a new run id: a run id started on other code or another contract version is refused>
+"$PY" -I scripts/chronos/chronos2_ssl_flow_cause.py run --stage A --smoke-only --run-id $RUN "${ARGS[@]}"
 # read stage_A/fold_0inner/*/report.json (readout flag, alpha) and state.json smoke_A/power_A, then:
-nohup "$PY" -I scripts/chronos/chronos2_ssl_flow_cause.py run-all --run-id flow-v1 "${ARGS[@]}" \
-  > temp/chronos2_flow_cause/flow-v1.out 2>&1 &
+nohup "$PY" -I scripts/chronos/chronos2_ssl_flow_cause.py run-all --run-id $RUN "${ARGS[@]}" \
+  > temp/chronos2_flow_cause/$RUN.out 2>&1 &
 # after stage A (and C) reached their development outcomes, once:
-"$PY" -I scripts/chronos/chronos2_ssl_flow_cause.py fold3 --run-id flow-v1 "${ARGS[@]}"
+"$PY" -I scripts/chronos/chronos2_ssl_flow_cause.py fold3 --run-id $RUN "${ARGS[@]}"
 # after fold 3 passed: stage A first, then stage C
-"$PY" -I scripts/chronos/chronos2_ssl_flow_cause.py final --stage A --run-id flow-v1 "${ARGS[@]}"
+"$PY" -I scripts/chronos/chronos2_ssl_flow_cause.py final --stage A --run-id $RUN "${ARGS[@]}"
 ```
 
 A fold-3 look that crashed on a code bug cannot resume after the code is fixed (the run id refuses
@@ -260,7 +262,9 @@ orchestrator.
   non-negative point does not stop on its own. The v1 early stops stay (non-converged LIN, FLOW
   readout not improved).
 - Fail-fast applies to development folds 0-2 only. Fold 3 (the one-shot look) and the final run always
-  train their full v2 plan, so a stage C look always has stage A's warm-start encoders.
+  train their full v2 plan, also past the v1 early stops (a non-converged LIN or a FLOW readout that did
+  not improve), which on fold 3 become STOP at the decision; so a stage C look always has stage A's
+  warm-start encoders.
 - Lost label: a fold that fail-fast stops is STOP (exit 2) with no `metrics.json`. Under v1 it would
   have been FAIL or INCONCLUSIVE (exit 3); which one cannot be known after a stop, because INCONCLUSIVE
   needs the fold's all-seed bootstrap SE (power at SESOI). `decision.json` records `v1_outcome` and the
