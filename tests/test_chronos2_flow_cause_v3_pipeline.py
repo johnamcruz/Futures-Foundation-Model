@@ -116,7 +116,8 @@ def test_metrics_decision_report_summary(fold, tmp_path):
     assert result["outcome"] in {"PASS", "FAIL", "INCONCLUSIVE", "STOP"}
     assert set(metrics["primary_forward"]) == set(evaluate3.FORWARD_PRIMARY)
     assert set(metrics["primary_reverse"]) == set(evaluate3.REVERSE_PRIMARY)
-    assert set(metrics["learned_it"]) - {"reported"} == set(evaluate3.LEARNED) and len(metrics["impact"]["bins"]) == 5
+    assert set(metrics["learned_it"]) - {"reported", "gating"} == set(evaluate3.LEARNED) and len(metrics["impact"]["bins"]) == 5
+    assert metrics["learned_it"]["gating"] == list(evaluate3.LEARNED)          # contract v3: every item gates
     assert {"ofi_from_zf_FLOWD_vs_FLOW_zf", "ofi_from_zrev_vs_Zw(t-1)"} <= set(metrics["learned_it"]["reported"])
     ni = metrics["noninferiority"]["forward"]
     assert ni["baseline"] == "LIN_OFI_DEPTH_P" and np.isclose(ni["delta"], 0.02 * ni["baseline_skill_over_reference"])
