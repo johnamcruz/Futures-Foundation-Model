@@ -6,13 +6,15 @@ window is always the 64 minutes ``t-64 .. t-1`` and its last ``s`` minutes (the 
 price-shaped inputs (v2 layout with HIDDEN replaced by ``s``).
 
 What a hidden minute keeps (forward view), and why (leak rule): its v2 raw flow channels (aggressor
-volume, trades, print sizes, L1 touch sizes, N_slot), the span's order-free aggregate trade ladder centred
-on the span vwap, and only the frame-free depth channels: persisting-level flux by distance from the
-touch (``flux_rel``) and the same-level touch adds/removes and aggressor volumes of the 5-second series.
-Everything price-located or a snapshot is zeroed in hidden minutes (the minute-vwap depth bins, the
-observed mask, ``book_rel_end``, the touch sizes and touch-level change counts): a span-end snapshot or a
-vwap-frame depth map gives the move by arithmetic (snapshot shift, level births and deaths). The span's
-start book is the last context minute's ``book_end``, already a context token.
+volume, trades, print sizes, L1 touch sizes, N_slot) and the span's order-free aggregate trade ladder
+centred on the span vwap. **No depth input of a hidden minute reaches the forward view** (pre-registered
+gate, owner decision 2026-12-16): levels behind the touch are consumed *because* price traverses them, so
+flux at distance >= 1 is the effect showing up in the inputs (fold-0 fit sessions: R^2 0.38 of r0_1 alone);
+the distance-0 channels (refills and fills at the touch, the cause we want) had to pass a measured gate
+(standalone R^2 < 0.05 and gain < 0.01 over delta + 5-second aggressor volumes) and did not (0.46, +0.076),
+so every hidden-minute depth block is zeroed. FLOWD's depth is the context minutes' depth, including the
+book at the span start (the last context minute's ``book_end``). In the reverse direction the span's depth
+stays a target.
 
 The reverse view of the same row masks every hidden minute's flow and depth (and the aggregate token),
 gives those tokens the 4th token type ("masked") and asks a second head for the span's flow and depth
@@ -48,9 +50,11 @@ BIN_CHANNELS = ("book_bid", "book_ask", "obs_bid", "obs_ask",
 REL_CHANNELS = ("book_rel_bid", "book_rel_ask", "flux_rel_bid_add", "flux_rel_bid_rem",
                 "flux_rel_ask_add", "flux_rel_ask_rem")
 TOUCH_CHANNELS = tuple(dfx.TOUCH_SERIES)
-HIDDEN_TOUCH_KEEP = ("bid_add", "bid_rem", "ask_add", "ask_rem", "buy_vol", "sell_vol")
-TOUCH_ZERO_IN_HIDDEN = np.asarray([n not in HIDDEN_TOUCH_KEEP for n in TOUCH_CHANNELS])
-REL_ZERO_IN_HIDDEN = np.asarray([c.startswith("book_rel") for c in REL_CHANNELS])
+HIDDEN_DEPTH_KEPT = ()                      # gate outcome: nothing of a hidden minute's depth is an input
+GATE_RESULT = {"sessions": "fold-0 fit 2021-05-03..2021-12-31, chronological 70/30 inner split (101 / 45 sessions)",
+               "flux_rel_d1plus_alone_r2": 0.3840, "d0_standalone_r2": 0.4645, "d0_gain_over_delta_aggressor": 0.0755,
+               "rule": "keep d0 iff standalone < 0.05 and gain < 0.01", "branch": "zero all hidden depth"}
+CONTEXT_TOUCH_SUMS = ("bid_add", "bid_rem", "ask_add", "ask_rem")
 PATH_DIM = 5 * MAX_SPAN                     # (open, high, low, close - anchor close) / sigma + flag, x 5
 REV_TARGETS = ("log1p_buy_volume", "log1p_sell_volume", "log1p_trades",
                "log1p_flux_rel_bid_add", "log1p_flux_rel_bid_rem", "log1p_flux_rel_ask_add",
@@ -339,8 +343,8 @@ class Builder3:
 
     def depth_inputs(self, src, t, spans):
         """Depth blocks per token minute of session ``src``: bins ``[B, 64, 8, 67]``, distance from the
-        touch ``[B, 64, 6, 16]`` and the 5-second touch series ``[B, 64, 10, 12]`` (channel-major), with
-        the price-located and snapshot channels zeroed in hidden minutes."""
+        touch ``[B, 64, 6, 16]`` and the 5-second touch series ``[B, 64, 10, 12]`` (channel-major); every
+        block is zero in hidden minutes (``HIDDEN_DEPTH_KEPT`` is empty: the pre-registered gate)."""
         d = self.d
         minutes = (t - WINDOW)[:, None] + np.arange(WINDOW)[None, :]
         take = lambda key: d[key][src[:, None], minutes].astype(np.float64)
@@ -350,9 +354,7 @@ class Builder3:
         drel = np.concatenate([log(take("book_rel_end")), log(take("flux_rel"))], 2) / self.rel_scale
         dtouch = log(take("touch")).transpose(0, 1, 3, 2) / self.touch_scale
         hidden = hidden_mask(spans)[:, :, None, None]
-        dbin = np.where(hidden, 0.0, dbin)
-        drel = np.where(hidden & REL_ZERO_IN_HIDDEN[None, None, :, None], 0.0, drel)
-        dtouch = np.where(hidden & TOUCH_ZERO_IN_HIDDEN[None, None, :, None], 0.0, dtouch)
+        dbin, drel, dtouch = (np.where(hidden, 0.0, x) for x in (dbin, drel, dtouch))
         return dbin.astype(np.float32), drel.astype(np.float32), dtouch.astype(np.float32)
 
     # -------------------------------------------------------------- reverse targets
@@ -391,15 +393,15 @@ class Builder3:
                       np.sign(delta) * np.sqrt(np.abs(delta)), delta / slot, bv, sv, sigma / TICK], 1)], 1)
 
     def lind_extra(self, s, t, spans) -> np.ndarray:
-        """LIND additions: span sums of flux_rel per channel (4), same-level touch add/rem (4) and the last
-        context minute's book_rel_end inside the view (2 x 10; distances >= 10 are unobserved and near-constant,
-        which a standardized linear input turns into 200-sigma outliers), all log1p."""
-        h = span_flow_scalars(self.c, s, t, spans)
-        on = h["on"]
-        flux = np.where(on[:, :, None], self.d["flux_rel"][s[:, None], h["minutes"]].sum(-1), 0.0).sum(1)
-        cols = [dfx.TS[n] for n in ("bid_add", "bid_rem", "ask_add", "ask_rem")]
-        touch = np.where(on[:, :, None], self.d["touch"][s[:, None], h["minutes"]][..., cols].sum(2), 0.0).sum(1)
-        book = self.d["book_rel_end"][s, t - spans - 1][:, :, :VIEW_REL].reshape(len(s), -1)
+        """LIND additions, context only (FLOWD's depth information; no hidden-minute depth): the last context
+        minute's flux_rel totals per channel (4), its same-level touch add/rem (4) and its book_rel_end inside
+        the view (2 x 10; distances >= 10 are unobserved and near-constant, which a standardized linear input
+        turns into 200-sigma outliers), all log1p."""
+        last = t - spans - 1
+        flux = self.d["flux_rel"][s, last].sum(-1)
+        cols = [dfx.TS[n] for n in CONTEXT_TOUCH_SUMS]
+        touch = self.d["touch"][s, last][:, :, cols].sum(1)
+        book = self.d["book_rel_end"][s, last][:, :, :VIEW_REL].reshape(len(s), -1)
         return np.log1p(np.maximum(np.concatenate([flux, touch, book], 1).astype(np.float64), 0))
 
     def lin_inputs(self, s, t, spans, sigma, *, depth: bool) -> np.ndarray:
@@ -424,12 +426,12 @@ class Builder3:
         """REV_PRICE: the price-only embedding readout [Zw(t), Zw(t-s)]."""
         return np.concatenate([self.zw(s, t), self.zw(s, t - spans)], 1)
 
-    def hidden_depth_features(self, s, t) -> np.ndarray:
-        """Leak diagnostic (span 1): the hidden minute's kept depth inputs alone, log1p."""
-        m = t - 1
-        keep = [dfx.TS[n] for n in HIDDEN_TOUCH_KEEP]
+    def adjacent_depth_features(self, s, t) -> np.ndarray:
+        """Leak diagnostic (span 1): the depth FLOWD sees nearest the span, i.e. the last context minute
+        (t-2) flux_rel and touch series, log1p (no hidden-minute depth is an input)."""
+        m = t - 2
         return np.log1p(np.maximum(np.concatenate([self.d["flux_rel"][s, m].reshape(len(s), -1),
-                                                   self.d["touch"][s, m][:, :, keep].reshape(len(s), -1)], 1), 0))
+                                                   self.d["touch"][s, m].reshape(len(s), -1)], 1), 0))
 
     # -------------------------------------------------------------- batches
     def batch(self, block: str, index: np.ndarray, arm: str, spans=None, reverse: bool = True) -> dict:

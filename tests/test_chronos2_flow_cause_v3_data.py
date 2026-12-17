@@ -90,8 +90,9 @@ def test_token_minute_k_is_minute_t_minus_64_plus_k(built):
     out = b2.batch("test", idx, "FLOWD", spans=np.full(len(idx), 3))
     t = b2.tab.rows["test"]["t"][idx]
     want = t[:, None] - 64 + np.arange(64)[None, :]
-    got = np.rint(np.expm1(out["drel"][:, :, 2, 0] * b2.rel_scale[0, 0, 2, 0])).astype(int)
-    np.testing.assert_array_equal(got, want)                     # flux_rel is kept in hidden minutes
+    got = np.rint(np.expm1(out["drel"][:, :61, 2, 0] * b2.rel_scale[0, 0, 2, 0])).astype(int)
+    np.testing.assert_array_equal(got, want[:, :61])
+    assert (out["drel"][:, 61:] == 0).all()                      # no hidden-minute depth (pre-registered gate)
     ctx = np.rint(np.expm1(out["dbin"][:, :61, 0, 10] * b2.bin_scale[0, 0, 0, 0])).astype(int)
     np.testing.assert_array_equal(ctx, want[:, :61])
     assert (out["dbin"][:, 61:] == 0).all()                      # bins zeroed in the 3 hidden minutes
@@ -166,8 +167,8 @@ def test_hidden_span_depth_from_up_and_down_moves_gives_identical_forward_inputs
         out[name] = _rebuild(b, corpus, d2).batch("test", idx, "FLOWD", spans=np.ones(1, int))
     for key in ("dbin", "drel", "dtouch"):
         np.testing.assert_array_equal(out["up"][key], out["down"][key], err_msg=key)
-    # the hidden minute is not empty: kept channels carry the persisting-level and touch flows
-    assert out["up"]["drel"][0, 63, 2:].any()
+    for key in ("dbin", "drel", "dtouch"):                     # nothing of the hidden minute's depth
+        assert not out["up"][key][0, 63].any(), key
 
 
 def test_flow_and_scalar_have_no_depth_path_and_share_flowd_tokens(built):
@@ -323,3 +324,29 @@ def test_reverse_targets_are_the_span_totals(built):
                                - depth["book_rel_end"][s[1], t[1] - 4, 1].sum())
     y = b.rev_targets(s, t, np.asarray([1, 3]))
     np.testing.assert_allclose(b.rev_unscale(y[1], 3), raw[1], rtol=1e-5, atol=1e-4)
+
+
+def test_no_hidden_minute_depth_reaches_any_depth_arm(built):
+    """Pins the pre-registered gate's outcome: every depth block of every hidden minute is zero (flux_rel at
+    distance >= 1 and the distance-0 channels included); context minutes keep their depth."""
+    corpus, depth, b, _ = built
+    idx = _pick(b, n=4)
+    spans = np.asarray([1, 2, 3, 5])
+    hidden = ds3.hidden_mask(spans)
+    assert ds3.HIDDEN_DEPTH_KEPT == () and ds3.GATE_RESULT["branch"] == "zero all hidden depth"
+    for arm in ("FLOWD", "DEPTH_SHUF", "SHUF"):
+        out = b.batch("test", idx, arm, spans=spans)
+        for key in ("dbin", "drel", "dtouch"):
+            assert (out[key][hidden] == 0).all(), (arm, key)
+            assert out[key][~hidden].any(), (arm, key)
+    # a hidden-minute change of any depth array moves no input (and does move the reverse target)
+    rows = b.tab.rows["test"]
+    d2 = copy.deepcopy(depth)
+    for s, t, sp in zip(rows["s"][idx], rows["t"][idx], spans):
+        for key in ("book_end", "obs_end", "book_rel_end", "flux", "flux_rel", "touch"):
+            d2[key][s, t - sp:t] = d2[key][s, t - sp:t] * 3 + 2
+    ref = b.batch("test", idx, "FLOWD", spans=spans)
+    got = _rebuild(b, corpus, d2).batch("test", idx, "FLOWD", spans=spans)
+    for key in ("dbin", "drel", "dtouch", "tok", "lad", "price"):
+        np.testing.assert_array_equal(got[key], ref[key], err_msg=key)
+    assert not np.array_equal(got["rev_y"], ref["rev_y"])

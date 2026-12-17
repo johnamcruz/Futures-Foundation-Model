@@ -377,45 +377,44 @@ and `artifact.export_checkpoint(config_extra=...)`.
 - **Depth inputs (FLOWD, DEPTH_SHUF, SHUF only; FLOW and SCALAR have no depth module).** These are
   per-minute arrays from the depth cache (`depth_features.py`):
 
-  | Block | Shape | Contents | Hidden minutes |
-  |---|---|---|---|
-  | Bins | `[8, 67]` | book_end bid/ask, obs_end bid/ask, flux bid add/rem and ask add/rem, minute-vwap frame | zeroed |
-  | Rel | `[6, 16]` | by tick distance from the touch: book_rel_end bid/ask; flux_rel bid add/rem and ask add/rem | book_rel_end zeroed; flux_rel kept |
-  | Touch series | `[10, 12]` | 5-second steps | bid_add, bid_rem, ask_add, ask_rem, buy_vol and sell_vol kept; bid_size, ask_size, bid_changes and ask_changes zeroed |
+  | Block | Shape | Contents |
+  |---|---|---|
+  | Bins | `[8, 67]` | book_end bid/ask, obs_end bid/ask, flux bid add/rem and ask add/rem, minute-vwap frame |
+  | Rel | `[6, 16]` | by tick distance from the touch: book_rel_end bid/ask; flux_rel bid add/rem and ask add/rem |
+  | Touch series | `[10, 12]` | 5-second steps: sizes, same-level add/rem, touch-level changes, buy/sell aggressor volume |
 
   Scaling is log1p divided by a per-channel std fitted on the fold's training minutes; obs_end is
   raw. The depth module's per-minute embedding is added to the minute token. It is built after the
-  head, so under one seed FLOW is FLOWD with the depth module removed.
-- **Why the hidden span keeps only these channels:** a span-end snapshot or a vwap-frame depth map
-  would give the move by arithmetic (the snapshot shifts, levels are born and die where price went).
-  The kept channels are frame-free and invariant to where price went:
-  - `test_hidden_span_channels_are_invariant_to_where_price_went` checks the arrays;
-  - `test_hidden_span_depth_from_up_and_down_moves_gives_identical_forward_inputs` checks the batch;
-  - `test_hidden_span_price_never_reaches_forward_inputs` shifts the span's prices and expects no
-    input change;
-  - `test_no_lookahead_minutes_at_or_after_t_never_reach_a_row` changes everything at minutes >= t
-    and expects no input change;
-  - `test_token_minute_k_is_minute_t_minus_64_plus_k` checks window alignment.
+  head, so under one seed FLOW is FLOWD with the depth module removed. **Every depth block is zero in
+  hidden minutes** (the leak rule below): FLOWD's depth is the context minutes' depth, including the
+  book at the span start (the last context minute's book_end).
+- **Leak rule (pre-registered by the owner, 2026-12-16, before the measurement).**
+  - Why: levels behind the touch are consumed *because* price traverses them. Flux at distance >= 1
+    in a hidden minute is the effect showing up in the inputs, not the cause. Refill and absorption
+    at the touch (distance 0) is the cause we want, so distance 0 got a measured gate rather than a
+    blanket zero.
+  - Rule: drop hidden-minute flux_rel at distance >= 1. Keep the distance-0 channels (flux_rel d=0,
+    same-level touch add/rem, buy/sell aggressor volume) only if their standalone R^2 of r0_1 is
+    < 0.05 AND their gain over [delta + 5-second aggressor volumes] is < 0.01, on fold-0 fit sessions
+    only. Otherwise zero all hidden-minute depth.
+  - Measurement (fold-0 fit sessions 2021-05-03..12-31, chronological 70/30 inner split, 101 / 45
+    sessions, span 1, ridge on train, R^2 held out):
 
-  The span's start book is the last context minute's book_end, already a context token.
-- **Open leak question (disclosed in the contract; read before any forward depth result).** The tests
-  above prove shift invariance on a walk with no L2 events during it, not freedom from direction. On
-  70 real sessions (2021-05..08, span 1, ridge, test R^2):
+    | Hidden-minute inputs | R^2 of r0_1 |
+    |---|---|
+    | flux_rel at distance >= 1, alone | 0.384 |
+    | distance-0 channels, alone | 0.465 |
+    | delta + 5-second aggressor volumes | 0.560 |
+    | same + distance-0 channels | 0.636 (gain 0.076) |
 
-  | Inputs from the hidden minute | R^2 of r0_1 |
-  |---|---|
-  | flux_rel at distances >= 1, alone | 0.54 |
-  | delta, alone | 0.54 |
-  | all kept depth | 0.62 |
-  | delta + 5-second aggressor volumes | 0.56 |
-  | delta + 5-second aggressor volumes + flux_rel d>=1 | 0.69 |
-  | any of the above, one minute earlier | 0.00 |
-
-  The signal is a cross-side contrast at distances 2-9. It may be liquidity withdrawal, or levels
-  re-sized or partially filled around a touch that just moved, which encodes the move by arithmetic.
-  Until that is settled, a forward FLOWD-over-FLOW or over-DEPTH_SHUF pass, the slices and the S6
-  readout can be driven by it. LIND does not control it. The layer-2 leak diagnostic repeats the
-  comparison per fold. The spec's kept channels are unchanged (the owner's call).
+  - Branch: **zero all hidden-minute depth** (both conditions failed). Pinned by
+    `test_no_hidden_minute_depth_reaches_any_depth_arm`; keeping hidden flux_rel fails it.
+  - Reverse: the span's depth stays a target. Recovering what happened in the book from the price is
+    the point.
+  - Other forward-view checks: `test_hidden_span_price_never_reaches_forward_inputs` (shift the
+    span's prices, no input changes), `test_no_lookahead_minutes_at_or_after_t_never_reach_a_row`,
+    `test_token_minute_k_is_minute_t_minus_64_plus_k` (window alignment). An earlier 70-session check
+    (2021-05..08) first showed the distance >= 1 effect (R^2 0.54 alone, as much as the delta).
 - **Arm controls:**
   - DEPTH_SHUF: own flow with the donor's depth at the same minute indices;
   - SHUF: flow and depth both from the donor;
@@ -447,7 +446,7 @@ and `artifact.export_checkpoint(config_extra=...)`.
     trades and flux_rel totals;
   - REV_PRICE: ridge on [Zw(t), Zw(t-s)].
 
-  The same unit also fits LIN and LIND (pinball, spans 1 and 5; LIND's book uses the ~10-level view only).
+  The same unit also fits LIN and LIND (pinball, spans 1 and 5; LIND adds the last context minute's depth, its book inside the ~10-level view).
 - Disclosure: Zw(t) embeds OHLCV bars that include the hidden span's volume bar. Read reverse FLOWD
   over REV_PRICE, which shares that input, beside reverse FLOWD over REV_LIN.
 
@@ -498,8 +497,8 @@ and `artifact.export_checkpoint(config_extra=...)`.
   3. vacuum;
   4. effect -> cause on big moves (recovered vs actual aggression, volume and depth change, and the
      vacuum vs translation AUC) for FLOWD, FLOW, REV_LIN and REV_PRICE;
-  5. a leak diagnostic (ridge R^2 of r0_1 from the hidden depth alone vs from the hidden delta
-     alone);
+  5. a leak diagnostic: no hidden-minute depth is an input, so it reports the ridge R^2 of r0_1
+     from the depth nearest the span (minute t-2) beside the hidden delta's;
   6. learning curves.
 
 ### Running v3

@@ -84,16 +84,17 @@ def leak_diagnostic(builder, max_rows: int = 100_000) -> dict:
         return np.stack([a, np.sign(a) * np.sqrt(np.abs(a))], 1)
 
     out = {}
-    for name, feat in (("hidden_depth_alone", lambda r, i: builder.hidden_depth_features(r["s"][i], r["t"][i])),
+    for name, feat in (("adjacent_depth_alone", lambda r, i: builder.adjacent_depth_features(r["s"][i], r["t"][i])),
                        ("hidden_delta_alone", delta)):
         model = ridge_fit_cv(feat(tr, idx), tr["r0_sp"][idx, 0])
         ti = np.arange(len(te["s"]))
         out[name] = r2(te["r0_sp"][:, 0], ridge_predict(model, feat(te, ti)))
-    d, a = out["hidden_depth_alone"], out["hidden_delta_alone"]
-    out["reading"] = ("hidden depth alone explains no more of r0_1 than the hidden delta alone: consistent with the "
-                      "kept hidden channels carrying flow, not the move by arithmetic" if d <= a else
-                      "hidden depth alone explains MORE of r0_1 than the hidden delta alone: check the kept hidden "
-                      "channels for a price-location leak before reading any depth gain")
+    d, a = out["adjacent_depth_alone"], out["hidden_delta_alone"]
+    out["hidden_depth_inputs"] = "none (pre-registered gate: every hidden-minute depth block is zeroed)"
+    out["reading"] = ("the depth FLOWD sees nearest the span (minute t-2) explains little of r0_1 next to the hidden "
+                      "delta: no sign of hidden-move content in the depth inputs" if d <= 0.5 * max(a, 0) else
+                      "the depth nearest the span explains a large share of r0_1 relative to the hidden delta: check "
+                      "the context depth inputs for a timing leak before reading any depth gain")
     return out
 
 
@@ -189,8 +190,9 @@ def layer2_lines3(report: dict) -> list[str]:
                                              "recovered aggression separating vacuum from translation moves "
                                              "(concordance = AUC)")]
     lk = l2["leak_diagnostic"]
-    lines.append(f"5. **Leak diagnostic**: ridge R^2 of r0_1 from the hidden minute's kept depth inputs alone "
-                 f"{lk['hidden_depth_alone']:.4f}, from its delta alone {lk['hidden_delta_alone']:.4f}: {lk['reading']}.")
+    lines.append(f"5. **Leak diagnostic** (hidden-minute depth inputs: {lk['hidden_depth_inputs']}): ridge R^2 of r0_1 "
+                 f"from the depth nearest the span (minute t-2) {lk['adjacent_depth_alone']:.4f}, from the hidden delta "
+                 f"alone {lk['hidden_delta_alone']:.4f}: {lk['reading']}.")
     lines.append(f"6. **Learning curves** {learning_curves_line(l2['learning_curves'], 'FLOWD')}")
     return lines + [""]
 
@@ -246,5 +248,5 @@ def stage_summary_section3(stage: str, fold_dirs: dict) -> list[str]:
                      f"{cell(bl['DEPTH_SHUF'])} | {cell(rv['REV_LIN'])} | {cell(rv['REV_PRICE'])} | "
                      f"{diff(l2['absorption_vs_translation'])} | {diff(l2['vacuum'])} | "
                      f"{diff(l2['effect_to_cause']['aggression'])} | "
-                     f"{lk['hidden_depth_alone']:.4f} / {lk['hidden_delta_alone']:.4f} |")
+                     f"{lk['adjacent_depth_alone']:.4f} / {lk['hidden_delta_alone']:.4f} |")
     return lines + [""]
