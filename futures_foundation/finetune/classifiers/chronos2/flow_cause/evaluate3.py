@@ -1,9 +1,26 @@
-"""Contract v3 fold metrics for the predeclared pass rule, both directions (torch-free).
+"""Contract v3 fold metrics: "did the model learn the relationship well enough to use it?" (torch-free).
 
-Span 1 is the headline and the pass rule; span 5 is a secondary. Forward: relative pinball skill of FLOWD on
-r0_1 over LIN, SCALAR, FLOW and DEPTH_SHUF. Reverse: relative MSE skill of FLOWD's reverse head on the span's
-9 standardized flow and depth totals over REV_LIN and REV_PRICE. Departure slices (span-1 inputs, fit
-cutpoints) and the S6 readout compare FLOWD with FLOW. Nothing here uses a realized-response slice.
+Span 1, both directions (span 5 secondary). Per fold, on the test rows, with everything fitted on training
+rows only:
+
+- Non-inferiority (required). Forward: FLOWD's relative pinball skill over LIN_OFI_DEPTH_P (the parity OFI
+  baseline: only information FLOWD's forward view has) has a one-sided 5% lower bound > -delta with
+  delta = 0.02 * S_b, S_b = the baseline's pinball skill over climatology (the unconditional training
+  quantiles of r0_1) on the same test rows. Reverse: FLOWD's reverse MSE skill over REV_LIN, delta = 0.02 * S_b,
+  S_b = REV_LIN's skill over the training-mean predictor. Beating the baseline (lower bound > 0) is reported.
+- Superiority (required; one-sided 5% lower bound > 0 and every FLOWD seed positive, single-seed controls
+  paired with every FLOWD seed). Forward over LIN, FLOW, DEPTH_SHUF, SCALAR, PRICE, SHUF; reverse over
+  REV_PRICE, FLOW, DEPTH_SHUF, SHUF, SCALAR.
+- Learned it (required). Ridge (fit rows) from FLOWD's frozen forward z_f, and from its reverse-view z_rev, to
+  the span's OFI and AD, against the same ridge from the price-only Mask embedding Zw(t): R^2 difference,
+  day-block bootstrap (seeds resampled), lower bound > 0. The reverse head's recovered OFI against REV_PRICE's.
+  Impact: within the fit AD quintiles, the slope of FLOWD's predicted median move (ticks) on OFI matches the
+  realized slope (Spearman over the 5 bins >= 0.8 and median |log(model / realized)| <= log 2; thresholds
+  pre-registered before any real data).
+- Kept from v3: departure slices (FLOWD over FLOW), S6 readout (FLOWD z over FLOW z), positive control,
+  collapse, native readout, LIN convergence.
+The paper's OFI baselines (LIN_OFI, LIN_OFI_DEPTH: in-span touch price and queue events FLOWD cannot see)
+are a reference ceiling, reported only.
 """
 from __future__ import annotations
 
@@ -13,19 +30,24 @@ from pathlib import Path
 import numpy as np
 
 from .checks import collapse_check, cross_seed_cka
-from .dataset3 import SPANS, readout_features3, readout_target3
+from .dataset3 import LINEAR_BASELINES, SPANS, readout_features3, readout_target3
 from .evaluate import departure_slices, load_preds, positive_control, replicate
-from .stats import classify, paired_skill, pinball_rows, r2, ridge_fit_cv, ridge_predict
+from .stats import QUANTILES, classify, normal_cdf, paired_skill, pinball_rows, r2, ridge_fit_cv, ridge_predict, spearman
+from .store import TICK
 
 CANDIDATE = "FLOWD"
 PER_SEED_ARMS = ("FLOWD", "FLOW", "SCALAR")
 NEURAL_ARMS = ("FLOWD", "FLOW", "SCALAR", "DEPTH_SHUF", "SHUF", "GEOM", "PRICE")
-FORWARD_PRIMARY = ("LIN", "SCALAR", "FLOW", "DEPTH_SHUF")
-REVERSE_PRIMARY = ("REV_LIN", "REV_PRICE")
-SLICE_CONTROL = "FLOW"
-READOUT_CONTROL = "FLOW"
-HOLM_FAMILY = ("FLOWD_vs_SHUF", "FLOWD_vs_GEOM", "FLOWD_vs_PRICE", "FLOWD_vs_LIND", "dz_FLOWD_vs_FLOW",
-               "reverse_FLOWD_vs_FLOW", "span5_FLOWD_vs_LIN", "span5_FLOWD_vs_SCALAR", "span5_FLOWD_vs_FLOW")
+REV_ARMS = ("FLOWD", "FLOW", "SCALAR", "DEPTH_SHUF", "SHUF")
+NI_FORWARD, NI_REVERSE = "LIN_OFI_DEPTH_P", "REV_LIN"
+FORWARD_PRIMARY = ("LIN", "FLOW", "DEPTH_SHUF", "SCALAR", "PRICE", "SHUF")
+REVERSE_PRIMARY = ("REV_PRICE", "FLOW", "DEPTH_SHUF", "SHUF", "SCALAR")
+LEARNED = ("ofi_from_zf", "ad_from_zf", "ofi_from_zrev", "ad_from_zrev", "reverse_head_ofi")
+SLICE_CONTROL = READOUT_CONTROL = "FLOW"
+NI_FRACTION = 0.02
+IMPACT_RULE = {"bins": 5, "spearman_min": 0.8, "median_abs_log_ratio_max": float(np.log(2.0))}
+HOLM_FAMILY = ("FLOWD_vs_GEOM", "FLOWD_vs_LIND", "dz_FLOWD_vs_FLOW", "span5_FLOWD_vs_LIN",
+               "span5_FLOWD_vs_SCALAR", "span5_FLOWD_vs_FLOW")
 
 
 def secondary_seeds(contract: dict) -> list:
@@ -51,20 +73,175 @@ def lin_unit(run_dir: Path) -> dict:
 
 
 def forward_loss(run_dir, builder, arm: str, seed: int, span: int = 1) -> np.ndarray:
-    """Per-row pinball of one run (or the LIN / LIND unit) on the test rows at ``span``."""
+    """Per-row pinball of one run (or a linear baseline of the LIN unit) on the test rows at ``span``."""
     y = builder.tab.rows["test"]["r0_sp"][:, SPANS.index(span)]
     sfx = "" if span == 1 else f"_s{span}"
-    if arm in ("LIN", "LIND"):
-        return pinball_rows(lin_unit(run_dir)[f"{'lind_' if arm == 'LIND' else ''}test_q{sfx}"], y)
+    if arm in LINEAR_BASELINES:
+        return pinball_rows(lin_unit(run_dir)[f"{LINEAR_BASELINES[arm]}test_q{sfx}"], y)
     return pinball_rows(load_preds(run_dir, arm, [seed])[0][f"test_q{sfx}"], y)
 
 
 def reverse_loss(run_dir, builder, arm: str, seed: int, truth: np.ndarray | None = None) -> np.ndarray:
-    """Per-row reverse MSE (span 1) of a flow-encoder run or of REV_LIN / REV_PRICE."""
     truth = reverse_truth(builder) if truth is None else truth
     if arm in ("REV_LIN", "REV_PRICE"):
         return mse_rows(lin_unit(run_dir)[f"{arm.lower()}_test"], truth)
     return mse_rows(load_preds(run_dir, arm, [seed])[0]["test_rev"], truth)
+
+
+def climatology_loss(builder) -> np.ndarray:
+    """Pinball of the unconditional training quantiles of r0_1 on the test rows."""
+    q = np.quantile(builder.tab.rows["train"]["r0_sp"][:, 0], QUANTILES)
+    y = builder.tab.rows["test"]["r0_sp"][:, 0]
+    return pinball_rows(np.broadcast_to(q, (len(y), len(q))), y)
+
+
+def train_mean_reverse_loss(builder, truth: np.ndarray) -> np.ndarray:
+    tr = builder.tab.rows["train"]
+    mean = builder.rev_targets(tr["s"], tr["t"], np.ones(len(tr["s"]), np.int64)).mean(0)
+    return mse_rows(np.broadcast_to(mean, truth.shape), truth)
+
+
+def classify_ni(test: dict, delta: float, power_min: float = 0.8) -> dict:
+    """Non-inferiority at margin delta: PASS iff the one-sided 5% lower bound > -delta. A non-pass is
+    INCONCLUSIVE when the test had < power_min power to show non-inferiority at a true skill of 0.
+    delta <= 0 (the baseline does not beat its naive reference) is FAIL: nothing to be non-inferior to."""
+    finite = all(np.isfinite(test[k]) for k in ("point", "lower", "se")) and np.isfinite(delta)
+    if not finite:
+        outcome, power = "INVALID", 0.0
+    else:
+        power = float(normal_cdf(delta / test["se"] - 1.6448536269514722)) if test["se"] > 0 and delta > 0 else 0.0
+        if delta <= 0:
+            outcome = "FAIL"
+        elif test["lower"] > -delta:
+            outcome = "PASS"
+        else:
+            outcome = "INCONCLUSIVE" if power < power_min else "FAIL"
+    return {**test, "delta": float(delta), "power_at_zero": power, "outcome": outcome,
+            "superior_bonus": bool(finite and test["lower"] > 0)}
+
+
+def noninferiority(run_dir, builder, contract: dict, seeds) -> dict:
+    """Both non-inferiority tests, exactly as the decision uses them (fail-fast calls this too)."""
+    ev = contract["evaluation"]
+    days, draws, n = builder.tab.rows["test"]["day"], ev["bootstrap_draws"], len(seeds)
+    clim = climatology_loss(builder)
+    base = forward_loss(run_dir, builder, NI_FORWARD, seeds[0])
+    s_b = float(1.0 - base.sum() / clim.sum())
+    cand = [forward_loss(run_dir, builder, CANDIDATE, s) for s in seeds]
+    fwd = classify_ni(paired_skill(cand, [base] * n, days, draws=draws), NI_FRACTION * s_b, ev["power_min"])
+    fwd.update(baseline=NI_FORWARD, baseline_skill_over_reference=s_b,
+               formula=f"delta = {NI_FRACTION} x S_b, S_b = 1 - sum L_{NI_FORWARD} / sum L_climatology")
+    truth = reverse_truth(builder)
+    mean_loss = train_mean_reverse_loss(builder, truth)
+    rbase = reverse_loss(run_dir, builder, NI_REVERSE, seeds[0], truth)
+    rs_b = float(1.0 - rbase.sum() / mean_loss.sum())
+    rcand = [reverse_loss(run_dir, builder, CANDIDATE, s, truth) for s in seeds]
+    rev = classify_ni(paired_skill(rcand, [rbase] * n, days, draws=draws), NI_FRACTION * rs_b, ev["power_min"])
+    rev.update(baseline=NI_REVERSE, baseline_skill_over_reference=rs_b,
+               formula=f"delta = {NI_FRACTION} x S_b, S_b = 1 - sum L_{NI_REVERSE} / sum L_train_mean")
+    return {"forward": fwd, "reverse": rev}
+
+
+def r2_difference(cand: list[np.ndarray], ctrl: np.ndarray, y: np.ndarray, days: np.ndarray, *,
+                  draws: int = 2000, seed: int = 0) -> dict:
+    """R^2(candidate) - R^2(control) on the same rows; day-block bootstrap with seeds resampled (SSE and SST
+    are day-additive). ``cand`` is a list over seeds of predictions."""
+    _, codes = np.unique(days, return_inverse=True)
+    nd = int(codes.max()) + 1
+    bc = lambda w: np.bincount(codes, weights=w, minlength=nd)
+    cnt, sy, syy = bc(np.ones_like(y, dtype=float)), bc(y), bc(y * y)
+    ec = np.stack([bc((y - p) ** 2) for p in cand])
+    ek = bc((y - ctrl) ** 2)
+    sst = syy.sum() - sy.sum() ** 2 / cnt.sum()
+    per_seed = (ek.sum() - ec.sum(1)) / sst
+    rng = np.random.default_rng(seed)
+    stats = np.empty(draws)
+    for b in range(draws):
+        d = rng.integers(0, nd, nd)
+        k = rng.integers(0, len(cand), len(cand))
+        sst_b = syy[d].sum() - sy[d].sum() ** 2 / cnt[d].sum()
+        stats[b] = np.mean((ek[d].sum() - ec[k][:, d].sum(1)) / sst_b)
+    return {"point": float(per_seed.mean()), "per_seed": per_seed.tolist(),
+            "lower": float(np.quantile(stats, 0.05)), "upper": float(np.quantile(stats, 0.95)),
+            "r2_candidate": float(np.mean([1 - e.sum() / sst for e in ec])), "r2_control": float(1 - ek.sum() / sst),
+            "all_seeds_positive": bool((per_seed > 0).all()), "n_rows": int(len(y)), "n_days": nd}
+
+
+def _ridge_from(z_fit, y_fit, z_test):
+    return ridge_predict(ridge_fit_cv(z_fit, y_fit), z_test)
+
+
+def learned_it(run_dir, builder, contract: dict, seeds, draws: int) -> dict:
+    """The span's OFI and AD recovered from FLOWD's frozen z (forward and reverse view) vs from Zw(t)."""
+    rows, tr = builder.tab.rows["test"], builder.tab.rows["train"]
+    ones = lambda n: np.ones(n, np.int64)
+    targets = {"ofi": lambda r, i: builder.span_ofi(r["s"][i], r["t"][i], ones(len(i))),
+               "ad": lambda r, i: builder.span_ad(r["s"][i], r["t"][i], ones(len(i)))}
+    preds = load_preds(run_dir, CANDIDATE, seeds)
+    test_idx = np.arange(len(rows["s"]))
+    out = {}
+    for view, key in (("zf", "zf"), ("zrev", "zr")):
+        for name, target in targets.items():
+            y = target(rows, test_idx)
+            cand, ctrl = [], None
+            for p in preds:
+                fit_idx = p["fit_index"]
+                y_fit = target(tr, fit_idx)
+                cand.append(_ridge_from(p[f"fit_{key}"], y_fit, p[f"test_{key}"]))
+                if ctrl is None:            # the control uses the same fit rows (the first seed's)
+                    ctrl = _ridge_from(builder.zw(tr["s"][fit_idx], tr["t"][fit_idx]), y_fit,
+                                       builder.zw(rows["s"], rows["t"]))
+            test = r2_difference(cand, ctrl, y, rows["day"], draws=draws)
+            test["outcome"] = "PASS" if test["lower"] > 0 else "FAIL"
+            test["control"] = "ridge from the price-only Mask embedding Zw(t), same fit rows"
+            out[f"{name}_from_{view}"] = test
+    lin = lin_unit(run_dir)
+    y = builder.span_ofi(rows["s"], rows["t"], ones(len(rows["s"])))
+    unscale = lambda pred: builder.rev_unscale(pred.astype(np.float64), 1)[:, 9]
+    test = r2_difference([unscale(p["test_rev"]) for p in preds], unscale(lin["rev_price_test"]), y, rows["day"],
+                         draws=draws)
+    test["outcome"] = "PASS" if test["lower"] > 0 else "FAIL"
+    test["control"] = "REV_PRICE's recovered OFI"
+    out["reverse_head_ofi"] = test
+    return out
+
+
+def _slope(x, y) -> float:
+    x = x - x.mean()
+    return float((x * (y - y.mean())).sum() / max((x * x).sum(), 1e-12))
+
+
+def impact_curve(builder, median_pred: np.ndarray, rule=IMPACT_RULE) -> dict:
+    """Realized and model impact slopes (ticks per unit OFI) within the fit AD quintiles (the 1/depth curve)."""
+    rows, tr = builder.tab.rows["test"], builder.tab.rows["train"]
+    ones = lambda r: np.ones(len(r["s"]), np.int64)
+    cuts = np.quantile(builder.span_ad(tr["s"], tr["t"], ones(tr)), np.arange(1, rule["bins"]) / rule["bins"])
+    ad = builder.span_ad(rows["s"], rows["t"], ones(rows))
+    x = builder.span_ofi(rows["s"], rows["t"], ones(rows))
+    ticks = rows["sigma_sp"][:, 0] / TICK
+    realized, model = rows["r0_sp"][:, 0] * ticks, median_pred * ticks
+    b = np.searchsorted(cuts, ad)
+    bins = []
+    for k in range(rule["bins"]):
+        sel = b == k
+        bins.append({"bin": k, "n": int(sel.sum()), "mean_ad": float(ad[sel].mean()) if sel.any() else None,
+                     "realized_slope": _slope(x[sel], realized[sel]) if sel.sum() > 10 else float("nan"),
+                     "model_slope": _slope(x[sel], model[sel]) if sel.sum() > 10 else float("nan")})
+    rs = np.asarray([r["realized_slope"] for r in bins])
+    ms = np.asarray([r["model_slope"] for r in bins])
+    ok = np.isfinite(rs) & np.isfinite(ms)
+    rho = spearman(rs[ok], ms[ok]) if ok.sum() >= 3 else 0.0
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ratio = np.where(ok, ms / np.where(rs != 0, rs, np.nan), np.nan)
+    log_ratio = np.where(np.isfinite(ratio) & (ratio > 0), np.abs(np.log(np.where(ratio > 0, ratio, 1.0))), np.inf)
+    med = float(np.median(log_ratio))
+    passed = bool(ok.all() and rho >= rule["spearman_min"] and med <= rule["median_abs_log_ratio_max"])
+    return {"bins": bins, "ad_cutpoints_fit": cuts.tolist(), "spearman": float(rho), "median_abs_log_ratio": med,
+            "rule": dict(rule), "outcome": "PASS" if passed else "FAIL"}
+
+
+def _passes(test: dict) -> str:
+    return "PASS" if test["lower"] > 0 and test["all_seeds_positive"] else "FAIL"
 
 
 def readout_losses3(run_dir: Path, arm: str, seeds, builder) -> list[np.ndarray]:
@@ -81,10 +258,6 @@ def readout_losses3(run_dir: Path, arm: str, seeds, builder) -> list[np.ndarray]
     return out
 
 
-def _passes(test: dict) -> str:
-    return "PASS" if test["lower"] > 0 and test["all_seeds_positive"] else "FAIL"
-
-
 def fold_metrics3(run_dir: Path, builder, contract: dict) -> dict:
     ev = contract["evaluation"]
     seeds = list(contract["training"]["seeds"])
@@ -96,17 +269,19 @@ def fold_metrics3(run_dir: Path, builder, contract: dict) -> dict:
     preds = {arm: load_preds(run_dir, arm, seeds_for3(contract, arm)) for arm in NEURAL_ARMS}
     lin = lin_unit(run_dir)
     loss = {arm: replicate([pinball_rows(p["test_q"], y1) for p in v], n) for arm, v in preds.items()}
-    loss["LIN"] = [pinball_rows(lin["test_q"], y1)] * n
-    loss["LIND"] = [pinball_rows(lin["lind_test_q"], y1)] * n
+    for name, prefix in LINEAR_BASELINES.items():
+        if f"{prefix}test_q" in lin:
+            loss[name] = [pinball_rows(lin[f"{prefix}test_q"], y1)] * n
+    clim = climatology_loss(builder)
     truth = reverse_truth(builder)
-    rloss = {arm: replicate([mse_rows(p["test_rev"], truth) for p in preds[arm]], n)
-             for arm in ("FLOWD", "FLOW", "SCALAR", "DEPTH_SHUF", "SHUF")}
+    rloss = {arm: replicate([mse_rows(p["test_rev"], truth) for p in preds[arm]], n) for arm in REV_ARMS}
     rloss["REV_LIN"] = [mse_rows(lin["rev_lin_test"], truth)] * n
     rloss["REV_PRICE"] = [mse_rows(lin["rev_price_test"], truth)] * n
     sesoi, pmin = ev["sesoi"], ev["power_min"]
-    primary_forward = {name: classify(paired_skill(loss[CANDIDATE], loss[name], days, draws=draws), sesoi[name], pmin)
+    sk = lambda a, b: paired_skill(a, b, days, draws=draws)
+    primary_forward = {name: classify(sk(loss[CANDIDATE], loss[name]), sesoi["forward"][name], pmin)
                        for name in FORWARD_PRIMARY}
-    primary_reverse = {name: classify(paired_skill(rloss[CANDIDATE], rloss[name], days, draws=draws), sesoi[name], pmin)
+    primary_reverse = {name: classify(sk(rloss[CANDIDATE], rloss[name]), sesoi["reverse"][name], pmin)
                        for name in REVERSE_PRIMARY}
     slices = {}
     for name, sel in departure_slices(rows, norm).items():
@@ -124,39 +299,42 @@ def fold_metrics3(run_dir: Path, builder, contract: dict) -> dict:
     readout["outcome"] = _passes(readout)
     dz_true = builder.zw(rows["s"], rows["t"]) - builder.zw(rows["s"], rows["t"] - 1)
     dz = {arm: replicate([((p["test_dz"].astype(np.float32) - dz_true) ** 2).sum(1) for p in preds[arm]], n)
-          for arm in ("FLOWD", "FLOW", "GEOM", "PRICE")}
-    loss5 = {arm: replicate([pinball_rows(p["test_q_s5"], y5) for p in preds[arm]], n)
-             for arm in ("FLOWD", "FLOW", "SCALAR")}
+          for arm in ("FLOWD", "FLOW")}
+    loss5 = {arm: replicate([pinball_rows(p["test_q_s5"], y5) for p in preds[arm]], n) for arm in PER_SEED_ARMS}
     loss5["LIN"] = [pinball_rows(lin["test_q_s5"], y5)] * n
-    sk = lambda a, b: paired_skill(a, b, days, draws=draws)
     secondary = {
-        "FLOWD_vs_SHUF": sk(loss["FLOWD"], loss["SHUF"]), "FLOWD_vs_GEOM": sk(loss["FLOWD"], loss["GEOM"]),
-        "FLOWD_vs_PRICE": sk(loss["FLOWD"], loss["PRICE"]), "FLOWD_vs_LIND": sk(loss["FLOWD"], loss["LIND"]),
-        "dz_FLOWD_vs_FLOW": sk(dz["FLOWD"], dz["FLOW"]), "reverse_FLOWD_vs_FLOW": sk(rloss["FLOWD"], rloss["FLOW"]),
-        "span5_FLOWD_vs_LIN": sk(loss5["FLOWD"], loss5["LIN"]), "span5_FLOWD_vs_SCALAR": sk(loss5["FLOWD"], loss5["SCALAR"]),
+        "FLOWD_vs_GEOM": sk(loss["FLOWD"], loss["GEOM"]), "FLOWD_vs_LIND": sk(loss["FLOWD"], loss["LIND"]),
+        "dz_FLOWD_vs_FLOW": sk(dz["FLOWD"], dz["FLOW"]),
+        "span5_FLOWD_vs_LIN": sk(loss5["FLOWD"], loss5["LIN"]),
+        "span5_FLOWD_vs_SCALAR": sk(loss5["FLOWD"], loss5["SCALAR"]),
         "span5_FLOWD_vs_FLOW": sk(loss5["FLOWD"], loss5["FLOW"]),
     }
+    reference = {f"FLOWD_vs_{name}": sk(loss["FLOWD"], loss[name])
+                 for name in ("LIN_OFI", "LIN_OFI_DEPTH", "LIN_OFI_P", "LIN_OFI_DEPTH_P") if name in loss}
+    reference["note"] = ("LIN_OFI and LIN_OFI_DEPTH use the paper's OFI (in-span touch price and queue events): "
+                         "information FLOWD's forward view does not have (the leak rule removed it), so they are a "
+                         "reference ceiling, never in the pass rule")
+    reference["skill_over_climatology"] = {name: float(1 - v[0].sum() / clim.sum()) for name, v in loss.items()}
     col = ev["collapse"]
     collapse = [collapse_check(p["test_zf"], rank_min=col["effective_rank_min"], std_min=col["std_min"],
                                std_frac=col["std_frac"]) for p in preds[CANDIDATE]]
     lin_report = json.loads((Path(run_dir) / "LIN_seed0" / "report.json").read_text())
+    price_median = np.mean([p["test_q"][:, 6] for p in preds["PRICE"]], 0)
     return {
         "contract_version": "v3", "seeds": seeds,
         "n_test_rows": int(len(y1)), "n_test_days": int(len(np.unique(days))),
         "zero_move_share_test": float(np.mean(y1 == 0)),
-        "lin_converged": lin_report.get("converged"), "lin_fits": lin_report.get("fits"),
+        "lin_converged": lin_report.get("converged"),
+        "noninferiority_baseline_converged": lin_report.get("converged_noninferiority_baseline"),
+        "lin_fits": lin_report.get("fits"),
         "positive_control": control, "collapse": collapse,
+        "noninferiority": noninferiority(run_dir, builder, contract, seeds),
         "primary_forward": primary_forward, "primary_reverse": primary_reverse,
-        "departure_slices": slices, "readout_S6": readout, "secondary": secondary,
-        "reported": {
-            "FLOW_vs_LIN": sk(loss["FLOW"], loss["LIN"]), "FLOW_vs_SCALAR": sk(loss["FLOW"], loss["SCALAR"]),
-            "reverse_FLOW_vs_REV_LIN": sk(rloss["FLOW"], rloss["REV_LIN"]),
-            "reverse_FLOWD_vs_DEPTH_SHUF": sk(rloss["FLOWD"], rloss["DEPTH_SHUF"]),
-            "GEOM_vs_PRICE": sk(loss["GEOM"], loss["PRICE"]),
-        },
-        "positive_control_reported_for_controls": {
-            arm: positive_control(np.mean([p["test_q"][:, 6] for p in preds[arm]], 0), rows["A"], rows["V"], norm,
-                                  ev["positive_control_spearman"]) for arm in ("FLOW", "GEOM", "DEPTH_SHUF")},
+        "departure_slices": slices, "readout_S6": readout,
+        "learned_it": learned_it(run_dir, builder, contract, seeds, draws),
+        "impact": impact_curve(builder, median),
+        "impact_control_PRICE": impact_curve(builder, price_median),
+        "secondary": secondary, "reference_ceiling": reference,
         "cross_seed_cka": cross_seed_cka([p["test_zf"] for p in preds[CANDIDATE]]),
         "mean_pinball": {arm: float(np.mean([x.mean() for x in v])) for arm, v in loss.items()},
         "mean_reverse_mse": {arm: float(np.mean([x.mean() for x in v])) for arm, v in rloss.items()},

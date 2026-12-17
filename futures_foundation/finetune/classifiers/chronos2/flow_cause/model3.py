@@ -192,14 +192,15 @@ class ArmModel3(nn.Module):
         q, dz = self.head(batch["z0"], batch["price"], zf)
         return q, dz, zf
 
-    def both(self, batch):
-        """Both views through one encoder call (forward rows then reverse rows): (q, dz, z_f, reverse)."""
+    def both(self, batch, return_zr: bool = False):
+        """Both views through one encoder call (forward rows then reverse rows): (q, dz, z_f, reverse[, z_rev])."""
         n = batch["tok"].shape[0]
         fwd, rev = _views(batch), _views(batch, "_r")
         z = self.encoder(*[None if a is None else torch.cat([a, b], 0) for a, b in zip(fwd, rev)])
         zf, zr = z[:n], z[n:]
         q, dz = self.head(batch["z0"], batch["price"], zf)
-        return q, dz, zf, self.head.reverse(batch["zt"], batch["price"], batch["path"], zr)
+        rev = self.head.reverse(batch["zt"], batch["price"], batch["path"], zr)
+        return (q, dz, zf, rev, zr) if return_zr else (q, dz, zf, rev)
 
 
 def reverse_mse_rows(rev, target):

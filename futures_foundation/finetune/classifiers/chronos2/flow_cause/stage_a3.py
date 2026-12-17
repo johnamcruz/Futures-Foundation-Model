@@ -7,7 +7,7 @@ import numpy as np
 
 from . import dataset3 as ds3
 from . import fail_fast3
-from .evaluate3 import fold_metrics3, forward_loss, reverse_loss
+from .evaluate3 import fold_metrics3, forward_loss, noninferiority, reverse_loss
 from .stats import paired_skill, power_at
 
 ARMS = ds3.ARMS3
@@ -19,9 +19,13 @@ def depth_for(runner, contract) -> dict:
     cached = getattr(runner, "_depth3", None)
     if cached is not None and cached[0] == len(usable):
         return cached[1]
+    from . import ofi as fc_ofi
     cache = runner.ensure_depth(contract)
     runner.log(f"depth: loading {len(usable)} sessions from {cache}")
     depth = ds3.load_depth_arrays(cache, usable)
+    ofi_cache = runner.ensure_ofi(contract)
+    runner.log(f"ofi: loading {len(usable)} sessions from {ofi_cache}")
+    depth.update(fc_ofi.load_ofi(ofi_cache, usable))      # baselines and targets only, never inputs
     runner._depth3 = (len(usable), depth)
     return depth
 
@@ -64,10 +68,34 @@ def fold_builder3(runner, contract: dict, fold_id: str, override: dict | None = 
             "whitening_explained": whitening["explained"], "whitening_sha256": fc_norm.whitening_sha(whitening),
             "train_sessions_sha256": tab.norm.train_sessions_sha256,
             "depth_cache": (runner.done("depth_cache") or {}).get("identity"),
+            "ofi_cache": (runner.done("ofi_cache") or {}).get("identity"),
             "test_first": split.test[0] if split.test else None, "test_last": split.test[-1] if split.test else None,
             "train_first": split.train[0] if split.train else None, "train_last": split.train[-1] if split.train else None,
             "fold_record": record}
     return builder, split, info, tab.norm
+
+
+def baseline_scores(fold_dir, builder) -> dict:
+    """The bar before training: each linear baseline's R^2 (median) and mean pinball on r0_1, and REV_LIN /
+    REV_PRICE R^2 per reverse target, on the (inner-split) test rows. Fitted on training rows only."""
+    from .dataset3 import LINEAR_BASELINES, REV_TARGETS
+    from .evaluate3 import climatology_loss, lin_unit, reverse_truth
+    from .stats import pinball_rows, r2
+    lin = lin_unit(fold_dir)
+    y = builder.tab.rows["test"]["r0_sp"][:, 0]
+    clim = climatology_loss(builder)
+    out = {"climatology_pinball": float(clim.mean())}
+    for name, prefix in LINEAR_BASELINES.items():
+        key = f"{prefix}test_q"
+        if key in lin:
+            loss = pinball_rows(lin[key], y)
+            out[name] = {"r2_median": r2(y, lin[key][:, 6]), "pinball": float(loss.mean()),
+                         "skill_over_climatology": float(1 - loss.sum() / clim.sum())}
+    truth = reverse_truth(builder)
+    for name in ("REV_LIN", "REV_PRICE"):
+        pred = lin[f"{name.lower()}_test"]
+        out[name] = {tgt: r2(truth[:, j], pred[:, j]) for j, tgt in enumerate(REV_TARGETS)}
+    return out
 
 
 class StageA3Hooks:
@@ -95,6 +123,10 @@ class StageA3Hooks:
     @staticmethod
     def reverse_loss(fold_dir, builder, arm, seed):
         return reverse_loss(fold_dir, builder, arm, seed)
+
+    @staticmethod
+    def noninferiority(fold_dir, builder, contract, seeds):
+        return noninferiority(fold_dir, builder, contract, seeds)
 
     @staticmethod
     def candidate_z(fold_dir, arm, seed):
@@ -164,13 +196,19 @@ class StageA3Hooks:
         flowd = forward_loss(fold_dir, builder, "FLOWD", 0)
         for name in ("LIN", "SCALAR", "FLOW"):
             t = paired_skill([flowd], [forward_loss(fold_dir, builder, name, 0)], days, draws=ev["bootstrap_draws"])
-            tests[name] = {"point": t["point"], "se": t["se"], "sesoi": ev["sesoi"][name],
-                           "power": power_at(ev["sesoi"][name], t["se"]), "n_days": t["n_days"]}
+            sesoi = ev["sesoi"]["forward"][name]
+            tests[name] = {"point": t["point"], "se": t["se"], "sesoi": sesoi,
+                           "power": power_at(sesoi, t["se"]), "n_days": t["n_days"]}
         rev = reverse_loss(fold_dir, builder, "FLOWD", 0)
-        t = paired_skill([rev], [reverse_loss(fold_dir, builder, "REV_LIN", 0)], days, draws=ev["bootstrap_draws"])
-        tests["REV_LIN"] = {"point": t["point"], "se": t["se"], "sesoi": ev["sesoi"]["REV_LIN"],
-                            "power": power_at(ev["sesoi"]["REV_LIN"], t["se"]), "n_days": t["n_days"]}
-        return {"tests": tests, "zero_move_share_inner_test": ds3.zero_move_share(rows),
+        t = paired_skill([rev], [reverse_loss(fold_dir, builder, "REV_PRICE", 0)], days, draws=ev["bootstrap_draws"])
+        tests["REV_PRICE"] = {"point": t["point"], "se": t["se"], "sesoi": ev["sesoi"]["reverse"]["REV_PRICE"],
+                              "power": power_at(ev["sesoi"]["reverse"]["REV_PRICE"], t["se"]), "n_days": t["n_days"]}
+        ni = noninferiority(fold_dir, builder, contract, [0])
+        return {"tests": tests, "noninferiority_seed0": {d: {k: v[k] for k in ("point", "lower", "se", "delta",
+                                                                                   "power_at_zero", "outcome")}
+                                                          for d, v in ni.items()},
+                "baselines": baseline_scores(fold_dir, builder),
+                "zero_move_share_inner_test": ds3.zero_move_share(rows),
                 "note": "seed 0 only, span 1; seed variance enters the fold tests, not this estimate"}
 
     @staticmethod
@@ -203,7 +241,9 @@ class StageA3Hooks:
                 "token_types": ["context", "hidden", "aggregate", "masked"],
                 "depth_inputs": {"bins": list(ds3.BIN_CHANNELS), "rel": list(ds3.REL_CHANNELS),
                                  "touch_series": list(ds3.TOUCH_CHANNELS),
-                                 "hidden_minutes_keep": ["flux_rel"] + [f"touch.{n}" for n in ds3.HIDDEN_TOUCH_KEEP],
+                                 "hidden_minutes_keep": list(ds3.HIDDEN_DEPTH_KEPT),
+                                 "hidden_minutes_rule": ds3.GATE_RESULT,
                                  "scale": "log1p / per-channel train std (tables.npz depth_*_scale); observed mask raw"},
                 "z_price_w_anchor": "Zw(t-s) with s the span (1 at inference); the reverse head reads Zw(t)",
-                "reverse_head": {"targets": list(ds3.REV_TARGETS), "standardization": "tables.npz rev_mean/rev_std per span"}}
+                "reverse_head": {"targets": list(ds3.REV_TARGETS), "standardization": "tables.npz rev_mean/rev_std per span"},
+                "ofi": "OFI/AD (ofi.py) are reverse targets and baselines only, never encoder inputs"}

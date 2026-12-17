@@ -1,10 +1,11 @@
 """Contract v3 layer 2 (report only; written after the fold decision; gates nothing; torch-free).
 
-Span 1, FLOWD beside FLOW (and SCALAR, LIN, DEPTH_SHUF, the GEOM floor), day-block bootstrap with seeds
-resampled (``report_learning``):
+Headline: did the model learn the relationship well enough to use it? (the decision's non-inferiority,
+superiority and learned-it numbers restated, the impact slopes by AD quintile with the 1/depth plot, and the
+paper-OFI reference ceiling). Then span 1, FLOWD beside FLOW (and SCALAR, LIN, DEPTH_SHUF, the GEOM floor),
+day-block bootstrap with seeds resampled (``report_learning``):
 
-1. Beyond linear: FLOWD's forward skill over LIN, SCALAR, FLOW, DEPTH_SHUF and LIND (FLOW's over LIN and
-   SCALAR beside it).
+1. Use it: as above.
 2. Absorption vs translation: strong-effort slice (|A| above the fit top decile), how well each arm's
    predicted E|r0| ranks the realized |r0| (Spearman, concordance).
 3. Vacuum: the weak-effort slice (|A| at or below the fit bottom tercile), the same.
@@ -25,7 +26,7 @@ import numpy as np
 
 from .dataset3 import span_flow_scalars
 from .evaluate import load_preds
-from .evaluate3 import FORWARD_PRIMARY, REVERSE_PRIMARY, lin_unit, seeds_for3
+from .evaluate3 import FORWARD_PRIMARY, LEARNED, REVERSE_PRIMARY, lin_unit, seeds_for3
 from .report_learning import (
     DRAWS, expected_abs, input_slices, learning_curves, learning_curves_line, load_histories, slice_discrimination,
 )
@@ -106,12 +107,21 @@ def stage_a3_report(fold_dir: Path, builder, contract: dict, metrics: dict, deci
     preds = {arm: load_preds(fold_dir, arm, seeds_for3(contract, arm)) for arm in ARMS}
     lin = lin_unit(fold_dir)
     l2 = {"version": 3, "stage": "A", "candidate": "FLOWD", "beside": "FLOW", "floor": "GEOM", "span": 1}
-    l2["beyond_linear"] = {name: _keep(metrics["primary_forward"][name]) for name in FORWARD_PRIMARY}
-    l2["beyond_linear"]["LIND"] = _keep(metrics["secondary"]["FLOWD_vs_LIND"])
-    l2["beyond_linear_FLOW"] = {"LIN": _keep(metrics["reported"]["FLOW_vs_LIN"]),
-                                "SCALAR": _keep(metrics["reported"]["FLOW_vs_SCALAR"])}
-    l2["reverse"] = {name: _keep(metrics["primary_reverse"][name]) for name in REVERSE_PRIMARY}
-    l2["reverse"]["FLOW"] = _keep(metrics["secondary"]["reverse_FLOWD_vs_FLOW"])
+    ni = metrics["noninferiority"]
+    l2["use_it"] = {
+        "noninferiority": {d: _keep(ni[d]) | {k: ni[d][k] for k in ("delta", "baseline", "formula",
+                                                                      "baseline_skill_over_reference", "superior_bonus")}
+                           for d in ("forward", "reverse")},
+        "superiority_forward": {name: _keep(metrics["primary_forward"][name]) for name in FORWARD_PRIMARY},
+        "superiority_reverse": {name: _keep(metrics["primary_reverse"][name]) for name in REVERSE_PRIMARY},
+        "learned_it": {name: {k: metrics["learned_it"][name][k] for k in
+                              ("r2_candidate", "r2_control", "point", "lower", "upper", "outcome")} for name in LEARNED},
+        "impact": metrics["impact"], "impact_control_PRICE": metrics["impact_control_PRICE"],
+        "reference_ceiling": metrics["reference_ceiling"],
+        "lind": _keep(metrics["secondary"]["FLOWD_vs_LIND"]),
+    }
+    l2["impact_plot"] = plot_impact(metrics["impact"], metrics["impact_control_PRICE"],
+                                    Path(fold_dir) / "layer2_impact_by_depth.png")
     scores = {arm: [expected_abs(p["test_q"]) for p in v] for arm, v in preds.items()}
     scores["LIN"] = [expected_abs(lin["test_q"])]
     strong, weak = input_slices(rows["A"], builder.tab.norm)
@@ -127,6 +137,22 @@ def stage_a3_report(fold_dir: Path, builder, contract: dict, metrics: dict, deci
     report = {"decision": decision, "layer2": l2}
     (Path(fold_dir) / "report.json").write_text(json.dumps(report, indent=2, default=float))
     return report
+
+
+def plot_impact(impact: dict, control: dict, path: Path) -> str | None:
+    """The 1/depth curve: impact slope (ticks per unit OFI) vs bin mean AD, realized, FLOWD and PRICE."""
+    try:
+        from .report_plot import COLORS, write_line_png
+        x = [b["mean_ad"] for b in impact["bins"]]
+        series = [{"label": name, "x": x, "y": [b[key] for b in src["bins"]], "color": COLORS[k], "width": 3 if k == 0 else 2}
+                  for k, (name, src, key) in enumerate((("realized", impact, "realized_slope"),
+                                                        ("FLOWD", impact, "model_slope"),
+                                                        ("PRICE", control, "model_slope")))]
+        write_line_png(path, [{"title": "IMPACT SLOPE VS MEAN AD (BLUE REALIZED, ORANGE FLOWD, GREEN PRICE)",
+                               "series": series, "hline": 0.0}])
+        return str(path)
+    except Exception:  # noqa: BLE001 - a plot failure never hides the numbers
+        return None
 
 
 def build_report(fold_dir, builder, contract, metrics, decision) -> dict:
@@ -166,17 +192,33 @@ def _rank_lines(block: dict, title: str) -> list[str]:
 
 def layer2_lines3(report: dict) -> list[str]:
     l2 = report.get("layer2") or {}
-    head = ["## Did it learn the relationship? (layer 2, span 1; report only, gates nothing)", ""]
+    head = ["## Did the model learn the relationship well enough to use it? (layer 2, span 1; report only)", ""]
     if "error" in l2 or "candidate" not in l2:
         return head + ["- not available: " + (l2.get("error", "no layer-2 report").strip().splitlines() or [""])[-1], ""]
     lines = head + ["Intervals: point [5%, 95%], day-block bootstrap with seeds resampled; \"shown\" = 5% bound > 0 "
                     "and every seed positive; descriptive, not adjusted for multiplicity.", ""]
-    bl = l2["beyond_linear"]
-    lines.append("1. **Beyond linear** (relative pinball skill on r0_1). FLOWD over " + "; ".join(
-        f"{k} {_iv(v, '{:.2%}')} ({'shown' if _shown(v) else 'not shown'})" for k, v in bl.items() if v)
-        + ". FLOW beside it: " + "; ".join(f"over {k} {_iv(v, '{:.2%}')}" for k, v in l2["beyond_linear_FLOW"].items())
-        + ". Reverse (MSE skill on the span's flow and depth totals): FLOWD over " + "; ".join(
-        f"{k} {_iv(v, '{:.2%}')} ({'shown' if _shown(v) else 'not shown'})" for k, v in l2["reverse"].items() if v) + ".")
+    u = l2["use_it"]
+    for d, t in u["noninferiority"].items():
+        lines.append(f"- Non-inferiority {d} vs {t['baseline']}: skill {_iv(t, '{:.2%}')}, margin -delta "
+                     f"{-t['delta']:.4f} ({t['formula']}; S_b {t['baseline_skill_over_reference']:.4f}): {t['outcome']}"
+                     + (" (and better: bonus)" if t["superior_bonus"] else ""))
+    for d in ("forward", "reverse"):
+        lines.append(f"- Superiority {d}: " + "; ".join(f"over {k} {_iv(v, '{:.2%}')} ({v['outcome']})"
+                                                       for k, v in u[f"superiority_{d}"].items()))
+    lines.append("- Learned it (R^2 FLOWD vs control, difference [5%, 95%]): " + "; ".join(
+        f"{k} {v['r2_candidate']:.3f} vs {v['r2_control']:.3f}, {_iv(v, '{:.3f}')} ({v['outcome']})"
+        for k, v in u["learned_it"].items()))
+    im, ic = u["impact"], u["impact_control_PRICE"]
+    lines.append(f"- Impact by AD quintile (ticks per unit OFI; realized / FLOWD / PRICE): " + "; ".join(
+        f"AD {b['mean_ad']:.0f}: {b['realized_slope']:.4f} / {b['model_slope']:.4f} / {c['model_slope']:.4f}"
+        for b, c in zip(im["bins"], ic["bins"]) if b["mean_ad"] is not None)
+        + f". FLOWD Spearman {im['spearman']:.2f}, median |log ratio| {im['median_abs_log_ratio']:.2f}: {im['outcome']} "
+        f"(PRICE: {ic['spearman']:.2f}, {ic['median_abs_log_ratio']:.2f}). Plot: {l2.get('impact_plot') or 'not written'}.")
+    rc = u["reference_ceiling"]
+    lines.append("- Reference ceiling (" + rc["note"] + "): " + "; ".join(
+        f"{k} {_iv(v, '{:.2%}')}" for k, v in rc.items() if isinstance(v, dict) and "point" in v)
+        + ". LIND (context depth): " + _iv(u["lind"], "{:.2%}") + ".")
+    lines.append("")
     lines.append("2. **Absorption vs translation** (strong effort; predicted E|r0| vs realized |r0|).")
     lines += ["   " + x for x in _rank_lines(l2["absorption_vs_translation"], "strong effort")]
     lines.append("3. **Vacuum** (weak effort).")
@@ -202,8 +244,12 @@ def markdown_fold3(stage: str, fold: str, metrics: dict, decision: dict, report:
     lines += layer2_lines3(report)
     lines += ["## Decision", ""]
     lines += [f"- {r}" for r in decision.get("reasons", [])] or ["- every predeclared test passed"]
+    lines += ["", "## Non-inferiority (FLOWD; lower bound > -delta)", "",
+              "| Direction | Baseline | Point | Lower | -delta | Outcome |", "|---|---|---|---|---|---|"]
+    for d, t in metrics["noninferiority"].items():
+        lines.append(f"| {d} | {t['baseline']} | {t['point']:.4f} | {t['lower']:.4f} | {-t['delta']:.4f} | {t['outcome']} |")
     for direction in ("forward", "reverse"):
-        lines += ["", f"## Primary, {direction} (FLOWD; relative skill, one-sided 5% lower bound)", "",
+        lines += ["", f"## Superiority, {direction} (FLOWD; relative skill, one-sided 5% lower bound)", "",
                   "| Control | Point | Lower | SESOI | Power at SESOI | Seeds | Outcome |", "|---|---|---|---|---|---|---|"]
         for name, t in metrics[f"primary_{direction}"].items():
             lines.append(f"| {name} | {t['point']:.4f} | {t['lower']:.4f} | {t['sesoi']} | {t['power_at_sesoi']:.2f} | "
@@ -229,10 +275,10 @@ def markdown_fold3(stage: str, fold: str, metrics: dict, decision: dict, report:
 
 
 def stage_summary_section3(stage: str, fold_dirs: dict) -> list[str]:
-    lines = ["## Did it learn the relationship? (contract v3, span 1; layer 2, report only)", "",
-             "| Fold | FLOWD over LIN | over SCALAR | over FLOW | over DEPTH_SHUF | reverse over REV_LIN | "
-             "reverse over REV_PRICE | absorption: FLOWD - FLOW Spearman | vacuum: FLOWD - FLOW | "
-             "effect->cause aggression: FLOWD - FLOW | leak R^2 depth / delta |",
+    lines = ["## Did the model learn the relationship well enough to use it? (contract v3, span 1; layer 2)", "",
+             "| Fold | non-inferior fwd | non-inferior rev | over FLOW | over DEPTH_SHUF | over PRICE | "
+             "reverse over REV_PRICE | OFI from z_f vs Zw(t) | impact slopes match | "
+             "effect->cause aggression: FLOWD - FLOW | leak R^2 adjacent depth / delta |",
              "|---|---|---|---|---|---|---|---|---|---|---|"]
     for fold_id, fold_dir in fold_dirs.items():
         path = Path(fold_dir) / "report.json"
@@ -240,13 +286,15 @@ def stage_summary_section3(stage: str, fold_dirs: dict) -> list[str]:
         if not l2 or "candidate" not in l2:
             lines.append(f"| {fold_id} | not available |  |  |  |  |  |  |  |  |  |")
             continue
-        bl, rv = l2["beyond_linear"], l2["reverse"]
-        cell = lambda t: f"{_iv(t, '{:.2%}')} ({'shown' if _shown(t) else 'not shown'})"
+        u = l2["use_it"]
+        sf, sr = u["superiority_forward"], u["superiority_reverse"]
+        cell = lambda t: f"{_iv(t, '{:.2%}')} ({t.get('outcome', '-')})"
         diff = lambda b: _iv(((b.get("FLOWD_minus") or {}).get("FLOW") or {}).get("spearman"), "{:.3f}")
-        lk = l2["leak_diagnostic"]
-        lines.append(f"| {fold_id} | {cell(bl['LIN'])} | {cell(bl['SCALAR'])} | {cell(bl['FLOW'])} | "
-                     f"{cell(bl['DEPTH_SHUF'])} | {cell(rv['REV_LIN'])} | {cell(rv['REV_PRICE'])} | "
-                     f"{diff(l2['absorption_vs_translation'])} | {diff(l2['vacuum'])} | "
+        lk, lo, im = l2["leak_diagnostic"], u["learned_it"]["ofi_from_zf"], u["impact"]
+        lines.append(f"| {fold_id} | {cell(u['noninferiority']['forward'])} | {cell(u['noninferiority']['reverse'])} | "
+                     f"{cell(sf['FLOW'])} | {cell(sf['DEPTH_SHUF'])} | {cell(sf['PRICE'])} | {cell(sr['REV_PRICE'])} | "
+                     f"{lo['r2_candidate']:.3f} vs {lo['r2_control']:.3f} ({lo['outcome']}) | "
+                     f"{im['spearman']:.2f}, {im['median_abs_log_ratio']:.2f} ({im['outcome']}) | "
                      f"{diff(l2['effect_to_cause']['aggression'])} | "
                      f"{lk['adjacent_depth_alone']:.4f} / {lk['hidden_delta_alone']:.4f} |")
     return lines + [""]

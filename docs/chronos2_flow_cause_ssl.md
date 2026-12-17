@@ -332,15 +332,16 @@ passed; the final all-data run follows a passed fold 3 and has no evaluation of 
 
 ## v3 (Stage A, depth, 1 minute, both directions)
 
-Contract `configs/flow_cause/chronos2_flow_cause_stage_a_v3.json` (frozen). It answers the owner's two
-questions at one minute. First, do order flow and order-book depth explain price beyond LIN, FLOW (flow
-without depth), SCALAR and DEPTH_SHUF? Second, does price recover the flow and depth behind it? Stage
+Contract `configs/flow_cause/chronos2_flow_cause_stage_a_v3.json` (frozen). Headline: did the model learn the relationship well enough to use it? Forward: order flow and
+order-book depth -> price at one minute, including OFI and depth-scaled impact. Reverse: price -> the
+flow, depth and OFI behind it. Beating the paper's linear OFI model is not required. Stage
 A v2 and stage C v2 are unchanged and stay the default (`tests/test_chronos2_flow_cause_v2_golden.py`
 freezes the v2 batches). Stage C v3 is deferred. Code lives in new modules: `flow_cause/dataset3.py`,
 `model3.py`, `train3.py`, `evaluate3.py`, `decision3.py`, `fail_fast3.py`, `stage_a3.py` and
 `report3.py`. Shared code gained only additive hooks: `train.py` (`family.train_batch`,
 `family.predict_and_save`), the orchestrator (`hooks.fail_fast`, `hooks.extra_run_seconds`,
-`hooks.encoder_factory`/`export_config`, read-only cache reuse, `ensure_depth`, the contract version)
+`hooks.encoder_factory`/`export_config`, read-only cache reuse, `ensure_depth`, `ensure_ofi`, the
+contract version)
 and `artifact.export_checkpoint(config_extra=...)`.
 
 ### Rows and spans
@@ -435,10 +436,11 @@ and `artifact.export_checkpoint(config_extra=...)`.
   token, and types those tokens "masked". Both views go through the same encoder in one call.
 - The reverse head reads [Zw(t), price inputs, the span price path ((o, h, l, c - anchor close) /
   sigma per span minute, padded to 5 with a flag), z_rev]. Volume is never a reverse input.
-- Nine targets: log1p of the span's buy volume, sell volume and trades; log1p of the span's flux_rel
-  totals for bid add/rem and ask add/rem; and the signed depth change per side (book_rel_end sum at
-  t-1 minus at t-s-1). They are standardized per span with fold-train statistics, and the loss is
-  per-row MSE.
+- Ten targets: log1p of the span's buy volume, sell volume and trades; log1p of the span's flux_rel
+  totals for bid add/rem and ask add/rem; the signed depth change per side (book_rel_end sum at t-1
+  minus at t-s-1); and the span's OFI (`ofi.py`). They are standardized per span with fold-train
+  statistics, and the loss is per-row MSE. The span's depth stays a target: recovering what happened in
+  the book from the price is the point.
 - Total loss = forward (pinball + 0.5 dZ + VICReg) + 1.0 x reverse. Selection uses the same total at
   span 1.
 - Closed-form baselines, fitted in the deterministic LIN unit on training rows:
@@ -446,74 +448,122 @@ and `artifact.export_checkpoint(config_extra=...)`.
     trades and flux_rel totals;
   - REV_PRICE: ridge on [Zw(t), Zw(t-s)].
 
-  The same unit also fits LIN and LIND (pinball, spans 1 and 5; LIND adds the last context minute's depth, its book inside the ~10-level view).
+  The same unit also fits the forward linear baselines (pinball, spans 1 and 5): LIN, LIND (LIN plus
+  the last context minute's depth, its book inside the ~10-level view) and the OFI baselines below.
 - Disclosure: Zw(t) embeds OHLCV bars that include the hidden span's volume bar. Read reverse FLOWD
   over REV_PRICE, which shares that input, beside reverse FLOWD over REV_LIN.
 
-### Arms, fail-fast order, pass rule
+### OFI and AD (baselines and targets, never inputs)
+
+`flow_cause/ofi.py` implements Cont, Kukanov & Stoikov (2014, arXiv 1011.6402) on the L1 quote stream the depth
+replay reads (the store day file's L1 row group; quotes forward-filled as best bid/ask price and size; trades
+dropped):
+
+e_n = 1{Pb_n >= Pb_{n-1}} qb_n - 1{Pb_n <= Pb_{n-1}} qb_{n-1} - 1{Pa_n <= Pa_{n-1}} qa_n + 1{Pa_n >= Pa_{n-1}} qa_{n-1}
+
+OFI per minute is the sum of e_n over events with t_m <= ts < t_m + 60 s. AD per minute is the time-weighted
+mean of (qb + qa) / 2, sampled each second at t_m + k + 0.5 s. `tests/test_chronos2_flow_cause_ofi.py` checks
+each indicator case by hand (improvement, retreat, unchanged price with a size change), a brute-force
+event-by-event reference, window alignment and no lookahead. The per-day cache is keyed by its own identity
+(version, store manifest, ofi/depth_book/store/features code, days) and reused like the others (`ensure_ofi`).
+Rows need AD > 0 over the span's minutes.
+
+- **Information parity (owner, 2026-12-16).** The paper's OFI moves with the in-span touch price and queue
+  events, the hidden-move information the leak rule removed from FLOWD's forward view. A baseline that uses it
+  would rig non-inferiority against the model. So:
+  - LIN_OFI_P and LIN_OFI_DEPTH_P (the pass-rule baselines) use only what the forward view has. They add to
+    LIN's inputs:
+    - qofi_P, the touch queue change from the tokens' end-of-minute L1 touch sizes (sizes only, no price);
+    - delta / AD_P, delta x |delta| / AD_P and qofi_P / AD_P, with delta the span's trade-signed flow and
+      AD_P the span-start depth (the last context minute's time-weighted touch sizes, a token channel).
+
+    `test_parity_baselines_read_only_what_the_forward_view_gives_flowd` pins this: changing the OFI cache, the
+    hidden minutes' depth or the span's bars leaves their inputs unchanged.
+  - LIN_OFI and LIN_OFI_DEPTH (the paper's span OFI, and OFI/AD and OFI x |OFI|/AD) are a reference ceiling,
+    reported only.
+- **Reverse:** the span OFI is the 10th reverse target, and REV_LIN recovers it from price.
+
+### Arms, fail-fast order, pass rule: did the model learn it well enough to use it?
+
+The owner's goal: the model learns flow -> price, including OFI and depth-scaled impact, usably from the
+checkpoint. Beating the paper's linear model is not required.
 
 - **Arms:**
-  - LIN, with LIND, REV_LIN and REV_PRICE in one deterministic unit;
+  - the deterministic LIN unit, first in every fold: LIN, LIND, LIN_OFI, LIN_OFI_DEPTH, LIN_OFI_P,
+    LIN_OFI_DEPTH_P (spans 1 and 5), REV_LIN and REV_PRICE;
   - FLOWD (the candidate), FLOW and SCALAR on seeds 0, 1 and 2;
   - DEPTH_SHUF, SHUF, GEOM and PRICE on seed 0, paired with every FLOWD seed.
-- **Fail-fast order (dev folds 0-2; `fail_fast3.py`):** LIN -> FLOWD s0 -> FLOW s0 -> SCALAR s0 ->
+- **Fold pass at span 1 (`decision3.py`, `evaluate3.py`; fail closed).**
+  - STOP if any of these hold:
+    - the positive control fails;
+    - any FLOWD z collapses;
+    - a `FLOWD_seed<k>` report is missing or its `representation_not_improved` is not exactly False;
+    - LIN or LIN_OFI_DEPTH_P did not converge (the flags must be exactly True);
+    - any required metric or key is missing.
+  - PASS needs all of:
+    - **Non-inferiority.** Forward: the lower bound of FLOWD's skill over LIN_OFI_DEPTH_P is > -delta, with
+      delta = 0.02 x S_b and S_b = 1 - sum L_baseline / sum L_climatology (pinball; climatology = the
+      unconditional training quantiles of r0_1) on the same test rows. Reverse: the same over REV_LIN, with
+      S_b against the training-mean predictor (MSE). delta <= 0 is FAIL. Beating the baseline is a reported
+      bonus. Metrics record the formula, S_b and delta.
+    - **Superiority** (one-sided 5% lower bound > 0 and every FLOWD seed positive). Forward over LIN, FLOW,
+      DEPTH_SHUF, SCALAR, PRICE and SHUF. Reverse over REV_PRICE, FLOW, DEPTH_SHUF, SHUF and SCALAR. Forward
+      SESOIs (for power and reporting): LIN 0.02, FLOW 0.005, DEPTH_SHUF 0.005, SCALAR 0.01, PRICE 0.05,
+      SHUF 0.02. Reverse SESOIs: REV_PRICE 0.02, FLOW 0.005, DEPTH_SHUF 0.005, SHUF 0.02, SCALAR 0.01.
+    - **Learned it.** On test rows, with ridges fit on the run's fit rows only:
+      - the span OFI and the span AD from FLOWD's frozen z_f, and again from its reverse-view z_rev, each
+        beat the same ridge from the price-only Mask embedding Zw(t) (same 128 dimensions, same fit rows).
+        The gate is the R^2 difference: day-block bootstrap with seeds resampled, lower bound > 0;
+      - the reverse head's recovered OFI beats REV_PRICE's;
+      - the impact slope matches. Within the fit AD quintiles, the slope of FLOWD's predicted median move (in
+        ticks) on OFI tracks the realized slope: Spearman over the 5 bins >= 0.8, and median
+        |log(model / realized)| <= log 2. These thresholds were pre-registered before any real data. The PRICE
+        arm is reported as a control, and the layer-2 plot `layer2_impact_by_depth.png` shows the 1/depth
+        curve.
+    - the departure slices (FLOWD over FLOW), the S6 readout (FLOWD z over FLOW z).
+  - INCONCLUSIVE when every failing item is an underpowered primary (superiority below 0.8 power at its
+    SESOI; non-inferiority below 0.8 power at a true skill of 0) and nothing else failed. Otherwise FAIL.
+  - Holm secondaries (reported): FLOWD vs GEOM and LIND; dZ FLOWD vs FLOW; span-5 FLOWD vs LIN, SCALAR, FLOW.
+- **Fail-fast order (dev folds 0-2; `fail_fast3.py`):** the LIN unit -> FLOWD s0 -> FLOW s0 -> SCALAR s0 ->
   DEPTH_SHUF, SHUF, GEOM, PRICE -> FLOWD, FLOW, SCALAR on seeds 1-2.
 - **Fail-fast stops.** Each one implies the fold cannot pass; `test_fail_fast_never_stops_a_passable_fold`
-  checks this. A NaN fails closed.
-  - Before training: a departure slice with n < 100.
-  - After FLOWD sk: forward skill over LIN below 0; z collapse; reverse skill over REV_LIN or
-    REV_PRICE below 0.
-  - After FLOW sk: FLOWD sk below FLOW sk, overall or in a departure slice.
-  - After SCALAR sk: FLOWD sk below SCALAR sk.
-  - After DEPTH_SHUF: FLOWD s0 below DEPTH_SHUF.
+  checks this.
+  - After FLOWD sk: forward over LIN below 0; reverse over REV_PRICE below 0; z collapse.
+  - After the last FLOWD seed: the fold's own non-inferiority tests (same rows, seeds, draws and bootstrap
+    seed as the decision) are not PASS.
+  - After FLOW / SCALAR sk: FLOWD sk below it, forward or reverse. After FLOW, also a departure slice below.
+  - After DEPTH_SHUF and SHUF (forward and reverse) and PRICE (forward): FLOWD s0 below it.
+  - Before training: a slice with n < 100.
 
   The v2 early stops also apply: LIN not converged, and a FLOWD readout that did not improve.
-- **Fold pass at span 1 (`decision3.py`, fail closed).**
-  - STOP if any of these hold:
-    - the positive control fails (FLOWD's median is monotone in signed-aggression deciles within
-      volume terciles, Spearman >= 0.9);
-    - any FLOWD z collapses;
-    - any `FLOWD_seed<k>` report is missing, or its `representation_not_improved` is not exactly
-      False;
-    - `lin_converged` is not exactly True;
-    - any required metric or key is missing.
-  - PASS needs a one-sided 5% lower bound > 0 with every FLOWD seed positive, for each of:
-    - forward FLOWD over LIN (SESOI 0.02), SCALAR (0.01), FLOW (0.005) and DEPTH_SHUF (0.005);
-    - both departure slices (strong effort |A_1| top decile, weak effort bottom tercile), FLOWD over
-      FLOW;
-    - S6 readout of r0_1 from frozen z, FLOWD z over FLOW z;
-    - reverse FLOWD over REV_LIN (0.02) and REV_PRICE (0.02).
-  - INCONCLUSIVE if every failing primary lacks power (< 0.8 at its SESOI) and nothing else failed.
-    Otherwise FAIL.
-  - The Holm secondaries are reported and gate nothing: FLOWD vs SHUF, GEOM, PRICE and LIND; dZ
-    FLOWD vs FLOW; reverse FLOWD vs FLOW; span-5 FLOWD vs LIN, SCALAR and FLOW. LIND is reported
-    rather than gated because a linear depth gain is still depth content.
-- **Stage:** PASS only if folds 0, 1 and 2 all pass. Folds run in order and stop at the first
-  non-PASS.
-- **Layer 2** (`report3.py`; report only, at the top of each fold's REPORT.md and of SUMMARY.md;
-  span 1; FLOWD beside FLOW):
-  1. beyond linear;
+- **Stage:** PASS only if folds 0, 1 and 2 all pass.
+- **Smoke:** from the inner split of fold-0 fit data, the smoke records the bar before training: every
+  linear baseline's R^2 (median) and pinball at span 1, REV_LIN and REV_PRICE R^2 per reverse target, seed-0
+  power, and the seed-0 non-inferiority tests.
+- **Layer 2** (`report3.py`; report only; at the top of each fold's REPORT.md and of SUMMARY.md):
+  1. use it: the numbers above, the impact plot, and the paper-OFI reference ceiling;
   2. absorption vs translation;
   3. vacuum;
-  4. effect -> cause on big moves (recovered vs actual aggression, volume and depth change, and the
-     vacuum vs translation AUC) for FLOWD, FLOW, REV_LIN and REV_PRICE;
-  5. a leak diagnostic: no hidden-minute depth is an input, so it reports the ridge R^2 of r0_1
-     from the depth nearest the span (minute t-2) beside the hidden delta's;
+  4. effect -> cause on big moves;
+  5. a leak diagnostic: no hidden-minute depth is an input, so it reports the R^2 of r0_1 from the depth
+     nearest the span (minute t-2) beside the hidden delta's;
   6. learning curves.
 
 ### Running v3
 
 The smoke for v3 measures the step time with both views. Its per-run hours include the end-of-run
 passes: validation, and the test rows at spans 1 and 5 with both views. It freezes the budget, adding
-the span weights. It records power at span 1 (forward FLOWD vs LIN, SCALAR and FLOW; reverse vs
-REV_LIN) and the zero-move share.
+the span weights. In `power_A` it records the baseline bar (every linear baseline's R^2 and pinball at
+span 1; REV_LIN and REV_PRICE R^2 per target), seed-0 power (forward FLOWD vs LIN, SCALAR and FLOW;
+reverse vs REV_PRICE), the seed-0 non-inferiority tests, and the zero-move share.
 
 Caches are reused read-only with `--reuse-cache-dir <root>` (repeatable). A root is a
-`.../chronos2_flow_cause/cache` directory holding `features/`, `price/` or `depth/<identity>`. A
+`.../chronos2_flow_cause/cache` directory holding `features/`, `price/`, `depth/` or `ofi/<identity>`. A
 cache is used only when its identity matches and its completion marker exists (`metas.json`, or
 `complete.json` for price), and nothing is ever written there. A root that holds the identity without
 the marker is refused, because a build may still be running. Without a match, the cache is built
-under `--work-dir`; the depth cache is built with `--workers` processes.
+under `--work-dir`; the depth and OFI caches are built with `--workers` processes. The OFI cache for
+all 1169 days is already built in the depth worktree's cache root (`cache/ofi/<identity>`).
 
 `--contract-version v3` is accepted only with `run --stage A`. `run-all`, `fold3`, `final` and stage C
 refuse it, and a v3 run id refuses a v2 contract on resume (contract sha).
@@ -531,13 +581,62 @@ ARGS=(--data-dir "/Volumes/CRUZ SSD/Futures-Foundation-Model/data"
 RUN=<new run id>
 "$PY" -I scripts/chronos/chronos2_ssl_flow_cause.py run --stage A --smoke-only --run-id $RUN "${ARGS[@]}"
 # read state.json smoke_A (seconds_per_step with both views, end_of_run_seconds, zero_move_share_train,
-# span_weights) and power_A, then (same run id resumes past the smoke):
+# span_weights) and power_A (baselines: the bar before training; noninferiority_seed0), then
+# (same run id resumes past the smoke):
 nohup "$PY" -I scripts/chronos/chronos2_ssl_flow_cause.py run --stage A --run-id $RUN "${ARGS[@]}" \
   > "/Volumes/CRUZ SSD/ffm-orderflow-depth/temp/chronos2_flow_cause_v3/$RUN.out" 2>&1 &
 ```
 
 The work dir is new. The v2 feature and price caches and the depth cache are only read from the two
-reuse roots, and runs and anything built are written under the work dir. The depth cache must be
-complete (its `metas.json` written) before the first v3 command.
+reuse roots, and runs and anything built are written under the work dir. The depth and OFI caches must be
+complete (their `metas.json` written) before the first v3 command.
 
 ## Order-book reconstruction (v3)
+
+Code: `flow_cause/depth_book.py` (book), `flow_cause/depth_features.py` (per-minute arrays and cache),
+positive control `scripts/chronos/chronos2_flow_cause_depth_check.py` (reference output
+`configs/flow_cause/depth_check_reference.json`).
+
+Source semantics, established from the data (not assumed):
+
+- `l2` never carries the touch. Its `depth` d is the rank of the price behind the L1 touch: depth 1 is
+  the first level behind the best bid/ask (in RTH, 97-99% of depth-d events sit d ticks behind the L1
+  touch). The full book is the L1 touch plus the L2 levels behind it. The literal check "reconstructed
+  best bid/ask == L1 quote" is therefore impossible by construction, and positional (MBP-style)
+  replays fail (27% price match, ordering violations in most states).
+- L2 is keyed by price: `add` and `update` upsert the size at a price, `remove` deletes it. `depth` is
+  only the rank at that moment and is not re-announced when the touch moves.
+- When the touch improves, the old touch level moves behind it (seeded with its last L1 size until an
+  L2 upsert arrives); when the touch retreats onto a price, that price migrates from L2 to the touch,
+  and L2 entries at or through the touch are stale and dropped.
+- The view is about ten levels: adds/removes of new prices at depth >= 9 are visibility edges, not
+  liquidity. Bins beyond the tenth level are unobserved (an observed mask is cached), not zero.
+- L1 and L2 timestamps are synchronised to well under a millisecond (shifting either stream by 0.1 ms
+  lowers every consistency score).
+
+Positive control (RTH 09:30-16:00 ET, replay from 00:00 ET), raw and "quiet" (no touch change, resp. no
+L2 event at that price, within +-tau):
+
+| day | rank check raw (n) | rank, quiet 20 ms | handoff raw (n) | handoff, quiet 20 / 200 ms |
+|---|---|---|---|---|
+| 2021-03-11 | 99.99% (1.17M) | 100.00% | 96.0% (161k) | 97.7% / 98.9% |
+| 2022-01-18 | 99.94% (4.06M) | 100.00% | 98.0% (937k) | 98.9% / 98.7% |
+| 2022-06-07 | 99.30% (2.63M) | 100.00% | 97.4% (673k) | 99.1% / 99.3% |
+| 2023-11-13 | 99.97% (2.08M) | 100.00% | 97.5% (369k) | 98.8% / 98.9% |
+| 2025-09-09 | 99.95% (2.66M) | 100.00% | 98.0% (554k) | 99.0% / 99.0% |
+
+- Rank check: every L2 `update` behind the touch names a depth; it must equal the price's rank among
+  the reconstructed live levels behind the touch.
+- Handoff check: when the touch retreats onto a price, the new L1 size must equal the reconstructed L2
+  size there just before (the only place where L1 and L2 describe the same level).
+- Reading: the semantics are right (rank 100% when quiet); the residual (about 1% of handoffs even when
+  quiet, 2-4% raw) is the two streams' asynchrony at the instant a level changes hands, and it does
+  not block. The touch itself is always the L1 quote, so the touch sizes match L1 by construction.
+
+Depth cache: 1169 days (2021-05-03..2025-11-30, the store's flow days), 513 MB on the SSD
+(`<work>/cache/depth/<identity>`), built in 2.9 h with 7 workers (about 26 s per day per worker; the
+replay is pure Python). Per day: `book_end [480,2,67]`, `obs_end [480,2,67]`, `book_rel_end [480,2,16]`,
+`touch_off_end [480,2]`, `flux [480,4,67]`, `flux_rel [480,4,16]`, `touch [480,12,10]` (5-second steps),
+`valid [480]`, `agg_sp [386,4,4]`, `agg_ladder_sp [386,4,3,67]` (spans 1, 2, 3, 5; span 5 equals the v2
+cache). Every snapshot is the state after events with `ts <` its time; minute m holds events in
+`[t_m, t_m + 60 s)`.

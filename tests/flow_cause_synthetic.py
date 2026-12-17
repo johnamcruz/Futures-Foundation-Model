@@ -129,6 +129,10 @@ def make_depth(corpus: ds.Corpus, seed: int = 5) -> dict:
     agg[:, :, k5] = corpus.agg
     lad[:, :, k5] = corpus.agg_ladder
     depth["agg_sp"], depth["agg_ladder_sp"] = agg, lad
+    # OFI and AD (ofi.py's per-minute arrays): OFI tracks the signed aggression, plus noise
+    a = corpus.scal[..., fx.SC["bv"]] - corpus.scal[..., fx.SC["sv"]]
+    depth["ofi"] = 0.8 * a + rng.normal(0, 40, (n, m))
+    depth["ad"] = rng.gamma(4.0, 5.0, (n, m)) + 1.0
     return depth
 
 

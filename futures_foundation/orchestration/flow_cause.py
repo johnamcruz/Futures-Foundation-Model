@@ -315,6 +315,27 @@ class Runner:
         self.mark(unit, {"identity": ident, "dir": str(out), "days": len(days)})
         return Path(out)
 
+    def ensure_ofi(self, contract: dict) -> Path:
+        """The OFI/AD cache of the candidate days (contract v3 baselines and targets): reused read-only from a
+        reuse root, else built under the work dir (``ofi.ensure_ofi_cache``, ``--workers``)."""
+        from futures_foundation.finetune.classifiers.chronos2.flow_cause import ofi as fc_ofi
+        unit = "ofi_cache"
+        if self.done(unit):
+            return Path(self.done(unit)["dir"])
+        days, _ = self.candidate_days(contract)
+        store = fc_store.StoreIndex.open(self.paths.store_root)
+        ident = fc_ofi.ofi_identity(store_manifest_sha=store.manifest_sha256,
+                                    code_sha=fx.code_identity(fc_ofi.code_paths()), days=list(days))
+        out = self.reuse("ofi", ident, "metas.json")
+        if out is None:
+            out = fc_ofi.ensure_ofi_cache(self.paths.work_dir, self.paths.store_root, self.paths.parquet_root,
+                                          list(days), workers=self.workers, log=self.log)
+        missing = [d for d in self.sessions(contract)["usable"] if not (Path(out) / f"{d}.npz").is_file()]
+        if missing:
+            raise GateStop("STOP", [f"ofi cache {out} misses {len(missing)} usable sessions (e.g. {missing[:3]})"])
+        self.mark(unit, {"identity": ident, "dir": str(out), "days": len(days)})
+        return Path(out)
+
     # ------------------------------------------------------------ fold tables
     def fold_builder(self, contract: dict, fold_id: str, fold_override: dict | None = None):
         corpus = self.corpus

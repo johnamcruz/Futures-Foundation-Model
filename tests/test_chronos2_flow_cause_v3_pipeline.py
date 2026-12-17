@@ -74,15 +74,18 @@ def test_runs_write_both_directions_and_both_spans(fold):
     assert {a for a, _ in runs} == {"LIN", "FLOWD", "FLOW", "SCALAR", "DEPTH_SHUF", "SHUF", "GEOM", "PRICE"}
     n = len(b.tab.rows["test"]["s"])
     with np.load(out / "FLOWD_seed0" / "pred.npz") as p:
-        assert {"test_q", "test_q_s5", "test_rev", "test_rev_s5", "test_zf", "test_dz", "fit_zf", "fit_index"} <= set(p.files)
-        assert p["test_q"].shape == (n, 13) and p["test_rev"].shape == (n, 9)
+        assert {"test_q", "test_q_s5", "test_rev", "test_rev_s5", "test_zf", "test_zr", "test_dz", "fit_zf", "fit_zr",
+                "fit_index"} <= set(p.files)
+        assert p["test_q"].shape == (n, 13) and p["test_rev"].shape == (n, 10)
     with np.load(out / "GEOM_seed0" / "pred.npz") as p:
         assert "test_rev" not in p.files and "test_q_s5" in p.files
     with np.load(out / "LIN_seed0" / "pred.npz") as p:
         assert {"test_q", "test_q_s5", "lind_test_q", "lind_test_q_s5", "rev_lin_test", "rev_price_test",
-                "rev_lin_test_s5", "rev_price_test_s5"} <= set(p.files)
+                "rev_lin_test_s5", "rev_price_test_s5", "lin_ofi_test_q", "lin_ofi_depth_test_q",
+                "lin_ofi_p_test_q", "lin_ofi_depth_p_test_q", "lin_ofi_depth_p_test_q_s5"} <= set(p.files)
     rep = json.loads((out / "LIN_seed0" / "report.json").read_text())
-    assert isinstance(rep["converged"], bool) and {"LIN_s1", "LIND_s5", "REV_LIN_s1", "REV_PRICE_s5"} <= set(rep["fits"])
+    assert isinstance(rep["converged"], bool) and isinstance(rep["converged_noninferiority_baseline"], bool)
+    assert {"LIN_s1", "LIND_s5", "LIN_OFI_DEPTH_P_s1", "LIN_OFI_s5", "REV_LIN_s1", "REV_PRICE_s5"} <= set(rep["fits"])
     history = json.loads((out / "FLOWD_seed0" / "history.json").read_text())["history"]
     assert "reverse" in history[0]["train"]
 
@@ -113,14 +116,19 @@ def test_metrics_decision_report_summary(fold, tmp_path):
     assert result["outcome"] in {"PASS", "FAIL", "INCONCLUSIVE", "STOP"}
     assert set(metrics["primary_forward"]) == set(evaluate3.FORWARD_PRIMARY)
     assert set(metrics["primary_reverse"]) == set(evaluate3.REVERSE_PRIMARY)
+    assert set(metrics["learned_it"]) == set(evaluate3.LEARNED) and len(metrics["impact"]["bins"]) == 5
+    ni = metrics["noninferiority"]["forward"]
+    assert ni["baseline"] == "LIN_OFI_DEPTH_P" and np.isclose(ni["delta"], 0.02 * ni["baseline_skill_over_reference"])
     assert 0 <= metrics["zero_move_share_test"] <= 1
     rep = report3.stage_a3_report(out, b, contract, metrics, result)
     l2 = rep["layer2"]
-    assert {"beyond_linear", "absorption_vs_translation", "vacuum", "effect_to_cause", "leak_diagnostic",
+    assert {"use_it", "absorption_vs_translation", "vacuum", "effect_to_cause", "leak_diagnostic",
             "learning_curves"} <= set(l2)
+    assert l2["impact_plot"] and Path(l2["impact_plot"]).is_file()
     assert {"FLOWD", "FLOW", "REV_LIN", "REV_PRICE"} <= set(l2["effect_to_cause"]["aggression"].get("arms", {}))
     md = report3.markdown_fold3("A", "t", metrics, result, rep)
-    assert md.splitlines()[2].startswith("## Did it learn the relationship?") and "Leak diagnostic" in md
+    assert md.splitlines()[2].startswith("## Did the model learn the relationship well enough to use it?")
+    assert "Leak diagnostic" in md and "Non-inferiority" in md
     assert "not available" not in md.split("## Decision")[0]
     summary = report3.stage_summary_section3("A", {"0": out})
     assert "| 0 |" in summary[4] and "not available" not in summary[4]
@@ -128,6 +136,7 @@ def test_metrics_decision_report_summary(fold, tmp_path):
     (tmp_path / "fold_0").mkdir()
     (tmp_path / "fold_0" / "report.json").write_text((out / "report.json").read_text())
     assert "contract v3" in _layer2_summary(tmp_path, "A", {"folds": {"0": {}}})[0]
+    assert "not available" not in "\n".join(_layer2_summary(tmp_path, "A", {"folds": {"0": {}}}))
 
 
 def test_checkpoint_export_carries_the_depth_encoder(fold, tmp_path):
@@ -143,7 +152,7 @@ def test_checkpoint_export_carries_the_depth_encoder(fold, tmp_path):
         encoder_factory=lambda: FlowEncoder3(factory(), use_depth=True), normalizer=b.tab.norm, tables=tables,
         incumbent=ROOT / "checkpoints/chronos2_mask_full", report_fields={}, config_extra=StageA3Hooks.export_config(contract))
     config = json.loads((tmp_path / "ckpt" / "v3_s0" / "flow" / "flow_config.json").read_text())
-    assert config["v3"]["contract_version"] == "v3" and "flux_rel" in config["v3"]["depth_inputs"]["hidden_minutes_keep"]
+    assert config["v3"]["contract_version"] == "v3" and config["v3"]["depth_inputs"]["hidden_minutes_keep"] == []
     from safetensors.numpy import load_file
     modules = load_file(str(tmp_path / "ckpt" / "v3_s0" / "flow" / "modules.safetensors"))
     heads = load_file(str(tmp_path / "ckpt" / "v3_s0" / "flow" / "heads.safetensors"))

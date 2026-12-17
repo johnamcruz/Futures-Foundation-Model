@@ -7,11 +7,13 @@ Every stop implies the fold cannot PASS under :mod:`.decision3` (which pairs FLO
 SCALAR seed k and with every single-seed control and baseline), so fail-fast never turns a fail into a pass:
 
 - before training: a departure slice (span-1 inputs) with n < ``min_slice_n`` is INSUFFICIENT, not PASS;
-- after FLOWD seed k: its forward skill over LIN has point < 0, or its z collapsed, or its reverse skill over
-  REV_LIN or over REV_PRICE has point < 0 (``per_seed[k]`` of those primaries: every-seed-positive fails);
-- after FLOW seed k: FLOWD k over FLOW k has point < 0, or so has a departure slice with n >= min_slice_n;
-- after SCALAR seed k: FLOWD k over SCALAR k has point < 0;
-- after DEPTH_SHUF (seed 0): FLOWD seed 0 over DEPTH_SHUF has point < 0.
+- after FLOWD seed k: its forward skill over LIN or reverse skill over REV_PRICE has point < 0
+  (``per_seed[k]`` of a superiority primary: every-seed-positive fails), or its z collapsed; after the last
+  FLOWD seed, the fold's own non-inferiority tests (forward vs LIN_OFI_DEPTH_P, reverse vs REV_LIN; same rows,
+  seeds, draws and bootstrap seed as the decision) are not PASS;
+- after FLOW / SCALAR seed k: FLOWD k over it (forward or reverse) has point < 0; after FLOW also a departure
+  slice with n >= min_slice_n;
+- after DEPTH_SHUF, SHUF (forward and reverse) and PRICE (forward), seed 0: FLOWD seed 0 over it has point < 0.
 """
 from __future__ import annotations
 
@@ -49,44 +51,57 @@ def _check(reasons, numbers, key, cand, ctrl, days, draws, text):
 
 
 def after_run(contract: dict, hooks, fold_dir, builder, arm: str, seed: int) -> tuple[list[str], dict]:
-    if not enabled(contract) or arm not in PER_SEED + ("DEPTH_SHUF",):
+    if not enabled(contract) or arm not in PER_SEED + ("DEPTH_SHUF", "SHUF", "PRICE"):
         return [], {}
     ev = contract["evaluation"]
     days = builder.tab.rows["test"]["day"]
     draws = ev["bootstrap_draws"]
-    seed0 = contract["training"]["seeds"][0]
+    seeds = list(contract["training"]["seeds"])
+    seed0 = seeds[0]
     k = seed if arm in PER_SEED else seed0
     cand = hooks.primary_loss(fold_dir, builder, CANDIDATE, k)
+    rev = (lambda: hooks.reverse_loss(fold_dir, builder, CANDIDATE, k))
     reasons, numbers = [], {}
+
+    def forward_vs(ctrl_arm, ctrl_seed, text):
+        _check(reasons, numbers, f"FLOWD_s{k}_vs_{ctrl_arm}", cand,
+               hooks.primary_loss(fold_dir, builder, ctrl_arm, ctrl_seed), days, draws, text)
+
+    def reverse_vs(ctrl_arm, ctrl_seed, text):
+        _check(reasons, numbers, f"reverse_FLOWD_s{k}_vs_{ctrl_arm}", rev(),
+               hooks.reverse_loss(fold_dir, builder, ctrl_arm, ctrl_seed), days, draws, text)
+
     if arm == CANDIDATE:
-        _check(reasons, numbers, f"FLOWD_s{k}_vs_LIN", cand, hooks.primary_loss(fold_dir, builder, "LIN", seed0),
-               days, draws, f"FLOWD seed {k} explains less of r0_1 than LIN")
+        forward_vs("LIN", seed0, f"FLOWD seed {k} explains less of r0_1 than LIN")
         col = ev["collapse"]
         check = collapse_check(hooks.candidate_z(fold_dir, CANDIDATE, k), rank_min=col["effective_rank_min"],
                                std_min=col["std_min"], std_frac=col["std_frac"])
         numbers[f"FLOWD_s{k}_collapse"] = check
         if not check["ok"]:
             reasons.append(f"fail-fast: FLOWD seed {k} z collapsed (the decision STOPs on any collapsed seed)")
-        rev = hooks.reverse_loss(fold_dir, builder, CANDIDATE, k)
-        for base in ("REV_LIN", "REV_PRICE"):
-            _check(reasons, numbers, f"reverse_FLOWD_s{k}_vs_{base}", rev,
-                   hooks.reverse_loss(fold_dir, builder, base, seed0), days, draws,
-                   f"FLOWD seed {k}'s reverse head recovers the span's flow and depth worse than {base}")
-    elif arm == "FLOW":
-        flow = hooks.primary_loss(fold_dir, builder, "FLOW", k)
-        _check(reasons, numbers, f"FLOWD_s{k}_vs_FLOW_s{k}", cand, flow, days, draws,
-               f"FLOWD seed {k} explains less than FLOW seed {k} (depth adds nothing)")
-        min_n = ev.get("min_slice_n", 0)
-        for name, sel in hooks.departure_slices(builder).items():
-            if int(sel.sum()) < max(min_n, 1):
-                continue
-            _check(reasons, numbers, f"slice_{name}_s{k}", cand[sel], flow[sel], days[sel], draws,
-                   f"departure slice {name}, FLOWD seed {k} below FLOW seed {k}")
-    elif arm == "SCALAR":
-        _check(reasons, numbers, f"FLOWD_s{k}_vs_SCALAR_s{k}", cand, hooks.primary_loss(fold_dir, builder, "SCALAR", k),
-               days, draws, f"FLOWD seed {k} explains less than SCALAR seed {k}")
-    else:
-        _check(reasons, numbers, f"FLOWD_s{k}_vs_DEPTH_SHUF", cand,
-               hooks.primary_loss(fold_dir, builder, "DEPTH_SHUF", seed), days, draws,
-               f"FLOWD seed {k} explains less than DEPTH_SHUF (another session's depth)")
+        reverse_vs("REV_PRICE", seed0, f"FLOWD seed {k}'s reverse head recovers the span worse than REV_PRICE")
+        if k == seeds[-1]:
+            # every FLOWD seed now exists: the fold's own non-inferiority tests, computed exactly as the decision
+            ni = hooks.noninferiority(fold_dir, builder, contract, seeds)
+            for direction, t in ni.items():
+                numbers[f"noninferiority_{direction}"] = {key: t[key] for key in ("point", "lower", "delta", "outcome")}
+                if t["outcome"] != "PASS":
+                    reasons.append(f"fail-fast: non-inferiority {direction} vs {t['baseline']} is {t['outcome']} "
+                                   f"(lower {t['lower']:.4f} vs -delta {-t['delta']:.4f}): the fold's own test, "
+                                   "so the fold cannot pass")
+    elif arm in ("FLOW", "SCALAR"):
+        forward_vs(arm, k, f"FLOWD seed {k} explains less than {arm} seed {k}")
+        reverse_vs(arm, k, f"FLOWD seed {k}'s reverse head is worse than {arm} seed {k}'s")
+        if arm == "FLOW":
+            flow = hooks.primary_loss(fold_dir, builder, "FLOW", k)
+            min_n = ev.get("min_slice_n", 0)
+            for name, sel in hooks.departure_slices(builder).items():
+                if int(sel.sum()) < max(min_n, 1):
+                    continue
+                _check(reasons, numbers, f"slice_{name}_s{k}", cand[sel], flow[sel], days[sel], draws,
+                       f"departure slice {name}, FLOWD seed {k} below FLOW seed {k}")
+    else:                                    # seed-0 controls, paired with every FLOWD seed
+        forward_vs(arm, seed, f"FLOWD seed {k} explains less than {arm}")
+        if arm in ("DEPTH_SHUF", "SHUF"):
+            reverse_vs(arm, seed, f"FLOWD seed {k}'s reverse head is worse than {arm}'s")
     return reasons, numbers

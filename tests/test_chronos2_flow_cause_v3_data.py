@@ -350,3 +350,100 @@ def test_no_hidden_minute_depth_reaches_any_depth_arm(built):
     for key in ("dbin", "drel", "dtouch", "tok", "lad", "price"):
         np.testing.assert_array_equal(got[key], ref[key], err_msg=key)
     assert not np.array_equal(got["rev_y"], ref["rev_y"])
+
+
+def test_parity_baselines_read_only_what_the_forward_view_gives_flowd(built):
+    """LIN_OFI_P / LIN_OFI_DEPTH_P: changing everything FLOWD's forward view does not see (the OFI cache, the
+    hidden minutes' depth, the span's bars) leaves their inputs unchanged; the paper-OFI reference moves."""
+    corpus, depth, b, _ = built
+    idx = _pick(b)
+    rows = b.tab.rows["test"]
+    spans = np.full(len(idx), 3)
+    ref = {arm: b.batch("test", idx, arm, spans=spans)["lin"]
+           for arm in ("LIN_OFI_P", "LIN_OFI_DEPTH_P", "LIN_OFI", "LIN_OFI_DEPTH")}
+    flowd = b.batch("test", idx, "FLOWD", spans=spans)
+    corpus2, depth2 = copy.deepcopy(corpus), copy.deepcopy(depth)
+    depth2["ofi"] = depth2["ofi"] * 3 + 17
+    depth2["ad"] = depth2["ad"] * 2
+    for s, t in zip(rows["s"][idx], rows["t"][idx]):
+        corpus2.csv[s, t - 3:t, :4] += 4.0
+        for key in ("book_end", "obs_end", "book_rel_end", "flux", "flux_rel", "touch"):
+            depth2[key][s, t - 3:t] = depth2[key][s, t - 3:t] * 3 + 1
+    b2 = _rebuild(b, corpus2, depth2)
+    got2 = b2.batch("test", idx, "FLOWD", spans=spans)
+    for key in ("tok", "lad", "dbin", "drel", "dtouch", "price", "z0"):
+        np.testing.assert_array_equal(got2[key], flowd[key], err_msg=key)      # the forward view did not move
+    for arm in ("LIN_OFI_P", "LIN_OFI_DEPTH_P"):
+        np.testing.assert_array_equal(b2.batch("test", idx, arm, spans=spans)["lin"], ref[arm], err_msg=arm)
+    for arm in ("LIN_OFI", "LIN_OFI_DEPTH"):
+        assert not np.array_equal(b2.batch("test", idx, arm, spans=spans)["lin"], ref[arm]), arm
+    # and the parity terms move with the token inputs they come from (touch sizes, aggressor volumes)
+    corpus3 = copy.deepcopy(corpus)
+    for s, t in zip(rows["s"][idx], rows["t"][idx]):
+        corpus3.touch[s, t - 1, 2] += 50
+    b3 = _rebuild(b, corpus3, depth)
+    assert not np.array_equal(b3.batch("test", idx, "LIN_OFI_P", spans=spans)["lin"], ref["LIN_OFI_P"])
+    assert not np.array_equal(b3.batch("test", idx, "FLOWD", spans=spans)["tok"], flowd["tok"])
+
+
+def test_ofi_target_and_baseline_terms(built):
+    corpus, depth, b, _ = built
+    idx = _pick(b, n=2)
+    rows = b.tab.rows["test"]
+    s, t = rows["s"][idx], rows["t"][idx]
+    np.testing.assert_allclose(b.span_ofi(s, t, np.asarray([1, 5])),
+                               [depth["ofi"][s[0], t[0] - 1], depth["ofi"][s[1], t[1] - 5:t[1]].sum()])
+    np.testing.assert_allclose(b.span_ad(s, t, np.asarray([1, 5]))[1], depth["ad"][s[1], t[1] - 5:t[1]].mean())
+    raw = b.rev_raw(s, t, np.asarray([1, 5]))
+    assert raw.shape[1] == ds3.N_REV == 10
+    np.testing.assert_allclose(raw[:, 9], b.span_ofi(s, t, np.asarray([1, 5])))
+
+
+def test_impact_curve_rule(built):
+    from futures_foundation.finetune.classifiers.chronos2.flow_cause import evaluate3
+    _, _, b, _ = built
+    y = b.tab.rows["test"]["r0_sp"][:, 0]
+    rows = b.tab.rows["test"]
+    ofi1 = b.span_ofi(rows["s"], rows["t"], np.ones(len(y), np.int64))
+    planted = y + 0.002 * ofi1                                  # the realized move carries OFI impact
+    rows_r0 = rows["r0_sp"].copy()
+    rows["r0_sp"][:, 0] = planted
+    try:
+        assert evaluate3.impact_curve(b, planted)["outcome"] == "PASS"          # the model is the truth
+        assert evaluate3.impact_curve(b, -planted)["outcome"] == "FAIL"         # wrong sign
+        assert evaluate3.impact_curve(b, 3 * planted)["outcome"] == "FAIL"      # 3x too steep: |log 3| > log 2
+        out = evaluate3.impact_curve(b, 1.5 * planted)
+        assert out["outcome"] == "PASS" and abs(out["median_abs_log_ratio"] - np.log(1.5)) < 1e-6
+        assert len(out["bins"]) == 5 and len(out["ad_cutpoints_fit"]) == 4
+    finally:
+        rows["r0_sp"][:] = rows_r0
+
+
+def test_learned_it_reads_ofi_and_depth_from_z_beyond_the_price_embedding(built, tmp_path):
+    from futures_foundation.finetune.classifiers.chronos2.flow_cause import evaluate3
+    _, _, b, _ = built
+    tr, te = b.tab.rows["train"], b.tab.rows["test"]
+    rng = np.random.default_rng(0)
+    fit_idx = np.sort(rng.choice(len(tr["s"]), 600, replace=False))
+    one = lambda r, i: np.ones(len(i), np.int64)
+    tgt = lambda r, i: np.stack([b.span_ofi(r["s"][i], r["t"][i], one(r, i)), b.span_ad(r["s"][i], r["t"][i], one(r, i))], 1)
+    ti = np.arange(len(te["s"]))
+    (tmp_path / "LIN_seed0").mkdir()
+    np.savez(tmp_path / "LIN_seed0" / "pred.npz", rev_price_test=rng.normal(size=(len(ti), 10)).astype(np.float32))
+    for informative, outcome in ((True, "PASS"), (False, "FAIL")):
+        for k in (0, 1):
+            d = tmp_path / f"FLOWD_seed{k}"
+            d.mkdir(exist_ok=True)
+            # 128 dims like Zw(t) (the control), so the ridges have equal capacity
+            z = lambda x: np.concatenate([x / x.std(0) if informative else rng.normal(size=x.shape),
+                                          rng.normal(size=(len(x), 126))], 1) + 0.1 * rng.normal(size=(len(x), 128))
+            rev = rng.normal(size=(len(ti), 10)).astype(np.float32)
+            if informative:
+                ofi_true = b.span_ofi(te["s"], te["t"], one(te, ti))
+                st = b.tab.rev_stats
+                rev[:, 9] = (ofi_true - st["mean"][0][9]) / st["std"][0][9]
+            np.savez(d / "pred.npz", fit_index=fit_idx, fit_zf=z(tgt(tr, fit_idx)), test_zf=z(tgt(te, ti)),
+                     fit_zr=z(tgt(tr, fit_idx)), test_zr=z(tgt(te, ti)), test_rev=rev)
+        out = evaluate3.learned_it(tmp_path, b, {}, [0, 1], draws=200)
+        assert set(out) == set(evaluate3.LEARNED)
+        assert {v["outcome"] for v in out.values()} == {outcome}, {k: (v["outcome"], v["lower"]) for k, v in out.items()}

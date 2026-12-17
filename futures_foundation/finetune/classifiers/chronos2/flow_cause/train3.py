@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from .dataset3 import F_ARMS3, SPANS, readout_features3, readout_target3
+from .dataset3 import F_ARMS3, LINEAR_BASELINES, SPANS, readout_features3, readout_target3
 from .lin import fit_lin, predict_lin
 from .model3 import build_model3, loss_terms3
 from .stats import ridge_fit_cv, ridge_predict
@@ -36,13 +36,14 @@ def draw_spans(n: int, *, seed: int, epoch: int, step: int, weights: dict) -> np
 def infer3(model, builder, block: str, index: np.ndarray, arm: str, device: str, *, span: int = 1,
            batch: int = 512, want_rev: bool = True) -> dict:
     model.eval()
-    out = {"q": [], "dz": [], "zf": [], "rev": []}
+    out = {"q": [], "dz": [], "zf": [], "rev": [], "zr": []}
     both = want_rev and model.encoder is not None
     for lo in range(0, len(index), batch):
         b = to_device(builder.batch(block, index[lo:lo + batch], arm, spans=span, reverse=both), device)
         if both:
-            q, dz, zf, rev = model.both(b)
+            q, dz, zf, rev, zr = model.both(b, return_zr=True)
             out["rev"].append(rev.float().cpu().numpy())
+            out["zr"].append(zr.float().cpu().numpy())
         else:
             q, dz, zf = model(b)
         out["q"].append(q.float().cpu().numpy())
@@ -97,27 +98,32 @@ class StageA3Family:
                     arrays["test_dz"] = out["dz"].astype(np.float16)
                     if "zf" in out:
                         arrays["test_zf"] = out["zf"]
+                    if "zr" in out:
+                        arrays["test_zr"] = out["zr"]          # reverse-view z: the "learned it" check
                 if "rev" in out:
                     arrays[f"test_rev{sfx}"] = out["rev"]
         if model.encoder is not None:
-            arrays["fit_zf"] = infer3(model, builder, "train", fit_idx, arm, device, want_rev=False)["zf"]
-            arrays["fit_index"] = fit_idx
+            fit = infer3(model, builder, "train", fit_idx, arm, device, want_rev=True)
+            arrays["fit_zf"], arrays["fit_index"] = fit["zf"], fit_idx
+            if "zr" in fit:
+                arrays["fit_zr"] = fit["zr"]
         _atomic_npz(Path(out_dir) / "pred.npz", **arrays)
 
 
 def fit_lin_unit(builder, out_dir: Path, seed: int, budget: dict, identity: str) -> dict:
-    """LIN (gating, span 1), LIND (report-only, depth-aware), each at spans 1 and 5, and the reverse
-    baselines REV_LIN and REV_PRICE at spans 1 and 5: deterministic, training rows only."""
+    """Every linear baseline (LIN, LIND, LIN_OFI, LIN_OFI_DEPTH, LIN_OFI_P, LIN_OFI_DEPTH_P) at spans 1 and 5
+    and the reverse baselines REV_LIN and REV_PRICE at spans 1 and 5: deterministic, training rows only."""
     rows = builder.tab.rows
     tr = rows["train"]
     index = np.arange(0, len(tr["s"]), budget.get("lin_train_stride", 1))
     arrays, fits = {}, {}
-    for name in ("LIN", "LIND"):
+    for name, prefix in LINEAR_BASELINES.items():
+        if name not in builder.tab.lin_stats:
+            continue
         for span in EVAL_SPANS:
             k = SPANS.index(span)
             x = builder.chunks("train", index, name, spans=span)
             params = fit_lin(x, tr["r0_sp"][index, k], seed=0)          # rows are chronological
-            prefix = "" if name == "LIN" else "lind_"
             sfx = "" if span == 1 else f"_s{span}"
             for block in ("validation", "test"):
                 if rows.get(block) is None:
@@ -150,8 +156,9 @@ def fit_lin_unit(builder, out_dir: Path, seed: int, budget: dict, identity: str)
     _atomic_npz(out_dir / "pred.npz", **arrays)
     summary = {"arm": "LIN", "seed": seed, "identity": identity, "deterministic": True,
                "converged": fits["LIN_s1"]["converged"], "fits": fits,
-               "note": "converged = LIN at span 1 (the gating baseline); LIND, span 5 and the reverse ridges are "
-                       "reported in fits"}
+               "converged_noninferiority_baseline": fits.get("LIN_OFI_DEPTH_P_s1", {}).get("converged"),
+               "note": "converged = LIN at span 1; converged_noninferiority_baseline = LIN_OFI_DEPTH_P at span 1 "
+                       "(both gate: the decision STOPs unless each is exactly True); the rest are reported in fits"}
     _atomic_json(out_dir / "report.json", summary)
     _atomic_json(out_dir / "done.json", summary)
     return summary

@@ -1,17 +1,25 @@
-"""Contract v3 stage A fold rule, both directions (torch-free). Outcomes: PASS, FAIL, INCONCLUSIVE, STOP.
+"""Contract v3 stage A fold rule: "did the model learn the relationship well enough to use it?" (torch-free).
 
-Fails closed: a missing run report, metric or key is STOP, never PASS. STOP also on a failed positive
-control, any FLOWD z collapse, any FLOWD run whose native readout did not improve (exact run names
-``FLOWD_seed<k>``; a missing flag is not "improved"), LIN not converged (the flag must be exactly True),
-or a non-finite primary. PASS needs every primary (forward FLOWD over LIN, SCALAR, FLOW, DEPTH_SHUF;
-reverse FLOWD over REV_LIN and REV_PRICE) with one-sided 5% lower bound > 0 and every seed positive, both
-departure slices (FLOWD over FLOW) and the S6 readout (FLOWD z over FLOW z). INCONCLUSIVE when every
-failing primary lacks power (< power_min at its SESOI) and nothing else failed; otherwise FAIL.
+Outcomes: PASS, FAIL, INCONCLUSIVE, STOP. Fails closed: a missing run report, metric or key is STOP.
+
+STOP (pipeline): positive control failed; any FLOWD z collapse; any ``FLOWD_seed<k>`` report missing or its
+``representation_not_improved`` not exactly False; LIN or the non-inferiority baseline (LIN_OFI_DEPTH_P) not
+converged (flags must be exactly True); a non-finite primary.
+
+PASS needs every one of:
+- non-inferiority, forward (FLOWD over LIN_OFI_DEPTH_P) and reverse (FLOWD over REV_LIN): lower bound > -delta;
+- superiority (lower bound > 0, every FLOWD seed positive): forward over LIN, FLOW, DEPTH_SHUF, SCALAR, PRICE,
+  SHUF; reverse over REV_PRICE, FLOW, DEPTH_SHUF, SHUF, SCALAR;
+- departure slices (FLOWD over FLOW) and the S6 readout (FLOWD z over FLOW z);
+- learned it: OFI and AD from z_f and from z_rev beat Zw(t) (R^2 difference lower bound > 0), the reverse head's
+  OFI beats REV_PRICE's, and the impact slopes by AD quintile match (Spearman >= 0.8, median |log ratio| <= log 2).
+INCONCLUSIVE when every failing item is an underpowered primary (superiority or non-inferiority) and nothing
+else failed; otherwise FAIL.
 """
 from __future__ import annotations
 
 from .decision import _combine
-from .evaluate3 import CANDIDATE, FORWARD_PRIMARY, HOLM_FAMILY, REVERSE_PRIMARY
+from .evaluate3 import CANDIDATE, FORWARD_PRIMARY, HOLM_FAMILY, LEARNED, REVERSE_PRIMARY
 from .stats import holm
 
 SLICES = ("strong_effort_top_decile", "weak_effort_bottom_tercile")
@@ -45,25 +53,36 @@ def _decide(metrics: dict, run_reports: dict) -> dict:
         if report["representation_not_improved"] is not False:
             return _stop(f"native representation did not improve over init: {name}")
     if metrics["lin_converged"] is not True:
-        return _stop("LIN did not converge (or its flag is missing); FLOWD over LIN would be inflated")
-    primary = {}
+        return _stop("LIN did not converge (or its flag is missing)")
+    if metrics["noninferiority_baseline_converged"] is not True:
+        return _stop("the non-inferiority baseline LIN_OFI_DEPTH_P did not converge (or its flag is missing)")
+    primary = {f"non-inferiority {d}": metrics["noninferiority"][d] for d in ("forward", "reverse")}
     for direction, names in (("forward", FORWARD_PRIMARY), ("reverse", REVERSE_PRIMARY)):
-        block = metrics[f"primary_{direction}"]
         for name in names:
-            primary[f"{direction} {CANDIDATE} vs {name}"] = block[name]
+            primary[f"superiority {direction} {CANDIDATE} over {name}"] = metrics[f"primary_{direction}"][name]
     if any(t["outcome"] == "INVALID" for t in primary.values()):
         return _stop("non-finite primary losses")
     reasons = []
-    for name, test in primary.items():
-        if test["outcome"] != "PASS":
-            reasons.append(f"primary {name}: {test['outcome']} (LB {test['lower']:.4f}, point {test['point']:.4f}, "
-                           f"power {test['power_at_sesoi']:.2f})")
+    for name, t in primary.items():
+        if t["outcome"] != "PASS":
+            margin = f", delta {t['delta']:.4f}" if "delta" in t else f", power {t['power_at_sesoi']:.2f}"
+            reasons.append(f"{name}: {t['outcome']} (LB {t['lower']:.4f}, point {t['point']:.4f}{margin})")
     for name in SLICES:
-        test = metrics["departure_slices"][name]
-        if test["outcome"] != "PASS":
-            reasons.append(f"departure slice {name} ({CANDIDATE} vs FLOW): {test['outcome']}")
+        if metrics["departure_slices"][name]["outcome"] != "PASS":
+            reasons.append(f"departure slice {name} ({CANDIDATE} vs FLOW): {metrics['departure_slices'][name]['outcome']}")
     if metrics["readout_S6"]["outcome"] != "PASS":
         reasons.append(f"S6 readout {CANDIDATE} z vs FLOW z: FAIL")
+    for name in LEARNED:
+        t = metrics["learned_it"][name]
+        if t["outcome"] != "PASS":
+            reasons.append(f"learned it, {name}: R^2 {t['r2_candidate']:.4f} vs control {t['r2_control']:.4f} "
+                           f"(difference LB {t['lower']:.4f}): FAIL")
+    impact = metrics["impact"]
+    if impact["outcome"] != "PASS":
+        reasons.append(f"impact slopes by AD quintile: Spearman {impact['spearman']:.2f}, median |log ratio| "
+                       f"{impact['median_abs_log_ratio']:.2f}: FAIL")
     outcome = _combine(reasons, primary, metrics)
     family = {name: metrics["secondary"][name]["p_one_sided"] for name in HOLM_FAMILY}
-    return {"outcome": outcome, "reasons": reasons, "holm": holm(family)}
+    return {"outcome": outcome, "reasons": reasons, "holm": holm(family),
+            "bonus_superior_to_noninferiority_baselines": {d: metrics["noninferiority"][d]["superior_bonus"]
+                                                           for d in ("forward", "reverse")}}

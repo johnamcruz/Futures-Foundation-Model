@@ -58,7 +58,7 @@ CONTEXT_TOUCH_SUMS = ("bid_add", "bid_rem", "ask_add", "ask_rem")
 PATH_DIM = 5 * MAX_SPAN                     # (open, high, low, close - anchor close) / sigma + flag, x 5
 REV_TARGETS = ("log1p_buy_volume", "log1p_sell_volume", "log1p_trades",
                "log1p_flux_rel_bid_add", "log1p_flux_rel_bid_rem", "log1p_flux_rel_ask_add",
-               "log1p_flux_rel_ask_rem", "depth_change_bid", "depth_change_ask")
+               "log1p_flux_rel_ask_rem", "depth_change_bid", "depth_change_ask", "ofi")
 N_REV = len(REV_TARGETS)
 F_ARMS3 = ("FLOWD", "FLOW", "SCALAR", "DEPTH_SHUF", "SHUF")
 DEPTH_ARMS = ("FLOWD", "DEPTH_SHUF", "SHUF")
@@ -68,6 +68,13 @@ DEPTH_KEYS = ("valid", "book_end", "obs_end", "book_rel_end", "flux", "flux_rel"
 LIN_DIM = 2 * MAX_SPAN + 10
 VIEW_REL = 10                               # the L2 view: about ten levels; beyond it nothing is observed
 LIND_EXTRA = 4 + 4 + 2 * VIEW_REL
+# Linear baselines in the deterministic LIN unit: name -> pred.npz key prefix. The *_P (parity) variants use only
+# what the forward view gives FLOWD (in-span trades and aggressor volumes, the per-minute L1 touch sizes of the
+# tokens, the span-start state); LIN_OFI / LIN_OFI_DEPTH use the paper's OFI with in-span touch price and queue
+# events, which FLOWD cannot see: a reference ceiling, never in the pass rule.
+LINEAR_BASELINES = {"LIN": "", "LIND": "lind_", "LIN_OFI": "lin_ofi_", "LIN_OFI_DEPTH": "lin_ofi_depth_",
+                    "LIN_OFI_P": "lin_ofi_p_", "LIN_OFI_DEPTH_P": "lin_ofi_depth_p_"}
+LINEAR_EXTRA = {"LIN": 0, "LIND": LIND_EXTRA, "LIN_OFI": 1, "LIN_OFI_DEPTH": 3, "LIN_OFI_P": 1, "LIN_OFI_DEPTH_P": 4}
 
 
 def span_index(spans) -> np.ndarray:
@@ -147,6 +154,9 @@ def build_rows3(corpus: ds.Corpus, depth: dict, split, *, emb_valid: np.ndarray,
     pt = span_targets(corpus, depth, emb_valid)
     gap = np.isin(corpus.days, sorted(l2_gap_days))
     own = fv & pt["ok"] & depth_window_valid(depth) & ~gap[:, None]
+    if "ad" in depth:                       # OFI baselines and targets: AD > 0 over the longest span
+        ad_ok = np.stack([np.nan_to_num(depth["ad"][:, DECISIONS - k]) > 0 for k in range(1, MAX_SPAN + 1)], 0).all(0)
+        own &= ad_ok & np.isfinite(depth["ofi"][:, DECISIONS - 1])
     weekday = np.asarray([np.datetime64(d).astype("datetime64[D]").astype(int) % 7 for d in corpus.days])
     rng = np.random.default_rng(seed)
     rows, donors = {}, {}
@@ -366,7 +376,31 @@ class Builder3:
         start = self.d["book_rel_end"][s, t - spans - 1].sum(-1)
         end = self.d["book_rel_end"][s, t - 1].sum(-1)
         return np.concatenate([np.log1p(np.stack([h["bv"].sum(1), h["sv"].sum(1), trades], 1)),
-                               np.log1p(np.maximum(flux, 0)), (end - start)], 1).astype(np.float64)
+                               np.log1p(np.maximum(flux, 0)), (end - start),
+                               self.span_ofi(s, t, spans)[:, None]], 1).astype(np.float64)
+
+    # -------------------------------------------------------------- OFI and AD (baselines and targets only)
+    def span_ofi(self, s, t, spans) -> np.ndarray:
+        """The paper's OFI summed over the span's minutes (in-span touch price and queue events)."""
+        h = span_flow_scalars(self.c, s, t, spans)
+        return np.where(h["on"], self.d["ofi"][s[:, None], h["minutes"]], 0.0).sum(1)
+
+    def span_ad(self, s, t, spans) -> np.ndarray:
+        """Mean of the span minutes' AD (time-weighted (qb + qa) / 2)."""
+        h = span_flow_scalars(self.c, s, t, spans)
+        return np.where(h["on"], self.d["ad"][s[:, None], h["minutes"]], 0.0).sum(1) / spans
+
+    def parity_terms(self, s, t, spans) -> dict:
+        """Parity OFI terms from the forward view's own inputs only (pinned by a test): the trade-signed
+        flow (span delta of the aggressor volumes, the tokens' bv - sv), the L1 queue change at the touch from
+        the tokens' end-of-minute touch sizes (bid_end and ask_end, minute t-1 vs the span start t-s-1;
+        sizes only, no price), and the span-start depth AD_P = mean of the last context minute's
+        time-weighted bid and ask touch sizes (the tokens' twm channels)."""
+        touch = self.c.touch                       # v2 token channels: bid_twm, ask_twm, bid_end, ask_end
+        start, end = t - spans - 1, t - 1
+        qofi = (touch[s, end, 2] - touch[s, start, 2]) - (touch[s, end, 3] - touch[s, start, 3])
+        ad_p = np.maximum((touch[s, start, 0] + touch[s, start, 1]) / 2.0, 1.0)
+        return {"delta": span_flow_scalars(self.c, s, t, spans)["A"], "qofi": qofi.astype(np.float64), "ad": ad_p}
 
     def rev_targets(self, s, t, spans) -> np.ndarray:
         st = self.tab.rev_stats
@@ -404,11 +438,32 @@ class Builder3:
         book = self.d["book_rel_end"][s, last][:, :, :VIEW_REL].reshape(len(s), -1)
         return np.log1p(np.maximum(np.concatenate([flux, touch, book], 1).astype(np.float64), 0))
 
-    def lin_inputs(self, s, t, spans, sigma, *, depth: bool) -> np.ndarray:
+    def linear_raw(self, name: str, s, t, spans, sigma) -> np.ndarray:
+        """Raw inputs of a linear baseline (before the fold's standardization): LIN's plus its extras."""
         raw = self.lin_raw(s, t, spans, sigma)
-        if depth:
-            raw = np.concatenate([raw, self.lind_extra(s, t, spans)], 1)
-        st = self.tab.lin_stats["LIND" if depth else "LIN"][str(int(spans[0]))]
+        if name == "LIN":
+            return raw
+        if name == "LIND":
+            return np.concatenate([raw, self.lind_extra(s, t, spans)], 1)
+        if name in ("LIN_OFI", "LIN_OFI_DEPTH"):
+            o = self.span_ofi(s, t, spans)
+            cols = [o]
+            if name == "LIN_OFI_DEPTH":
+                ad = np.maximum(self.span_ad(s, t, spans), 1.0)
+                cols += [o / ad, o * np.abs(o) / ad]
+            return np.concatenate([raw, np.stack(cols, 1)], 1)
+        if name in ("LIN_OFI_P", "LIN_OFI_DEPTH_P"):
+            p = self.parity_terms(s, t, spans)
+            cols = [p["qofi"]]
+            if name == "LIN_OFI_DEPTH_P":
+                cols += [p["delta"] / p["ad"], p["delta"] * np.abs(p["delta"]) / p["ad"], p["qofi"] / p["ad"]]
+            return np.concatenate([raw, np.stack(cols, 1)], 1)
+        raise ValueError(name)
+
+    def lin_inputs(self, s, t, spans, sigma, *, name: str = "LIN", depth: bool | None = None) -> np.ndarray:
+        name = ("LIND" if depth else "LIN") if depth is not None else name
+        raw = self.linear_raw(name, s, t, spans, sigma)
+        st = self.tab.lin_stats[name][str(int(spans[0]))]
         flow = (raw - np.asarray(st["mean"])) / np.asarray(st["std"])
         return np.concatenate([self.zw(s, t - spans), self.price(s, t, spans, sigma), flow], 1).astype(np.float32)
 
@@ -453,10 +508,10 @@ class Builder3:
                 out["zt"] = self.zw(s, t)
                 out["path"] = span_path(self.c, s, t, spans, sigma).astype(np.float32)
                 out["rev_y"] = self.rev_targets(s, t, spans)
-        elif arm in ("LIN", "LIND"):
+        elif arm in LINEAR_BASELINES:
             if len(np.unique(spans)) != 1:
                 raise ValueError("LIN batches take one span (one linear model per span)")
-            out["lin"] = self.lin_inputs(s, t, spans, sigma, depth=arm == "LIND")
+            out["lin"] = self.lin_inputs(s, t, spans, sigma, name=arm)
         elif arm not in HEAD_ARMS3:
             raise ValueError(f"unknown v3 arm {arm}")
         return out
@@ -479,13 +534,13 @@ class Builder3:
     def fit_lin_stats(self, max_rows: int = 400_000, seed: int = 0) -> dict:
         tr = self.tab.rows["train"]
         idx = _subset(len(tr["s"]), max_rows, seed)
-        out = {"LIN": {}, "LIND": {}}
+        names = [n for n in LINEAR_BASELINES if "OFI" not in n or "ofi" in self.d]
+        out = {name: {} for name in names}
         for span in SPANS:
             spans = np.full(len(idx), span)
             sigma = tr["sigma_sp"][idx, SPANS.index(span)]
-            raw = self.lin_raw(tr["s"][idx], tr["t"][idx], spans, sigma)
-            ext = np.concatenate([raw, self.lind_extra(tr["s"][idx], tr["t"][idx], spans)], 1)
-            for name, x in (("LIN", raw), ("LIND", ext)):
+            for name in names:
+                x = self.linear_raw(name, tr["s"][idx], tr["t"][idx], spans, sigma)
                 out[name][str(span)] = {"mean": x.mean(0).tolist(), "std": np.maximum(x.std(0), 1e-6).tolist()}
         return out
 

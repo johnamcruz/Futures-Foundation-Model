@@ -28,7 +28,9 @@ def _contract(draws=200):
 
 # ------------------------------------------------------------------ loss fixtures
 def loss_fixture(seed: int, gains: dict, n_days: int = 60, per_day: int = 40, slice_gain: float | None = None):
-    """Per-row losses per arm and seed: loss = base * (1 - gain + 0.01 N(0,1) per seed) * row noise."""
+    """Per-row losses per arm and seed: loss = base * (1 - gain + 0.01 N(0,1) per seed) * row noise. Forward
+    arms share one base, reverse arms ("rev_<arm>", REV_LIN, REV_PRICE) another; CLIMATOLOGY and TRAIN_MEAN are
+    the naive references the non-inferiority margins are built from."""
     rng = np.random.default_rng(seed)
     n = n_days * per_day
     day = np.repeat(np.asarray([f"2022-{1 + d // 28:02d}-{1 + d % 28:02d}" for d in range(n_days)]), per_day)
@@ -38,45 +40,64 @@ def loss_fixture(seed: int, gains: dict, n_days: int = 60, per_day: int = 40, sl
                            cut_abs_a_terciles=np.quantile(np.abs(a), [1 / 3, 2 / 3]).tolist())
     out = {"day": day, "A": a, "norm": norm}
 
-    def arm(gain, seeds, tag):
-        r = [np.random.default_rng([seed, k, sum(map(ord, tag))]) for k in seeds]
-        return [base * (1 - gain + 0.01 * g.normal()) * np.exp(0.05 * g.normal(size=n)) for g in r]
+    def arm(b, gain, k, tag):
+        r = [np.random.default_rng([seed, j, sum(map(ord, tag))]) for j in range(k)]
+        return [b * (1 - gain + 0.01 * g.normal()) * np.exp(0.05 * g.normal(size=n)) for g in r]
 
     for name in ("FLOWD", "FLOW", "SCALAR"):
-        out[name] = arm(gains.get(name, 0.0), range(3), name)
-    for name in ("LIN", "DEPTH_SHUF", "SHUF", "GEOM", "PRICE"):
-        out[name] = arm(gains.get(name, 0.0), range(1), name)
+        out[name] = arm(base, gains.get(name, 0.0), 3, name)
+    for name in ("LIN", "LIN_OFI_DEPTH_P", "DEPTH_SHUF", "SHUF", "GEOM", "PRICE"):
+        out[name] = arm(base, gains.get(name, 0.0), 1, name)
+    out["CLIMATOLOGY"] = arm(base, gains.get("CLIMATOLOGY", -0.25), 1, "CLIM")
     if slice_gain is not None:                  # FLOWD loses to FLOW inside the strong-effort slice
         strong = np.abs(a) > norm.cut_abs_a[-1]
         out["FLOWD"] = [np.where(strong, x * (1 + slice_gain), x) for x in out["FLOWD"]]
     rbase = rng.gamma(2.0, 0.5, n)
-    for name in ("rev_FLOWD", "REV_LIN", "REV_PRICE"):
-        g = gains.get(name, 0.0)
-        k = 3 if name == "rev_FLOWD" else 1
-        out[name] = [rbase * (1 - g + 0.01 * np.random.default_rng([seed, j, 7]).normal()) for j in range(k)]
+    for name in ("FLOWD", "FLOW", "SCALAR"):
+        out[f"rev_{name}"] = arm(rbase, gains.get(f"rev_{name}", 0.0), 3, f"rev_{name}")
+    for name in ("DEPTH_SHUF", "SHUF", "REV_LIN", "REV_PRICE"):
+        out[f"rev_{name}" if name in ("DEPTH_SHUF", "SHUF") else name] = arm(rbase, gains.get(f"rev_{name}", gains.get(name, 0.0)), 1, f"r{name}")
+    out["TRAIN_MEAN"] = arm(rbase, gains.get("TRAIN_MEAN", -0.25), 1, "TM")
     return out
 
 
+def _ni(fx, cand, base, ref, contract):
+    ev = contract["evaluation"]
+    n = len(contract["training"]["seeds"])
+    s_b = float(1 - base[0].sum() / ref[0].sum())
+    t = evaluate3.classify_ni(paired_skill(cand, base * n, fx["day"], draws=ev["bootstrap_draws"]),
+                              0.02 * s_b, ev["power_min"])
+    return t | {"baseline": "b", "baseline_skill_over_reference": s_b, "formula": "f"}
+
+
 def metrics_from(fx: dict, contract: dict) -> dict:
+    """The decision's metrics from a loss fixture, with the real classify / classify_ni / paired_skill."""
     ev = contract["evaluation"]
     seeds = contract["training"]["seeds"]
     rep = lambda v: v * len(seeds) if len(v) == 1 else v
     draws, days = ev["bootstrap_draws"], fx["day"]
-    cl = lambda c, k, name: classify(paired_skill(c, rep(k), days, draws=draws), ev["sesoi"][name], ev["power_min"])
-    fwd = {name: cl(fx["FLOWD"], fx[name], name) for name in evaluate3.FORWARD_PRIMARY}
-    rev = {name: cl(fx["rev_FLOWD"], fx[name], name) for name in evaluate3.REVERSE_PRIMARY}
+    cl = lambda c, k, s: classify(paired_skill(c, rep(k), days, draws=draws), s, ev["power_min"])
+    fwd = {name: cl(fx["FLOWD"], fx[name], ev["sesoi"]["forward"][name]) for name in evaluate3.FORWARD_PRIMARY}
+    rk = lambda name: fx[name] if name.startswith("REV") else fx[f"rev_{name}"]
+    rev = {name: cl(fx["rev_FLOWD"], rk(name), ev["sesoi"]["reverse"][name]) for name in evaluate3.REVERSE_PRIMARY}
     slices = {}
     for name, sel in departure_slices({"A": fx["A"]}, fx["norm"]).items():
         t = paired_skill([x[sel] for x in fx["FLOWD"]], [x[sel] for x in fx["FLOW"]], days[sel], draws=draws)
         slices[name] = {**t, "n": int(sel.sum()), "outcome": "PASS" if t["lower"] > 0 and t["all_seeds_positive"] else "FAIL"}
+    ni = {"forward": _ni(fx, fx["FLOWD"], fx["LIN_OFI_DEPTH_P"], fx["CLIMATOLOGY"], contract),
+          "reverse": _ni(fx, fx["rev_FLOWD"], fx["REV_LIN"], fx["TRAIN_MEAN"], contract)}
+    learned = {name: {"outcome": "PASS", "r2_candidate": 0.3, "r2_control": 0.1, "lower": 0.1} for name in evaluate3.LEARNED}
     return {"seeds": seeds, "positive_control": {"ok": True}, "collapse": [{"ok": True}] * len(seeds),
-            "lin_converged": True, "primary_forward": fwd, "primary_reverse": rev, "departure_slices": slices,
-            "readout_S6": {"outcome": "PASS"},
+            "lin_converged": True, "noninferiority_baseline_converged": True, "noninferiority": ni,
+            "primary_forward": fwd, "primary_reverse": rev, "departure_slices": slices,
+            "readout_S6": {"outcome": "PASS"}, "learned_it": learned,
+            "impact": {"outcome": "PASS", "spearman": 1.0, "median_abs_log_ratio": 0.1},
             "secondary": {name: {"p_one_sided": 0.5} for name in evaluate3.HOLM_FAMILY}}
 
 
 REPORTS = {f"FLOWD_seed{k}": {"representation_not_improved": False} for k in (0, 1, 2)}
-GOOD = {"FLOWD": 0.10, "FLOW": 0.06, "SCALAR": 0.04, "rev_FLOWD": 0.2}
+GOOD = {"FLOWD": 0.10, "FLOW": 0.06, "SCALAR": 0.04, "LIN_OFI_DEPTH_P": 0.08,
+        "rev_FLOWD": 0.2, "rev_FLOW": 0.1, "rev_SCALAR": 0.08, "REV_LIN": 0.15}
 
 
 @pytest.fixture(scope="module")
@@ -92,6 +113,7 @@ def passing():
 @pytest.mark.parametrize("path,value", [
     (("positive_control", "ok"), False), (("collapse",), [{"ok": True}, {"ok": False}, {"ok": True}]),
     (("collapse",), [{"ok": True}] * 2), (("lin_converged",), False), (("lin_converged",), None),
+    (("noninferiority_baseline_converged",), None), (("noninferiority_baseline_converged",), False),
     (("seeds",), []),
 ])
 def test_pipeline_conditions_stop(passing, path, value):
@@ -103,8 +125,9 @@ def test_pipeline_conditions_stop(passing, path, value):
     assert decision3.stage_a3_fold(m, REPORTS)["outcome"] == "STOP"
 
 
-@pytest.mark.parametrize("drop", ["positive_control", "collapse", "lin_converged", "primary_forward", "primary_reverse",
-                                  "departure_slices", "readout_S6", "secondary", "seeds"])
+@pytest.mark.parametrize("drop", ["positive_control", "collapse", "lin_converged", "noninferiority_baseline_converged",
+                                  "noninferiority", "primary_forward", "primary_reverse", "departure_slices",
+                                  "readout_S6", "learned_it", "impact", "secondary", "seeds"])
 def test_a_missing_metric_is_stop(passing, drop):
     m = copy.deepcopy(passing)
     del m[drop]
@@ -113,8 +136,10 @@ def test_a_missing_metric_is_stop(passing, drop):
 
 @pytest.mark.parametrize("block,name", [("primary_forward", n) for n in evaluate3.FORWARD_PRIMARY]
                          + [("primary_reverse", n) for n in evaluate3.REVERSE_PRIMARY]
-                         + [("departure_slices", n) for n in decision3.SLICES])
-def test_a_missing_primary_or_slice_is_stop(passing, block, name):
+                         + [("departure_slices", n) for n in decision3.SLICES]
+                         + [("noninferiority", d) for d in ("forward", "reverse")]
+                         + [("learned_it", n) for n in evaluate3.LEARNED])
+def test_a_missing_primary_or_item_is_stop(passing, block, name):
     m = copy.deepcopy(passing)
     del m[block][name]
     assert decision3.stage_a3_fold(m, REPORTS)["outcome"] == "STOP"
@@ -130,13 +155,13 @@ def test_run_reports_fail_closed(passing):
         assert decision3.stage_a3_fold(passing, reports)["outcome"] == "STOP"
         reports[f"FLOWD_seed{seed}"]["representation_not_improved"] = True
         assert decision3.stage_a3_fold(passing, reports)["outcome"] == "STOP"
-    # a FLOW run that did not improve is a control: it does not stop; a run named FLOWD_x does not count
     other = dict(REPORTS, FLOW_seed0={"representation_not_improved": True})
     assert decision3.stage_a3_fold(passing, other)["outcome"] == "PASS"
 
 
 @pytest.mark.parametrize("block,name", [("primary_forward", n) for n in evaluate3.FORWARD_PRIMARY]
-                         + [("primary_reverse", n) for n in evaluate3.REVERSE_PRIMARY])
+                         + [("primary_reverse", n) for n in evaluate3.REVERSE_PRIMARY]
+                         + [("noninferiority", d) for d in ("forward", "reverse")])
 def test_each_failing_primary_blocks_pass(passing, block, name):
     for outcome in ("FAIL", "INCONCLUSIVE"):
         m = copy.deepcopy(passing)
@@ -148,22 +173,61 @@ def test_each_failing_primary_blocks_pass(passing, block, name):
     assert decision3.stage_a3_fold(m, REPORTS)["outcome"] == "STOP"
 
 
-@pytest.mark.parametrize("which", ["slice", "readout"])
-def test_slices_and_readout_block_pass_and_inconclusive(passing, which):
+@pytest.mark.parametrize("which", ["slice", "readout", "learned", "impact"])
+def test_non_primary_requirements_block_pass_and_inconclusive(passing, which):
     m = copy.deepcopy(passing)
     if which == "slice":
         m["departure_slices"]["weak_effort_bottom_tercile"]["outcome"] = "INSUFFICIENT"
-    else:
+    elif which == "readout":
         m["readout_S6"]["outcome"] = "FAIL"
+    elif which == "learned":
+        m["learned_it"]["ad_from_zrev"]["outcome"] = "FAIL"
+    else:
+        m["impact"]["outcome"] = "FAIL"
     assert decision3.stage_a3_fold(m, REPORTS)["outcome"] == "FAIL"
-    m["primary_reverse"]["REV_LIN"]["outcome"] = "INCONCLUSIVE"        # an underpowered primary does not excuse it
+    m["primary_reverse"]["REV_PRICE"]["outcome"] = "INCONCLUSIVE"        # an underpowered primary does not excuse it
     assert decision3.stage_a3_fold(m, REPORTS)["outcome"] == "FAIL"
 
 
-def test_holm_family_is_the_contracts():
+def test_noninferiority_margin_and_its_edge_cases():
+    base = {"point": -0.005, "lower": -0.008, "se": 0.002, "per_seed": [-0.005]}
+    assert evaluate3.classify_ni(base, 0.01)["outcome"] == "PASS"            # -0.008 > -0.01
+    assert evaluate3.classify_ni(base, 0.006)["outcome"] != "PASS"           # point -0.005 inside, bound -0.008 not
+    assert evaluate3.classify_ni(base, 0.005)["outcome"] == "FAIL"           # powered miss
+    assert evaluate3.classify_ni(dict(base, se=0.05), 0.005)["outcome"] == "INCONCLUSIVE"
+    assert evaluate3.classify_ni(dict(base, lower=0.001), 0.01)["superior_bonus"]
+    assert evaluate3.classify_ni(base, 0.0)["outcome"] == "FAIL"             # baseline no better than naive
+    assert evaluate3.classify_ni(base, -0.01)["outcome"] == "FAIL"
+    assert evaluate3.classify_ni(dict(base, lower=float("nan")), 0.01)["outcome"] == "INVALID"
+
+
+def test_a_price_only_model_cannot_pass_on_non_inferiority_alone():
+    """FLOWD worse than PRICE (a price-only model) but non-inferior to the linear baseline: not PASS."""
+    contract = _contract()
+    m = metrics_from(loss_fixture(1, {**GOOD, "PRICE": 0.11}), contract)
+    assert m["noninferiority"]["forward"]["outcome"] == "PASS"
+    assert decision3.stage_a3_fold(m, REPORTS)["outcome"] != "PASS"
+
+
+def test_r2_difference_is_day_block_and_detects_a_better_readout():
+    rng = np.random.default_rng(0)
+    days = np.repeat(np.arange(40), 50).astype(str)
+    y = rng.normal(size=2000)
+    good = [y + rng.normal(0, 0.5, 2000) for _ in range(3)]
+    bad = y * 0.1 + rng.normal(0, 1, 2000)
+    t = evaluate3.r2_difference(good, bad, y, days, draws=300)
+    assert t["lower"] > 0 and t["r2_candidate"] > t["r2_control"]
+    t2 = evaluate3.r2_difference([bad, bad], bad, y, days, draws=300)
+    assert abs(t2["point"]) < 1e-12 and not t2["lower"] > 0
+
+
+def test_holm_family_and_sesoi_are_the_contracts():
     c = _contract()
     assert c["evaluation"]["holm_family"] == list(evaluate3.HOLM_FAMILY)
-    assert set(c["evaluation"]["sesoi"]) == set(evaluate3.FORWARD_PRIMARY) | set(evaluate3.REVERSE_PRIMARY)
+    assert set(c["evaluation"]["sesoi"]["forward"]) == set(evaluate3.FORWARD_PRIMARY)
+    assert set(c["evaluation"]["sesoi"]["reverse"]) == set(evaluate3.REVERSE_PRIMARY)
+    assert c["evaluation"]["noninferiority"]["forward_baseline"] == evaluate3.NI_FORWARD == "LIN_OFI_DEPTH_P"
+    assert c["evaluation"]["noninferiority"]["fraction"] == evaluate3.NI_FRACTION
 
 
 # ------------------------------------------------------------------ fail-fast
@@ -177,8 +241,12 @@ class FixtureHooks(StageA3Hooks):
         return self.fx[arm][seed if len(self.fx[arm]) > 1 else 0]
 
     def reverse_loss(self, fold_dir, builder, arm, seed):
-        key = "rev_FLOWD" if arm == "FLOWD" else arm
+        key = arm if arm.startswith("REV_") else f"rev_{arm}"
         return self.fx[key][seed if len(self.fx[key]) > 1 else 0]
+
+    def noninferiority(self, fold_dir, builder, contract, seeds):
+        m = metrics_from(self.fx, contract)
+        return m["noninferiority"]
 
     def candidate_z(self, fold_dir, arm, seed):
         return np.random.default_rng(seed).normal(size=(500, 32))
@@ -212,12 +280,16 @@ def test_plan_order():
 
 
 @pytest.mark.parametrize("gains,last,needle", [
-    ({"FLOWD": -0.02, "LIN": 0.0}, ("FLOWD", 0), "less of r0_1 than LIN"),
+    ({**GOOD, "FLOWD": -0.02}, ("FLOWD", 0), "less of r0_1 than LIN"),
     ({**GOOD, "REV_PRICE": 0.3}, ("FLOWD", 0), "worse than REV_PRICE"),
-    ({**GOOD, "REV_LIN": 0.3}, ("FLOWD", 0), "worse than REV_LIN"),
     ({**GOOD, "FLOW": 0.12}, ("FLOW", 0), "explains less than FLOW seed 0"),
+    ({**GOOD, "rev_FLOW": 0.3}, ("FLOW", 0), "worse than FLOW seed 0"),
     ({**GOOD, "SCALAR": 0.12}, ("SCALAR", 0), "explains less than SCALAR seed 0"),
-    ({**GOOD, "DEPTH_SHUF": 0.12}, ("DEPTH_SHUF", 0), "DEPTH_SHUF"),
+    ({**GOOD, "DEPTH_SHUF": 0.12}, ("DEPTH_SHUF", 0), "explains less than DEPTH_SHUF"),
+    ({**GOOD, "rev_SHUF": 0.3}, ("SHUF", 0), "worse than SHUF"),
+    ({**GOOD, "PRICE": 0.12}, ("PRICE", 0), "explains less than PRICE"),
+    ({**GOOD, "LIN_OFI_DEPTH_P": 0.2}, ("FLOWD", 2), "non-inferiority forward"),
+    ({**GOOD, "REV_LIN": 0.35, "REV_PRICE": 0.0}, ("FLOWD", 2), "non-inferiority reverse"),
 ])
 def test_targeted_stops(gains, last, needle):
     done, reasons = run_plan(_contract(), loss_fixture(2, gains))
@@ -247,7 +319,8 @@ def test_fail_fast_never_stops_a_passable_fold():
     seen = set()
     for seed, g in CASES:
         gains = {"FLOWD": 0.05 + g, "FLOW": 0.05, "SCALAR": 0.03 + g / 2, "DEPTH_SHUF": 0.05 + g / 3,
-                 "rev_FLOWD": 0.05 + g, "REV_LIN": 0.04, "REV_PRICE": 0.04 + g / 2}
+                 "LIN_OFI_DEPTH_P": 0.05 + g * (1 - seed % 2), "rev_FLOWD": 0.05 + g, "rev_FLOW": 0.05, "rev_SCALAR": 0.03,
+                 "REV_LIN": 0.05 + g, "REV_PRICE": 0.04 + g / 2}
         fx = loss_fixture(10 + seed, gains)
         _, reasons = run_plan(contract, fx)
         outcome = decision3.stage_a3_fold(metrics_from(fx, contract), REPORTS)["outcome"]
@@ -375,3 +448,11 @@ def test_v3_contract_has_every_key_the_orchestrator_reads():
     for key in ("universe", "parent"):
         assert c[key] == v2[key], key                # same sessions -> the v2 feature and price caches are reused
     assert c["splits"]["folds"] == v2["splits"]["folds"]
+
+
+def test_export_config_describes_the_v3_encoder():
+    config = StageA3Hooks.export_config(_contract())
+    json.dumps(config)
+    assert config["depth_inputs"]["hidden_minutes_keep"] == []
+    assert config["depth_inputs"]["hidden_minutes_rule"]["branch"] == "zero all hidden depth"
+    assert "ofi" in config["reverse_head"]["targets"]
