@@ -2,9 +2,15 @@
 and the budget, the objective and its hard constraints, and the summary. The design, inputs and leak rules are fixed;
 only settings move. Data: foldA_inner (fold A's fit window; its last 63 trading days out of time); nothing from 2023+.
 
-Epochs: search trials cap at ``SEARCH_EPOCHS`` (20; pruner warm-up 6) without the cap constraint (``hit_cap`` is an
-attribute); the seed-1 re-score of the top 5 and the seed-2 confirmation run at the contract's 40 epochs with it. A
-20-epoch cap favours fast learners (e.g. a higher learning rate); the 40-epoch re-score is the guard.
+Epochs (owner 2026-12-18, replacing the 20-epoch search cap): every sweep run (search trials, the noise floor, the
+re-score, the confirmation) trains the contract's ``training.max_epochs`` (60) with the same warmup and reduce-on-plateau schedule, EMA
+weights, min epochs and patience as the frozen runs (``SEARCH_EPOCHS`` None = the contract's), and every run enforces
+the cut-short constraint (``training.truncation_rule``). One setting everywhere removes the 20-vs-40 fast-learner
+bias. ``PRUNING`` none: the lead asked for Hyperband (min 10, max 60, factor 3), but at 16 trials its two brackets
+each hand TPE about 8 trials (under TPE's 10 start-up trials: random search) and a simulation left about 5 of 16 trials
+complete, starving the pre-registered discrimination check (8 completed) and fallback rule (3 feasible of 12); cost is
+bounded instead by ``cost_gate`` (the floor's measured hours x the remaining trials, at most ``MAX_SWEEP_HOURS``). Space (lead 2026-12-18, ``N_TRIALS`` 16): learning rate, VICReg var (cov tied at 0.1 x var), dropout,
+LoRA rank; depth width and the span-1 weight fixed (``expand``).
 
 Objective (maximise) = out-of-time generalization (worst months, worst regimes, worst period), both directions: per
 direction the mean of the two worst calendar months' skill (forward over LIN, reverse over REV_LIN; months of at
@@ -20,18 +26,28 @@ import math
 
 import numpy as np
 
-SPACE = {
+SPACE = {                                     # lead 2026-12-18: narrower, 16 trials
     "learning_rate": ("log", 3e-4 * 0.3, 3e-4 * 3.0),
     "lora_rank": ("cat", (4, 8, 16)),
     "vicreg_var": ("float", 0.1, 1.0),
-    "vicreg_cov": ("float", 0.01, 0.1),
     "dropout": ("float", 0.0, 0.2),
-    "depth_width": ("cat", (0.5, 1.0, 2.0)),
-    "span1_weight": ("float", 0.4, 0.8),
 }
-SEARCH_EPOCHS, SEARCH_WARMUP = 20, 6
-CURRENT = {"learning_rate": 3e-4, "lora_rank": 8, "vicreg_var": 0.3, "vicreg_cov": 0.03, "dropout": 0.0,
-           "depth_width": 1.0, "span1_weight": 0.55}       # the frozen base design (v3.1 C4), enqueued as trial 0
+FIXED = {"depth_width": 1.0, "span1_weight": 0.55}  # the base design's values
+COV_OVER_VAR = 0.1                                   # vicreg_cov = 0.1 x vicreg_var (the base design's ratio)
+SEARCH_EPOCHS = None          # None: the contract's training.max_epochs in every run (one setting everywhere)
+PRUNING = "none"
+MAX_SWEEP_HOURS = 72.0        # lead 2026-12-18: "flag if over about 3 days"
+N_TRIALS = 16
+CURRENT = {"learning_rate": 3e-4, "lora_rank": 8, "vicreg_var": 0.3, "dropout": 0.0}   # the base design (v3.1 C4)
+
+
+def expand(params: dict) -> dict:
+    """A trial's searched settings plus the tied and fixed ones: vicreg_cov = 0.1 x vicreg_var, depth width 1.0,
+    span-1 weight 0.55."""
+    unknown = set(params) - set(SPACE)
+    if unknown or set(SPACE) - set(params):
+        raise ValueError(f"sweep settings must be exactly {sorted(SPACE)} (got {sorted(params)})")
+    return dict(params) | {"vicreg_cov": COV_OVER_VAR * float(params["vicreg_var"])} | FIXED
 
 
 def suggest(trial) -> dict:
@@ -55,11 +71,9 @@ def span_weights(span1: float) -> dict:
 
 
 def apply(params: dict, contract: dict, budget: dict) -> tuple[dict, dict]:
-    """A trial's (contract, budget): the settings replace their keys; nothing else changes."""
+    """A trial's (contract, budget): the settings (``expand``ed) replace their keys; nothing else changes."""
     import copy
-    unknown = set(params) - set(SPACE)
-    if unknown:
-        raise ValueError(f"unknown sweep settings {sorted(unknown)}")
+    params = expand(params)
     c, b = copy.deepcopy(contract), dict(budget)
     c["model"]["options"].update(lora_rank=int(params["lora_rank"]), dropout=float(params["dropout"]),
                                  depth_width=float(params["depth_width"]))
@@ -112,7 +126,77 @@ def noise_floor(results: list[dict], n_min: int = NOISE_SEEDS) -> dict:
         out[k] = float(np.std(vals, ddof=1))
     if not out["value"] > 0:
         raise RuntimeError("noise floor: a zero seed SD of the objective means the seeds are not wired (fail closed)")
-    return {"seed_sd": out, "n": len(results)}
+    full = {}
+    for k in FULL_BLOCK:                  # the full block's mean skill: training noise without window sampling
+        vals = [float(r[k]) for r in results if _finite(r.get(k))]
+        full[k] = float(np.std(vals, ddof=1)) if len(vals) >= 2 else None
+    direction = {}
+    for d in ("forward", "reverse"):      # lead 2026-12-18: each direction's share of the objective, separately
+        vals = [float(r[f"{d}_worst2_month"]) - float(r[f"{d}_regime_penalty"]) for r in results
+                if _finite(r.get(f"{d}_worst2_month")) and _finite(r.get(f"{d}_regime_penalty"))]
+        direction[d] = float(np.std(vals, ddof=1)) if len(vals) >= n_min else None
+    return {"seed_sd": out, "n": len(results), "full_block_seed_sd": full, "direction_seed_sd": direction}
+
+
+FULL_BLOCK = ("skill_vs_lin", "reverse_vs_rev_lin")
+SEED_ROW = TERMS + FULL_BLOCK + ("best_epoch", "epochs_run", "min_epochs", "max_epochs", "stop_reason",
+                                 "tail_improvement", "best_at_cap", "hours")
+STABILITY_TARGETS = {"max_seed_sd": 0.05}     # lead 2026-12-18: the floor the sweep needs before any TPE trial
+
+
+def run_hours(history: list, eval_seconds: float) -> float | None:
+    """A run's cost from its persisted per-epoch wall times (``epoch_seconds``; ``seconds`` for older records), so a
+    run finished or resumed before this call still counts in full, plus this call's evaluation time. None when an
+    epoch has no finite time (the cost gate then fails closed)."""
+    secs = [h.get("epoch_seconds", h.get("seconds")) for h in history]
+    if not history or not all(_finite(s) for s in secs) or not _finite(eval_seconds):
+        return None
+    return float(sum(secs) + eval_seconds) / 3600
+
+
+def cost_gate(floor_hours: list, n_remaining: int, max_hours: float = MAX_SWEEP_HOURS) -> dict:
+    """Expected time of the remaining trials: the noise floor's mean measured hours per run (the base design, same
+    budget) x ``n_remaining``. Fails closed: a floor without finite hours is not ok."""
+    hours = [float(h) for h in floor_hours if _finite(h)]
+    if not hours or len(hours) != len(floor_hours):
+        return {"ok": False, "why": "the floor runs carry no measured hours", "n_remaining": n_remaining}
+    per = float(np.mean(hours))
+    total = per * n_remaining
+    return {"ok": bool(total <= max_hours), "hours_per_trial": per, "max_hours_per_trial": float(max(hours)),
+            "n_remaining": n_remaining, "expected_hours": total, "max_hours": max_hours}
+
+
+def floor_gate(floor: dict, tiny: bool) -> str | None:
+    """Lead 2026-12-18: no TPE trial on a floor that misses the stability targets. Returns the refusal (None to go on).
+    ``--tiny`` (a plumbing check at 2 epochs, where nothing can converge) goes on, loudly."""
+    targets = floor.get("targets") if isinstance(floor, dict) else None
+    if isinstance(targets, dict) and targets.get("met") is True:
+        return None
+    why = f"noise floor misses the stability targets: {targets}; report back before resuming"
+    return None if tiny else why
+
+
+def stability_targets(floor: dict, runs: list[dict], max_seed_sd: float = STABILITY_TARGETS["max_seed_sd"]) -> dict:
+    """Lead 2026-12-18: the objective's seed SD at most ``max_seed_sd``, and each direction's (forward and reverse:
+    worst-2-month minus regime penalty) too (a reverse SD above it with the forward within it means the reverse head
+    needs fixing first); no seed cut short at the cap (``best_at_cap`` under ``training.truncation_rule`` must be
+    exactly False); no seed stopped before its ``min_epochs``. Fails closed: a missing or malformed value misses."""
+    misses = []
+    sd = floor["seed_sd"]["value"]
+    if not (_finite(sd) and sd <= max_seed_sd):
+        misses.append(f"objective seed SD {sd} > {max_seed_sd}")
+    for d in ("forward", "reverse"):
+        v = (floor.get("direction_seed_sd") or {}).get(d)
+        if not (_finite(v) and v <= max_seed_sd):
+            misses.append(f"{d} seed SD {v} > {max_seed_sd}")
+    for r in runs:
+        seed = r.get("seed")
+        if r.get("best_at_cap") is not False:
+            misses.append(f"seed {seed}: cut short at the cap (best_at_cap {r.get('best_at_cap')!r})")
+        ran, need = r.get("epochs_run"), r.get("min_epochs")
+        if not (isinstance(ran, int) and isinstance(need, int) and ran >= need):
+            misses.append(f"seed {seed}: ran {ran!r} epochs, min_epochs {need!r}")
+    return {"met": not misses, "misses": misses, "max_seed_sd": max_seed_sd}
 
 
 def discrimination(values: list[float], seed_sd: float, k_min: int = 8, ratio: float = 2.0) -> dict:
@@ -149,8 +233,8 @@ def evaluate(*, forward: dict, reverse: dict, swap_forward: float, swap_reverse:
     constraints as continuous margins for Optuna (each <= 0 when satisfied). The depth swap is a constraint only (a
     model fragile to wrong depth would raise it without predicting better). ``value`` is None only when a metric is
     missing or non-finite (the caller FAILs the trial). ``feasible`` is the HARD verdict that ``top_feasible``, the
-    re-score, ``pick`` and the confirmation use. Search trials (``enforce_cap`` False, the 20-epoch cap) record
-    ``hit_cap``; the 40-epoch runs enforce it. ``gate`` carries the smoke gate's own items (``GATE_KEYS``)."""
+    re-score, ``pick`` and the confirmation use. ``enforce_cap`` False only records ``hit_cap`` (legacy); every
+    v3.2 sweep run enforces it. ``gate`` carries the smoke gate's own items (``GATE_KEYS``)."""
     reasons = []
     if not (_finite(rank_min) and _finite(max_ratio) and max_ratio >= 1.0):
         reasons.append("contract constants (rank_min, max_ratio) malformed")
@@ -256,7 +340,7 @@ def pick_over_base(chosen: dict, base_min: float, seed_sd: float, k: float = 2.0
 
 
 def pick(rescored: dict) -> dict:
-    """The final pick from the re-scored top trials: ``{number: [value_block_A, value_block_P]}`` (seed 1, 40 epochs,
+    """The final pick from the re-scored top trials: ``{number: [value_block_A, value_block_P]}`` (seed 1, max_epochs,
     on fold A's out-of-time block and on the second-period block; -inf unless HARD-feasible) -> the best MINIMUM over
     the two blocks among trials feasible on both (owner: worst period, not the mean). Ties go to the lower trial
     number. ``order`` (best first) is the confirmation's fallback order."""
@@ -268,7 +352,7 @@ def pick(rescored: dict) -> dict:
 
 
 def rescore(top: list[dict], run, scores: dict) -> dict:
-    """The top trials re-scored with seed 1 at 40 epochs on both blocks (resumable: ``scores`` holds the finished
+    """The top trials re-scored with seed 1 at max_epochs on both blocks (resumable: ``scores`` holds the finished
     ones, keyed by str(number)); ``run(trial, block)`` -> the result dict; a run that is not HARD-feasible scores
     -inf (``seed_value``)."""
     for t in top:
@@ -279,7 +363,7 @@ def rescore(top: list[dict], run, scores: dict) -> dict:
 
 
 def confirm_with_fallback(order: list, run) -> dict:
-    """The confirmation (seed 2, stride 1, 40 epochs, cap enforced) in the pick's order: the first trial whose
+    """The confirmation (seed 2, stride 1, max_epochs, cap enforced) in the pick's order: the first trial whose
     confirmation is feasible is frozen. If none is, nothing from the sweep is frozen: the base design stays (the
     contract's current values), stated as such. ``run(number)`` -> the confirmation result dict."""
     tried = []

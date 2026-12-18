@@ -824,13 +824,53 @@ Disclosure: this replaces a pre-registered primary after flow-v3b's fold-0 loss 
 
 ### Budget scaled to data
 
-Frozen runs (`training`): max_epochs 40 and patience 5 on the fit data's chronologically last validation tail, the
+Frozen runs (`training`): max_epochs 40 and patience 5 until 2026-12-18 (since then 60 epochs with the stopping rule of
+"Training stability") on the fit data's chronologically last validation tail, the
 best-validation-epoch state kept, an epoch covering `epoch_rows_fraction` = 0.2 of the fold's training rows
 (`stage_a3.fold_budget_v32`, inside `steps_per_epoch_bounds`). A fold refuses before training if 40 x (steps x the
 smoke's seconds per step + its evaluation and learning-curve seconds) + end-of-run seconds exceeds 1.5 x
-`budget_hours_per_run` (8.0 h), so the clock never binds before the cap: fold B (about 240-260k training rows, about
-400 steps per epoch at about 1.5 s) is up to about 8 h. The smoke's underfit check STOPs when the cap, not patience,
-ended FLOWD s0's run (it used every epoch and its best epoch is within `patience` of the cap).
+`budget_hours_per_run` (8.0 h; 12.0 h at 60 epochs), so the clock never binds before the cap: fold B (about 240-260k
+training rows, about 400 steps per epoch at about 1.5 s) is up to about 8 h at 40 epochs (about 12 h at 60). The smoke's underfit check STOPs when the cap, not patience,
+ended FLOWD s0's run (v3.1: it used every epoch and its best epoch is within `patience` of the cap; v3.2: the next section's
+rule).
+
+### Training stability (lead and owner decisions, 2026-12-18)
+
+The sweep's first noise floor (the base design, 4 seeds, 20 epochs) had an objective seed SD of 0.143, far above any
+spread the discrimination check could beat. The seed SD of the full out-of-time block's mean skill (0.039 forward over
+LIN, 0.101 reverse over REV_LIN) matched the worst-2-month statistic's (0.041, 0.103), so the noise comes from
+training, not window sampling (the 2023 fallback blocks would not fix it). Three seeds peaked at the 20-epoch cap
+while still descending; the fourth was stopped by patience 5 on a temporary plateau (best epoch 7, stopped at 12,
+validation 0.503 against 0.42-0.43; its reverse skill 0.017 against 0.18-0.24).
+
+One setting in every run: the noise floor, the sweep trials, the re-score, the confirmation, the walk-forward and the
+final run (`flow_cause/stability.py`; all from `training` in the contract, in every frozen budget and run identity):
+
+- **max_epochs 60**; early stopping on the EMA validation loss decides when a run ends.
+- **LR schedule**: a 1-epoch linear warmup, then reduce-on-plateau on the EMA validation loss (x0.5 after 3 epochs
+  without a new best, down to 0.05x the learning rate). A cosine schedule over 60 was rejected: early stopping would
+  end runs around epoch 30 before the rate had come down, adding seed noise.
+- **EMA weights**: an exponential moving average of the trainable weights with a 2.5-epoch time constant (per-step
+  decay 1 - 1/(2.5 x steps per epoch): 0.999 at fold B's ~400 steps, 0.9965 at the sweep block's 114), warmed up.
+  Every evaluation (validation loss, readout, learning curves), the best-epoch selection and the saved state use the
+  EMA weights; the optimizer steps the raw ones.
+- **Stop**: not before 20 epochs (`min_epochs`, fixed: it protects against plateau kills such as the seed above
+  without forcing long runs); then when the rate is at its floor AND 8 epochs passed without a new best (`patience`),
+  or at 60. Best-checkpoint selection is unchanged.
+- `budget_hours_per_run` 12.0 (was 8.0 at 40 epochs): the fold refusal bound follows the 60-epoch upper bound.
+
+"Cut short" (`best_at_cap`, `training.truncation_rule`): a run is cut short only if it reached max_epochs AND its
+running-best validation loss fell by more than 1% (relative) over its last 20% of epochs (still descending at the
+end; flagged and reported, expected to be rare). Contracts without the schedule keep the patience-window rule. The
+other underfit test is unchanged (FLOWD must beat LIN on its own training rows). Overfit guard: early stopping on
+the EMA validation loss, plus the unchanged train vs out-of-time gap constraint.
+
+The noise floor is re-run under a new study name (`flow_cause_v32_settings_s_*`) and reports, per seed, the value,
+its terms, the full-block skill in both directions, the best epoch, the stop reason and the tail improvement, and the
+seed SD of each direction (worst-2-month minus regime penalty) beside the objective's. Targets before any TPE trial
+(`sweep32.stability_targets`, `sweep32.floor_gate`): the objective's seed SD <= 0.05 and each direction's <= 0.05
+(a reverse SD above it with the forward within it means the reverse head is fixed first: loss weight or target
+scaling), no seed cut short, no seed stopped before its min epochs. A floor that misses a target stops the search.
 
 ### Attempts (foldA_inner, seed 0 unless stated; stride 2; v3.1 budget 91 steps x 12 epochs)
 
@@ -903,17 +943,18 @@ Skipped for now (owner); it can run later as information only (25 / 50 / 100% of
 ### Chosen configuration
 
 One design, with depth, fully trained (owner, 2026-12-17): v3.1's C4 configuration (alpha init 1.0, the linear delta
-channel, VICReg var 0.3 / cov 0.03), the depth module as is (every presentation lever off), max_epochs 40 / patience 5,
+channel, VICReg var 0.3 / cov 0.03), the depth module as is (every presentation lever off), max_epochs 40 / patience 5 (from 2026-12-18 the 60-epoch
+setting of "Training stability"),
 the rows-scaled budget, the walk-forward from 2020-12-01 on the extended corpus. Why: the swap test showed the base
 design reads depth content out of time (+0.015 [+0.008, +0.023]); H0 found no 2021->2022 shift (training variance),
 removing the main reason for R30; every base attempt was cut at the 12-epoch cap, so its tie with LIN is
 inconclusive.
 
 Settings sweep (contract `settings_sweep`; `scripts/chronos/chronos2_flow_cause_sweep.py`, `flow_cause/sweep32.py`):
-24 Optuna trials over the learning rate (0.3x-3x), LoRA rank {4, 8, 16}, VICReg var [0.1, 1.0] / cov [0.01, 0.1],
-dropout [0, 0.2] on the token embedding, depth-module width {0.5x, 1x, 2x} and the span-1 weight [0.4, 0.8]. The
-ranges stay as specified: the attempts showed VICReg and the learning-rate scale move the model (rank 14.8 -> 37.6,
-skill -0.24 -> -0.005) and gave no evidence that the other ranges are too narrow.
+16 Optuna trials (lead, 2026-12-18; narrowed from 24 over seven settings) over the learning rate (0.3x-3x), LoRA rank
+{4, 8, 16}, VICReg var [0.1, 1.0] (cov tied at 0.1 x var, the base design's ratio) and dropout [0, 0.2] on the token
+embedding; the depth-module width (1.0) and the span-1 weight (0.55) are fixed at the base design's values. The
+attempts showed VICReg and the learning-rate scale move the model (rank 14.8 -> 37.6, skill -0.24 -> -0.005).
 
 **Sweep objective = out-of-time generalization (worst month, worst regime, worst period), both directions.** Per
 direction, the mean of the two worst calendar months' skill on the out-of-time block (forward over LIN, reverse over
@@ -923,17 +964,22 @@ midday / last hour, up / down r0)); the value is the sum of the two directions a
 are (a missing metric FAILs the trial). The depth swap is NOT rewarded (a model fragile to wrong depth would raise
 it without predicting better); it is a constraint. Constraints go to Optuna's constrained TPE as continuous margins
 (rank, the overfit ratio, skill over LIN, the worst half-month window's upper bound, the forward swap's floor and
-lower bound, the reverse swap, the reverse head over REV_PRICE, underfit, collapse, and the cap at 40 epochs), so TPE
+lower bound, the reverse swap, the reverse head over REV_PRICE, underfit, collapse, and the cut-short rule), so TPE
 learns toward the feasible region; the re-score, the pick and the confirmation select only fully feasible runs.
-Search trials: seed 0, stride 2, 20 epochs (the cap recorded as `hit_cap`), pruned by a median pruner (4 start-up
-trials, warm-up 6) on -(validation forward pinball + validation reverse loss, each over its epoch-0 value); pruned
-trials are never picked. Trial 0 is the base design; then the base design runs at seed 1 with the same scoring (the
-noise floor: the seed SD of the objective and of each term). After 8 completed trials the objective's SD across
+Search trials: seed 0, stride 2, the contract's 60 epochs with the frozen runs' schedule, EMA, min epochs and
+stopping rule, the cut-short constraint enforced (owner 2026-12-18; this replaced a 20-epoch search cap and its
+fast-learner bias), not pruned. Hyperband considered (epochs 10 to 60, factor 3); rejected at n=16 because at 16
+trials its two brackets hand the constrained TPE about 8 trials each (under TPE's 10 start-up trials: random search)
+and a simulation left about 5 of 16 trials complete, starving the pre-registered discrimination check (8 completed)
+and fallback rule (3 feasible after 12). Cost is bounded instead (`sweep32.cost_gate`): after the noise floor, its
+mean measured hours per run x the remaining trials must be at most 72 h, else the search stops and reports. Trial 0 is the base design; then the base design runs at seeds 1-3 with the same scoring (the
+noise floor: the seed SD of the objective and of each term; it must meet the stability targets of "Training
+stability"). After 8 completed trials the objective's SD across
 trials must be at least 2x the seed SD, else the search stops. The top 5 feasible trials are re-scored with seed 1 at
-40 epochs (cap enforced) on block A and on a second out-of-time block from another period (block P); the pick is the
-best MINIMUM of the two blocks among trials feasible on both; the pick is confirmed with seed 2 at stride 1 and 40
-epochs on block A (the first feasible confirmation in the pick's order is frozen; if none, the base design stays).
-Bias, noted: the 20-epoch cap and the equal-epoch pruner favour fast learners; the 40-epoch two-block re-score is the
+the contract's max_epochs (cap enforced) on block A and on a second out-of-time block from another period (block P); the pick is the
+best MINIMUM of the two blocks among trials feasible on both; the pick is confirmed with seed 2 at stride 1 and the
+contract's max_epochs on block A (the first feasible confirmation in the pick's order is frozen; if none, the base design stays).
+Bias, noted: the equal-epoch pruner favours fast learners; the full-length two-block re-score is the
 guard. Pre-registered: the walk-forward runs ONCE on the chosen settings; no retuning after any 2023-2025 result.
 
 ### Sweep data and its consequence for the walk-forward
@@ -962,7 +1008,7 @@ cd <REPO_DIR>
 export HF_HOME=<HF_HOME> HF_HUB_OFFLINE=1
 COMMON=(--data-dir <EXTENDED_DATA_DIR> --l1-parquet <ORDERBOOK_PARQUET_DIR> --reuse-cache-dir <EXTENDED_CACHE_ROOT>)
 # 1. the settings sweep (settings_sweep.blocks.primary), then the re-score, the confirmation and the summary; resumable
-.venv/bin/python -I scripts/chronos/chronos2_flow_cause_sweep.py search --n-trials 24 --study-dir <STUDY_DIR> --work-dir <WORK_DIR> "${COMMON[@]}"
+.venv/bin/python -I scripts/chronos/chronos2_flow_cause_sweep.py search --n-trials 16 --study-dir <STUDY_DIR> --work-dir <WORK_DIR> "${COMMON[@]}"
 .venv/bin/python -I scripts/chronos/chronos2_flow_cause_sweep.py rescore --top 5 --study-dir <STUDY_DIR> --work-dir <WORK_DIR> "${COMMON[@]}"
 .venv/bin/python -I scripts/chronos/chronos2_flow_cause_sweep.py confirm --study-dir <STUDY_DIR> --work-dir <WORK_DIR> "${COMMON[@]}"
 .venv/bin/python -I scripts/chronos/chronos2_flow_cause_sweep.py summary --study-dir <STUDY_DIR> --work-dir <WORK_DIR> "${COMMON[@]}"

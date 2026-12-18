@@ -22,6 +22,8 @@ import torch
 
 from .lin import fit_lin, predict_lin
 from .model import F_ARMS, ArmModel, FlowEncoder, assert_only_flow_trainable, loss_terms
+from .stability import (STABILITY_KEYS, Ema, at_floor, check_stability, ema_decay, may_stop, plateau_update,
+                        stop_reason, warmup_factor)
 from .stats import ridge_fit_cv, ridge_predict
 
 
@@ -105,6 +107,13 @@ def run_identity(**fields) -> str:
     return hashlib.sha256(json.dumps(fields, sort_keys=True, default=str).encode()).hexdigest()
 
 
+def _stability(budget: dict) -> dict | None:
+    """The budget's stability settings (contract v3.2), validated; None when it carries none (older contracts train
+    as before). Some but not all of the keys is malformed (fail closed)."""
+    present = [k for k in STABILITY_KEYS if k in budget]
+    return check_stability(budget) if present else None
+
+
 def build_for(family, arm: str, backbone_factory, device: str, builder):
     """The family's model; contract v3.1 passes the fold's model options (from the contract via the builder)."""
     options = getattr(builder, "model_options", None)
@@ -174,6 +183,14 @@ def train_arm(*, arm: str, seed: int, builder, out_dir: str | Path, budget: dict
         model.encoder.load_flow_state(warm_state)
     params = [p for p in model.parameters() if p.requires_grad]
     opt = torch.optim.AdamW(params, lr=budget["learning_rate"], weight_decay=budget["weight_decay"])
+    stab = _stability(budget)                   # contract v3.2: LR schedule, EMA weights, min epochs (else None)
+    ema = Ema(model, ema_decay(stab["ema_tau_epochs"], budget["steps_per_epoch"])) if stab else None
+    min_ep = stab["min_epochs"] if stab else 0
+    sched = stab["lr_schedule"] if stab else None
+    lr_scale, plateau_bad = 1.0, 0              # reduce-on-plateau state (v3.2), saved with the trainer state
+
+    def floor_now() -> bool:                    # older contracts: no schedule, the stop rule is patience alone
+        return at_floor(lr_scale, sched) if sched else True
     n_train = len(rows["train"]["s"])
     val_idx = subset(len(rows["validation"]["s"]), budget["val_rows"], seed=7)
     fit_idx = subset(n_train, budget["readout_rows"], seed=11)
@@ -189,13 +206,17 @@ def train_arm(*, arm: str, seed: int, builder, out_dir: str | Path, budget: dict
         opt.load_state_dict(saved["optimizer"])
         history, start, best, bad = saved["history"], saved["epoch"], saved["best"], saved["bad"]
         best_state, readout_init = saved["best_state"], saved["readout_init"]
+        if ema is not None:
+            ema.load_state_dict(saved["ema"])
+            lr_scale, plateau_bad = float(saved["lr_scale"]), int(saved["plateau_bad"])
         log(f"{arm} seed {seed}: resumed at epoch {start}")
     has_flow = model.encoder is not None
     READOUT_LAMBDAS.clear()
     if has_flow and readout_init is None:
         readout_init = readout_mse(builder, model, arm, device, fit_idx, val_idx, family)
     clock = time.time()
-    for epoch in range(start, budget["max_epochs"] if bad < budget["patience"] else start):
+    stopped = start > 0 and may_stop(start, bad, budget["patience"], min_ep, floor_now())
+    for epoch in range(start, start if stopped else budget["max_epochs"]):
         set_train_mode(model)
         rng = np.random.default_rng(seed * 100_003 + epoch)
         totals = {}
@@ -207,20 +228,31 @@ def train_arm(*, arm: str, seed: int, builder, out_dir: str | Path, budget: dict
                                                      budget=budget), device)
             else:
                 batch = to_device(builder.batch("train", index, arm), device)
+            if stab:                            # warmup (global step) x the plateau scale (trainer state)
+                rate = budget["learning_rate"] * lr_scale * warmup_factor(
+                    epoch * budget["steps_per_epoch"] + step, round(sched["warmup_epochs"] * budget["steps_per_epoch"]))
+                for group in opt.param_groups:
+                    group["lr"] = rate
             terms = family.terms(model, batch, weights, train=True)
             opt.zero_grad(set_to_none=True)
             terms["total"].backward()
             torch.nn.utils.clip_grad_norm_(params, 1.0)
             opt.step()
+            if ema is not None:
+                ema.update(model)
             for k, v in terms.items():
                 totals[k] = totals.get(k, 0.0) + float(v)
         train_terms = {k: v / budget["steps_per_epoch"] for k, v in totals.items()}
+        if ema is not None:
+            ema.swap(model)                     # evaluate, select and save the EMA weights; train the raw ones
         val = _validation_loss(model, builder, val_idx, arm, device, weights, family)
         if not (np.isfinite(train_terms["total"]) and np.isfinite(val)):
             raise RuntimeError(f"{arm} seed {seed} epoch {epoch}: non-finite loss (train "
                                f"{train_terms['total']}, val {val}); stopping this run")
         record = {"epoch": epoch, "train": train_terms, "val_ssl": val,
                   "seconds": time.time() - t0, "alpha": _alpha(model)}
+        if stab:
+            record["lr_end"] = float(opt.param_groups[0]["lr"])
         if has_flow:
             record["readout_val_mse"] = readout_mse(builder, model, arm, device, fit_idx, val_idx, family)
         if hasattr(family, "epoch_curves"):     # report only: forward pinball at span 1, fixed train rows vs val
@@ -231,6 +263,12 @@ def train_arm(*, arm: str, seed: int, builder, out_dir: str | Path, budget: dict
             record["best"] = True
         else:
             bad += 1
+        if sched:                               # reduce-on-plateau on the EMA validation loss, for the next epoch
+            lr_scale, plateau_bad = plateau_update(lr_scale, plateau_bad, improved, sched)
+            record["lr_scale_next"] = lr_scale
+        if ema is not None:
+            ema.swap(model)                     # raw weights back for the next epoch's steps
+        record["epoch_seconds"] = time.time() - t0      # wall time incl. readout and curves (persisted: survives resume)
         history.append(record)
         # per-epoch curve on disk, so a run that is stopped or interrupted still shows how far it got
         _atomic_json(out_dir / "history.json", {"arm": arm, "seed": seed, "history": history,
@@ -241,10 +279,12 @@ def train_arm(*, arm: str, seed: int, builder, out_dir: str | Path, budget: dict
         _atomic_torch(state_path, {"identity": identity, "model": _trainable_state(model),
                                    "optimizer": opt.state_dict(), "history": history,
                                    "epoch": epoch + 1, "best": best, "bad": bad,
-                                   "best_state": best_state, "readout_init": readout_init})
+                                   "best_state": best_state, "readout_init": readout_init,
+                                   "ema": ema.state_dict() if ema is not None else None,
+                                   "lr_scale": lr_scale, "plateau_bad": plateau_bad})
         if on_epoch is not None:                # v3.2 sweep: report the epoch to a pruner (may raise to stop the run)
             on_epoch(epoch, record)
-        if bad >= budget["patience"]:
+        if may_stop(epoch + 1, bad, budget["patience"], min_ep, floor_now()):
             break
     if best_state is None:
         raise RuntimeError(f"{arm} seed {seed}: no finite validation epoch to select")
@@ -252,7 +292,10 @@ def train_arm(*, arm: str, seed: int, builder, out_dir: str | Path, budget: dict
     best_epoch = [h["epoch"] for h in history if h.get("best")][-1]
     report = {"arm": arm, "seed": seed, "identity": identity, "history": history,
               "best_epoch": best_epoch, "best_val_ssl": best,
-              "elapsed_seconds": time.time() - clock}
+              "elapsed_seconds": time.time() - clock,
+              "epochs_run": len(history), "stop_reason": stop_reason(len(history), budget["max_epochs"])}
+    if stab:
+        report.update(min_epochs=min_ep, ema_decay=ema.decay, stability=stab)
     if has_flow:
         readout_best = readout_mse(builder, model, arm, device, fit_idx, val_idx, family)
         from .stats import RIDGE_GRID

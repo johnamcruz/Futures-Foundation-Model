@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Contract v3.2 settings sweep (Optuna constrained TPE, SQLite study, median pruner; one job on the GPU).
+"""Contract v3.2 settings sweep (Optuna constrained TPE, SQLite study, no pruner; one job on the GPU).
 
-  search   --n-trials 24   trial 0 = the base design (seed 0); then the noise floor (the base design at seed 1, an
-                           extra measured run); then TPE trials (seed 0, 20 epochs, the cap recorded); after 8 completed
+  search   --n-trials 16   trial 0 = the base design (seed 0); then the noise floor (the base design at seeds 1-3,
+                           extra measured runs; it must meet sweep32.stability_targets); then TPE trials (seed 0, the
+                           contract's max_epochs, the cut-short constraint enforced); after 8 completed
                            trials the discrimination check, and the pre-registered fallback trigger, may STOP the search
-  rescore  --top 5         the top feasible trials with seed 1 at 40 epochs (cap enforced) on block A and block P;
+  rescore  --top 5         the top feasible trials with seed 1 at max_epochs (cap enforced) on block A and block P;
                            the pick = the best MINIMUM of the two blocks among trials feasible on both
-  confirm                  the pick (then the fallback order) with seed 2 at stride 1 and 40 epochs on block A
+  confirm                  the pick (then the fallback order) with seed 2 at stride 1 and max_epochs on block A
   summary                  top trials, pruned trials and their epochs, importances, noise floor, discrimination, pick
 
 Objective (settings_sweep.objective): out-of-time generalization, both directions. The blocks come from
@@ -22,15 +23,18 @@ import os
 from functools import partial
 from pathlib import Path
 import sys
+import time
 
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from futures_foundation.finetune.classifiers.chronos2.flow_cause import sweep32  # noqa: E402
+from futures_foundation.finetune.classifiers.chronos2.flow_cause.stability import (  # noqa: E402
+    carry)
 from futures_foundation.orchestration.flow_cause import Runner, default_paths  # noqa: E402
 
-STUDY_BASE = "flow_cause_v32_settings_g"     # the generalization objective (earlier studies stay in the DB, unused)
+STUDY_BASE = "flow_cause_v32_settings_s"     # stability fix (schedule, EMA, min epochs); earlier studies stay in the DB
 
 
 def parser():
@@ -42,10 +46,9 @@ def parser():
     p.add_argument("--reuse-cache-dir", type=Path, action="append", default=[])
     p.add_argument("--study-dir", type=Path, required=True, help="the study's SQLite file and trial outputs live here")
     p.add_argument("--design", choices=("primary", "fallback"), default="primary")
-    p.add_argument("--n-trials", type=int, default=24)
+    p.add_argument("--n-trials", type=int, default=sweep32.N_TRIALS)
     p.add_argument("--top", type=int, default=5)
     p.add_argument("--stride", type=int, default=2)
-    p.add_argument("--warmup", type=int, default=sweep32.SEARCH_WARMUP)
     p.add_argument("--device", default="mps", choices=("mps", "cpu", "cuda"))
     p.add_argument("--tiny", action="store_true", help="pre-launch pipeline check only: 2 epochs of 5 steps (throwaway "
                                                        "--study-dir; never for the real sweep)")
@@ -67,7 +70,7 @@ def open_study(args):
         study_name=study_name(args), storage=storage, direction="maximize", load_if_exists=True,
         sampler=optuna.samplers.TPESampler(seed=sweep32.sampler_seed(20261217, n),
                                            constraints_func=sweep32.constraints_func),
-        pruner=optuna.pruners.MedianPruner(n_startup_trials=4, n_warmup_steps=args.warmup))
+        pruner=optuna.pruners.NopPruner())        # sweep32.PRUNING: no pruner (contract settings_sweep.pruning)
 
 
 def trial_rows(study) -> list:
@@ -92,8 +95,8 @@ class Sweep:
         self.built = {}
         self.dir = args.study_dir / study_name(args)
         self.study = open_study(args)
-        guard = {"design": args.design, "stride": args.stride, "warmup": args.warmup, "tiny": args.tiny,
-                 "search_epochs": sweep32.SEARCH_EPOCHS, "contract_sha256": self.contract["_sha256"],
+        guard = {"design": args.design, "stride": args.stride, "pruner": sweep32.PRUNING, "tiny": args.tiny,
+                 "search_epochs": self.contract["training"]["max_epochs"], "contract_sha256": self.contract["_sha256"],
                  "code_sha256": r.code_sha(), "blocks": json.dumps(self.blocks, sort_keys=True)}
         held = {k: self.study.user_attrs.get(k) for k in guard}
         if all(v is None for v in held.values()):
@@ -119,6 +122,7 @@ class Sweep:
         out = {k: tr[k] for k in ("batch_size", "learning_rate", "weight_decay", "max_epochs", "patience", "val_rows",
                                   "readout_rows")} | {"steps_per_epoch": steps, "span_weights": dict(tr["span_weights"]),
                                                       "train_rows": len(rows["s"]), "stride": stride}
+        out = carry(out, tr, required=True)          # v3.2: LR schedule, EMA weights, min epochs (fail closed)
         if self.args.tiny:
             out.update(max_epochs=2, steps_per_epoch=5, val_rows=500, readout_rows=1000)
         return out, rows
@@ -142,6 +146,7 @@ class Sweep:
                         family=StageA32Family, log=self.runner.log)
         train(arm="LIN", seed=0, out_dir=out / "LIN_seed0", identity=ident("LIN"))
         train(arm="FLOWD", seed=seed, out_dir=out / f"FLOWD_seed{seed}", identity=ident("FLOWD"), on_epoch=report)
+        evaluated = time.time()             # the run's training time comes from its persisted history (resume-safe)
         ev = contract["evaluation"]
         draws = ev["bootstrap_draws"]
         truth = evaluate3.reverse_truth(b)
@@ -152,7 +157,8 @@ class Sweep:
         sc = evaluate3.scorecard(out, b, {"LIN": (("FLOWD", seed), ("LIN", 0))}, draws=draws)
         sw = evaluate3.swap_test(out, b, [seed], draws=draws, sesoi=ev["sesoi"]["forward"]["DEPTH_SHUF"])
         rev_price = 1 - rf.sum() / evaluate3.reverse_loss(out, b, "REV_PRICE", 0, truth).sum()
-        gen = evaluate3.generalization(out, b, "FLOWD", seed, max_epochs=budget["max_epochs"], patience=budget["patience"])
+        gen = evaluate3.generalization(out, b, "FLOWD", seed, max_epochs=budget["max_epochs"], patience=budget["patience"],
+                                       truncation=evaluate3.truncation_rule(contract["training"]))
         col = ev["collapse"]
         cc = collapse_check(load_preds(out, "FLOWD", [seed])[0]["test_zf"], rank_min=col["effective_rank_min"],
                             std_min=col["std_min"], std_frac=col["std_frac"])
@@ -168,6 +174,9 @@ class Sweep:
                   "swap_reverse_lower": sw["reverse"]["lower"], "underfit": gen["underfit"],
                   "reverse_vs_rev_price": float(rev_price)})
         history = json.loads((out / f"FLOWD_seed{seed}" / "history.json").read_text())["history"]
+        res.update(epochs_run=gen.get("epochs_run"), stop_reason=gen.get("stop_reason"),
+                   tail_improvement=gen.get("tail_improvement"), best_at_cap=gen.get("best_at_cap"),
+                   min_epochs=budget["min_epochs"], hours=sweep32.run_hours(history, time.time() - evaluated))
         res.update(seed=seed, stride=stride, block=block, max_epochs=budget["max_epochs"], best_epoch=gen.get("best_epoch"),
                    gap_trend=sweep32.gap_trend(history), forward_windows=forward["windows"],
                    reverse_windows=reverse["windows"], forward_slices=forward["slices"], reverse_slices=reverse["slices"],
@@ -187,10 +196,10 @@ class Sweep:
             if epoch == 0 and not first:
                 first.update(record)                  # the base trial itself
             trial.report(sweep32.pruner_value_both(record, first), epoch)
-            if trial.should_prune():
+            if params != sweep32.CURRENT and trial.should_prune():     # the base design's trial is never pruned
                 import optuna
                 raise optuna.TrialPruned(f"pruned at epoch {epoch}")
-        res = self.run_trial(params, 0, out, self.args.stride, "A", report, sweep32.SEARCH_EPOCHS, enforce_cap=False)
+        res = self.run_trial(params, 0, out, self.args.stride, "A", report, sweep32.SEARCH_EPOCHS)
         for k, v in json.loads(json.dumps(res, default=float)).items():       # plain JSON types (numpy -> float)
             trial.set_user_attr(k, v if not isinstance(v, float) or math.isfinite(v) else str(v))
         if res["value"] is None:          # a missing or non-finite metric: FAIL the trial (excluded), never a value
@@ -236,8 +245,10 @@ def noise_floor(s: Sweep) -> dict:
     runs = [base[0]["attrs"]]
     for seed in range(1, sweep32.NOISE_SEEDS):           # extra measured runs, not trials
         runs.append(s.run_trial(dict(sweep32.CURRENT), seed, s.dir / f"noise_base_seed{seed}", s.args.stride, "A", None,
-                                sweep32.SEARCH_EPOCHS, enforce_cap=False))
-    out = sweep32.noise_floor(runs) | {"runs": [{k: r.get(k) for k in sweep32.TERMS} for r in runs]}
+                                sweep32.SEARCH_EPOCHS))
+    floor = sweep32.noise_floor(runs)
+    rows = [{"seed": r.get("seed"), **{k: r.get(k) for k in sweep32.SEED_ROW}} for r in runs]
+    out = floor | {"runs": rows, "targets": sweep32.stability_targets(floor, rows)}
     path.write_text(json.dumps(out, indent=1, default=float))
     return out
 
@@ -251,7 +262,18 @@ def search(s: Sweep, args) -> None:
     finished = lambda: sum(t.state.name in ("COMPLETE", "PRUNED") for t in s.study.trials)
     if not any(t["state"] == "COMPLETE" and t["params"] == sweep32.CURRENT for t in s.trials()):
         s.study.optimize(s.objective, n_trials=1, catch=(RuntimeError,))        # trial 0: the base design
-    seed_sd = noise_floor(s)["seed_sd"]["value"]
+    floor = noise_floor(s)
+    refusal = sweep32.floor_gate(floor, args.tiny)       # lead 2026-12-18: no TPE trial on an unstable floor
+    if refusal:
+        raise SystemExit(refusal)
+    if not floor.get("targets", {}).get("met"):
+        s.runner.log(f"TINY: the stability targets are not met ({floor.get('targets')}); continuing for plumbing only")
+    cost = sweep32.cost_gate([r.get("hours") for r in floor["runs"]], max(args.n_trials - finished(), 0))
+    s.runner.log(f"sweep cost: {cost}")
+    (s.dir / "cost.json").write_text(json.dumps(cost, indent=1, default=float))
+    if not cost["ok"] and not args.tiny:            # lead 2026-12-18: over about 3 days, report before starting
+        raise SystemExit(f"expected sweep time over the limit: {cost}; report back before starting the trials")
+    seed_sd = floor["seed_sd"]["value"]
 
     def check(study, trial):
         rows = trial_rows(study)

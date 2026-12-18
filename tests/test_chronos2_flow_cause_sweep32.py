@@ -32,28 +32,36 @@ def test_the_space_is_the_lead_spec_around_the_frozen_design():
     t = _Trial()
     p = sweep32.suggest(t)
     assert t.seen["learning_rate"] == ("float", pytest.approx(9e-5), pytest.approx(9e-4), True)
-    assert t.seen["lora_rank"] == ("cat", (4, 8, 16)) and t.seen["depth_width"] == ("cat", (0.5, 1.0, 2.0))
-    assert t.seen["vicreg_var"][1:3] == (0.1, 1.0) and t.seen["vicreg_cov"][1:3] == (0.01, 0.1)
-    assert t.seen["dropout"][1:3] == (0.0, 0.2) and t.seen["span1_weight"][1:3] == (0.4, 0.8)
+    assert t.seen["lora_rank"] == ("cat", (4, 8, 16))
+    assert t.seen["vicreg_var"][1:3] == (0.1, 1.0) and t.seen["dropout"][1:3] == (0.0, 0.2)
+    assert set(t.seen) == set(sweep32.SPACE) == {"learning_rate", "lora_rank", "vicreg_var", "dropout"}   # 2026-12-18
+    assert sweep32.N_TRIALS == 16 and sweep32.PRUNING == "none" and sweep32.MAX_SWEEP_HOURS == 72.0
     c = load_contract(V32)
-    cur = sweep32.CURRENT
+    cur = sweep32.expand(sweep32.CURRENT)                 # the base design, expanded, is the contract's
     assert cur["learning_rate"] == c["training"]["learning_rate"] and cur["lora_rank"] == c["model"]["options"]["lora_rank"]
-    assert (cur["vicreg_var"], cur["vicreg_cov"]) == (c["objective"]["weights"]["vicreg_var"], c["objective"]["weights"]["vicreg_cov"])
+    assert (cur["vicreg_var"], cur["vicreg_cov"]) == pytest.approx(
+        (c["objective"]["weights"]["vicreg_var"], c["objective"]["weights"]["vicreg_cov"]))
+    assert cur["depth_width"] == c["model"]["options"]["depth_width"] == 1.0
     assert sweep32.span_weights(cur["span1_weight"]) == pytest.approx(c["training"]["span_weights"])
     assert set(p) == set(sweep32.SPACE)
+    e = sweep32.expand({"learning_rate": 1e-4, "lora_rank": 4, "vicreg_var": 0.8, "dropout": 0.1})
+    assert e["vicreg_cov"] == pytest.approx(0.08) and (e["depth_width"], e["span1_weight"]) == (1.0, 0.55)
+    for bad in ({"learning_rate": 1e-4}, dict(sweep32.CURRENT, depth_width=2.0)):
+        with pytest.raises(ValueError):
+            sweep32.expand(bad)
 
 
 def test_apply_moves_only_the_settings():
     c = load_contract(V32)
     budget = {"learning_rate": 3e-4, "span_weights": {}, "batch_size": 128}
-    params = {"learning_rate": 1e-4, "lora_rank": 16, "vicreg_var": 0.5, "vicreg_cov": 0.05, "dropout": 0.1,
-              "depth_width": 2.0, "span1_weight": 0.7}
+    params = {"learning_rate": 1e-4, "lora_rank": 16, "vicreg_var": 0.5, "dropout": 0.1}
     from futures_foundation.finetune.classifiers.chronos2.flow_cause.model3 import check_model_options
     c2, b2 = sweep32.apply(params, c, budget)
     assert c["model"]["options"]["lora_rank"] == 8 and budget["learning_rate"] == 3e-4          # inputs not mutated
     check_model_options(c2["model"]["options"])
-    assert (c2["model"]["options"]["lora_rank"], c2["model"]["options"]["dropout"], c2["model"]["options"]["depth_width"]) == (16, 0.1, 2.0)
-    assert b2["learning_rate"] == 1e-4 and b2["span_weights"]["1"] == 0.7 and sum(b2["span_weights"].values()) == pytest.approx(1)
+    assert (c2["model"]["options"]["lora_rank"], c2["model"]["options"]["dropout"], c2["model"]["options"]["depth_width"]) == (16, 0.1, 1.0)
+    assert b2["learning_rate"] == 1e-4 and b2["span_weights"]["1"] == 0.55 and sum(b2["span_weights"].values()) == pytest.approx(1)
+    assert c2["objective"]["weights"]["vicreg_cov"] == pytest.approx(0.05)
     assert c2["objective"]["weights"]["vicreg_var"] == 0.5 and c2["objective"]["weights"]["pinball"] == c["objective"]["weights"]["pinball"]
     for key in ("observation", "data", "splits", "evaluation", "decision", "arms"):
         assert c2[key] == c[key], key
@@ -107,10 +115,45 @@ def test_each_constraint_makes_the_run_infeasible_with_a_positive_margin(kw):
 
 
 def test_the_cap_is_recorded_in_search_and_enforced_at_40_epochs():
-    assert (sweep32.SEARCH_EPOCHS, sweep32.SEARCH_WARMUP) == (20, 6)
+    assert sweep32.SEARCH_EPOCHS is None          # owner 2026-12-18: the contract's max_epochs in every run
+    text = (Path(__file__).resolve().parents[1] / "scripts/chronos/chronos2_flow_cause_sweep.py").read_text()
+    assert "enforce_cap=False" not in text and '"search_epochs": self.contract["training"]["max_epochs"]' in text
+    assert "pruner=optuna.pruners.NopPruner()" in text and "MedianPruner" not in text and "Hyperband" not in text
+    assert "sweep32.cost_gate(" in text and "if not cost[\"ok\"] and not args.tiny:" in text
+    assert "if params != sweep32.CURRENT and trial.should_prune():" in text       # the base trial is never pruned
+    assert "refusal = sweep32.floor_gate(floor, args.tiny)" in text and "raise SystemExit(refusal)" in text
     r = _ev(best_at_cap=True, enforce_cap=False)
     assert r["feasible"] and r["hit_cap"] is True and r["cap_enforced"] is False
     assert not _ev(best_at_cap=True)["feasible"]
+
+
+def test_the_sweep_script_imports():
+    """The script loads (an import error would only show at launch: the other tests pin it by text)."""
+    import importlib.util
+    path = Path(__file__).resolve().parents[1] / "scripts/chronos/chronos2_flow_cause_sweep.py"
+    spec = importlib.util.spec_from_file_location("flow_cause_sweep_script", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert mod.STUDY_BASE == "flow_cause_v32_settings_s" and callable(mod.search)
+    assert next(a.default for a in mod.parser()._actions if a.dest == "n_trials") == 16
+
+
+def test_run_hours_count_a_finished_or_resumed_run_in_full():
+    history = [{"epoch": e, "seconds": 190.0, "epoch_seconds": 250.0} for e in range(40)]
+    assert sweep32.run_hours(history, 360.0) == pytest.approx((40 * 250 + 360) / 3600)   # done.json: eval only now
+    assert sweep32.run_hours([{"seconds": 200.0}], 0.0) == pytest.approx(200 / 3600)       # older records
+    assert sweep32.run_hours([], 10.0) is None and sweep32.run_hours([{"epoch_seconds": None}], 1.0) is None
+    text = (Path(__file__).resolve().parents[1] / "scripts/chronos/chronos2_flow_cause_sweep.py").read_text()
+    assert "hours=sweep32.run_hours(history, time.time() - evaluated)" in text
+
+
+def test_the_cost_gate_bounds_the_sweep_by_the_floor_hours():
+    ok = sweep32.cost_gate([2.0, 3.0, 2.5, 2.5], 15)
+    assert ok["ok"] and ok["hours_per_trial"] == pytest.approx(2.5) and ok["expected_hours"] == pytest.approx(37.5)
+    over = sweep32.cost_gate([5.0, 5.2, 5.1, 5.1], 15)
+    assert not over["ok"] and over["expected_hours"] > 72
+    for bad in ([], [2.0, None, 2.0, 2.0], [2.0, float("nan"), 2.0, 2.0]):
+        assert sweep32.cost_gate(bad, 15)["ok"] is False
 
 
 @pytest.mark.parametrize("kw", [{"rank": float("nan")}, {"swap_forward": None}, {"gate": {"skill_vs_lin": True}},

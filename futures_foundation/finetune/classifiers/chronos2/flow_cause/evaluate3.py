@@ -463,25 +463,68 @@ def fold_metrics3(run_dir: Path, builder, contract: dict) -> dict:
     }
 
 
-def curve_flags(history: list, max_epochs: int, patience: int = 1) -> dict:
+def tail_improvement(history: list, max_epochs: int, tail_fraction: float) -> float | None:
+    """Relative drop of the running-best validation loss (``val_ssl``, the selection loss) over the run's last
+    ``tail_fraction`` of ``max_epochs``: (best over the first ``ceil((1 - tail_fraction) x max_epochs)`` epochs - best
+    over all) / |the former|. None when the run is shorter than that or a value is not finite."""
+    head = int(np.ceil(round((1.0 - tail_fraction) * max_epochs, 9)))
+    vals = [h.get("val_ssl") for h in history]
+    if head < 1 or len(vals) <= head or not all(isinstance(v, (int, float)) and np.isfinite(v) for v in vals):
+        return None
+    start, end = min(vals[:head]), min(vals)
+    return float((start - end) / abs(start)) if start != 0 else None
+
+
+def truncation_rule(training: dict) -> dict | None:
+    """Contract v3.2's "cut short" rule for runs with an LR schedule (``training.truncation_rule``), validated; None for a contract
+    without an LR schedule (v3/v3.1: the patience-window rule). A schedule without the rule fails closed."""
+    if "lr_schedule" not in training:
+        return None
+    rule = training.get("truncation_rule")
+    if not isinstance(rule, dict):
+        raise ValueError("training.truncation_rule is required with an lr_schedule (fail closed)")
+    tail, thr = rule.get("tail_fraction"), rule.get("min_relative_improvement")
+    for name, v in (("tail_fraction", tail), ("min_relative_improvement", thr)):
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not np.isfinite(v):
+            raise ValueError(f"training.truncation_rule.{name} {v!r} must be a finite number")
+    if not (0 < tail < 1 and thr > 0):
+        raise ValueError(f"training.truncation_rule out of range: tail_fraction {tail}, min_relative_improvement {thr}")
+    return {"tail_fraction": float(tail), "min_relative_improvement": float(thr)}
+
+
+def curve_flags(history: list, max_epochs: int, patience: int = 1, truncation: dict | None = None) -> dict:
     """Learning-curve flags from a run's per-epoch ``curves`` (forward pinball at span 1): ``best_at_cap`` (the cap,
-    not patience, ended the run: it used every epoch and its best epoch is within ``patience`` of the cap, so patience
-    was never exhausted; possibly underfit) and ``val_up_train_down`` (after the selected epoch, validation rose while
-    training kept falling: the pattern early stopping selects against; reported). Missing curves give None."""
+    not patience, ended the run, possibly underfit) and ``val_up_train_down`` (after the selected epoch, validation
+    rose while training kept falling: the pattern early stopping selects against; reported). Missing curves give None.
+
+    ``best_at_cap`` without ``truncation`` (v3/v3.1, constant LR): the run used every epoch and its best epoch is within
+    ``patience`` of the cap. With ``truncation`` (v3.2, scheduled LR; lead 2026-12-18): scheduled runs often peak near the end by
+    construction, so truncation means still descending at the end: the run used every epoch AND its running-best
+    validation loss fell by more than ``min_relative_improvement`` (relative) over the last ``tail_fraction`` of the
+    epochs (:func:`tail_improvement`; a missing value is True, fail closed). ``tail_improvement``, ``epochs_run`` and
+    ``stop_reason`` are reported either way."""
     best = [h["epoch"] for h in history if h.get("best")]
     curves = [(h["epoch"], h.get("curves")) for h in history]
+    info = {"epochs_run": len(history), "stop_reason": "cap" if len(history) >= max_epochs else "patience",
+            "tail_improvement": tail_improvement(history, max_epochs,
+                                                 (truncation or {}).get("tail_fraction", 0.2))}
     if not best or any(c is None for _, c in curves):
-        return {"best_epoch": best[-1] if best else None, "best_at_cap": None, "val_up_train_down": None}
+        return {"best_epoch": best[-1] if best else None, "best_at_cap": None, "val_up_train_down": None} | info
     b = best[-1]
     at = {e: c for e, c in curves}
     after = [e for e, _ in curves if e > b]
     up_down = bool(after) and at[after[-1]]["validation_pinball_s1"] > at[b]["validation_pinball_s1"] \
         and at[after[-1]]["train_pinball_s1"] < at[b]["train_pinball_s1"]
-    capped = len(history) >= max_epochs and b > max_epochs - 1 - patience
-    return {"best_epoch": b, "best_at_cap": bool(capped), "val_up_train_down": bool(up_down)}
+    if truncation is None:
+        capped = len(history) >= max_epochs and b > max_epochs - 1 - patience
+    else:
+        tail = info["tail_improvement"]
+        capped = len(history) >= max_epochs and (tail is None or tail > truncation["min_relative_improvement"])
+    return {"best_epoch": b, "best_at_cap": bool(capped), "val_up_train_down": bool(up_down)} | info
 
 
-def generalization(run_dir, builder, arm: str, seed: int, max_epochs: int | None = None, patience: int = 1) -> dict:
+def generalization(run_dir, builder, arm: str, seed: int, max_epochs: int | None = None, patience: int = 1,
+                   truncation: dict | None = None) -> dict:
     """Train vs out-of-time forward pinball of r0_1 at span 1 for one run, beside LIN's on the same rows (report and
     the v3.2 smoke gate). Rows: the run's fixed fit rows (``fit_index``, training block), the validation block (the
     fit data's chronologically last days, after the purge) and the test block (later still). ``underfit``: the run's
@@ -512,7 +555,7 @@ def generalization(run_dir, builder, arm: str, seed: int, max_epochs: int | None
     if max_epochs is not None and report.is_file():
         history = json.loads(report.read_text()).get("history", [])
         out["curves"] = [{"epoch": h["epoch"], **(h.get("curves") or {})} for h in history]
-        out.update(curve_flags(history, max_epochs, patience))
+        out.update(curve_flags(history, max_epochs, patience, truncation))
     return out
 
 

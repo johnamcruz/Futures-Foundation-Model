@@ -382,7 +382,8 @@ def smoke_gate_reasons_v32(contract: dict, power: dict) -> list[str]:
     if underfit is not False:
         reasons.append(f"smoke gate: FLOWD seed 0 is underfit (train pinball above LIN's on the same rows; flag {underfit!r})")
     if at_cap is not False:
-        reasons.append(f"smoke gate: FLOWD seed 0's best epoch is the cap (underfit by the clock; flag {at_cap!r})")
+        reasons.append(f"smoke gate: FLOWD seed 0 was cut short at the cap (still improving at the end, training.truncation_rule; "
+                       f"underfit by the clock; flag {at_cap!r})")
     if ratio > max_ratio:
         reasons.append(f"smoke gate: FLOWD seed 0 out-of-time / train pinball over LIN's is {ratio:.4f} > "
                        f"{max_ratio:g} (overfit)")
@@ -451,6 +452,8 @@ def fold_budget_v32(budget: dict, n_train_rows: int, contract: dict) -> dict:
     evaluation times) must fit 1.5 x ``budget_hours_per_run``, the smoke's own rule, else the fold refuses before
     training. Fails closed on a malformed key or a budget without the smoke's timings."""
     tr = contract["training"]
+    from .stability import check_stability
+    check_stability(budget)              # the schedule, EMA and min-epochs settings ride in the frozen budget (fail closed)
     frac = tr["epoch_rows_fraction"]
     if isinstance(frac, bool) or not isinstance(frac, (int, float)) or not 0 < frac <= 1:
         raise ValueError(f"training.epoch_rows_fraction {frac!r} must be in (0, 1]")
@@ -565,9 +568,11 @@ class StageA32Hooks(StageA31Hooks):
         out["scorecard"] = scorecard(fold_dir, builder, {c: (("FLOWD", 0), (c, 0)) for c in ("LIN", "DEPTH_SHUF", "FLOW")},
                                      draws=ev["bootstrap_draws"])
         epochs, patience = contract["training"]["max_epochs"], contract["training"]["patience"]
+        from .evaluate3 import truncation_rule
+        rule = truncation_rule(contract["training"])          # v3.2: cut short = "still descending at the end"
         for arm in ("FLOWD", "DEPTH_SHUF", "FLOW"):
             out[f"generalization_{arm}_seed0"] = generalization(fold_dir, builder, arm, 0, max_epochs=epochs,
-                                                                patience=patience)
+                                                                patience=patience, truncation=rule)
         return out
 
     @staticmethod

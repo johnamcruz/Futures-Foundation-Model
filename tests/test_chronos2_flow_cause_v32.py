@@ -49,8 +49,8 @@ def test_v32_gate_stops_on_a_losing_window_underfit_or_overfit():
     assert smoke_gate_reasons_v32(c, _power(worst_ds=-1.0)) == []
     assert any("underfit" in r for r in smoke_gate_reasons_v32(c, _power(underfit=True)))
     assert any("overfit" in r for r in smoke_gate_reasons_v32(c, _power(ratio=cap + 1e-6)))
-    assert any("best epoch is the cap" in r for r in smoke_gate_reasons_v32(c, _power(at_cap=True)))
-    assert any("best epoch is the cap" in r for r in smoke_gate_reasons_v32(c, _power(at_cap=None)))
+    assert any("cut short at the cap" in r for r in smoke_gate_reasons_v32(c, _power(at_cap=True)))
+    assert any("cut short at the cap" in r for r in smoke_gate_reasons_v32(c, _power(at_cap=None)))
     assert len(smoke_gate_reasons_v32(c, _power(worst_lin=-1, worst_ds=-1, underfit=True, ratio=9.0, at_cap=True))) == 4
 
 
@@ -117,9 +117,9 @@ def test_v32_power_records_flowd_over_depth_shuf(monkeypatch):
                         {"forward": {"point": 0.01, "lower": 0.001}, "reverse": {"point": 0.02, "lower": 0.01}})
     monkeypatch.setattr(evaluate3, "scorecard", lambda fold_dir, builder, pairs, draws: seen.setdefault("pairs", pairs)
                         and {"pairs": {k: {"worst_window_upper": 0.01} for k in pairs}})
-    monkeypatch.setattr(evaluate3, "generalization", lambda fold_dir, builder, arm, seed, max_epochs, patience:
+    monkeypatch.setattr(evaluate3, "generalization", lambda fold_dir, builder, arm, seed, max_epochs, patience, truncation:
                         {"arm": arm, "underfit": False, "oot_ratio_over_lin": 1.0, "best_at_cap": False,
-                         "max_epochs": max_epochs, "patience": patience})
+                         "max_epochs": max_epochs, "patience": patience, "truncation": truncation})
 
     class _B:
         class tab:
@@ -134,6 +134,7 @@ def test_v32_power_records_flowd_over_depth_shuf(monkeypatch):
     assert {out[f"generalization_{a}_seed0"]["arm"] for a in ("FLOWD", "DEPTH_SHUF", "FLOW")} == {"FLOWD", "DEPTH_SHUF", "FLOW"}
     assert out["generalization_FLOWD_seed0"]["max_epochs"] == contract["training"]["max_epochs"]
     assert out["generalization_FLOWD_seed0"]["patience"] == contract["training"]["patience"]
+    assert out["generalization_FLOWD_seed0"]["truncation"] == {"tail_fraction": 0.2, "min_relative_improvement": 0.01}
     assert smoke_gate_reasons_v32(contract, out) == []
 
 
@@ -302,14 +303,16 @@ def test_v32_changes_only_the_recorded_keys():
     assert stops[:-1] == [s for s in ff31.pop("stops") if not s.startswith("after DEPTH_SHUF")] and ff == ff31
     v31dec.pop("fold_pass")
     assert dec == v31dec
-    changed = {"max_epochs": 40, "patience": 5, "budget_hours_per_run": 8.0}
+    changed = {"max_epochs": 60, "patience": 8, "budget_hours_per_run": 12.0}
     for key in v31["training"]:
         if key == "fail_fast":
             a, b = dict(v32["training"][key]), dict(v31["training"][key])
-            assert "patience 5" in a.pop("early_stopping") and b.pop("early_stopping") and a == b
+            assert "patience 8" in a.pop("early_stopping") and b.pop("early_stopping") and a == b
             continue
         assert v32["training"][key] == changed.get(key, v31["training"][key]), key
-    assert set(v32["training"]) - set(v31["training"]) == {"epoch_rows_fraction", "budget_note"}
+    assert set(v32["training"]) - set(v31["training"]) == {"epoch_rows_fraction", "budget_note", "lr_schedule",
+                                                           "ema_tau_epochs", "min_epochs", "truncation_rule",
+                                                           "stability_note"}
     assert v32["splits"]["train_stride_minutes"] == 1 and "train_stride_minutes" not in v32["training"]  # all minutes
     changes = v32["v32_changes"]
     assert changes and all({"change", "reason"} <= set(c) for c in changes)
@@ -433,7 +436,9 @@ def _hist(vals, best):
 
 def test_curve_flags_catch_a_capped_best_and_val_turning_up_while_train_falls():
     f = evaluate3.curve_flags(_hist([(3, 3), (2, 2), (1.5, 1.8), (1.2, 2.2)], best=2), max_epochs=12)
-    assert f == {"best_epoch": 2, "best_at_cap": False, "val_up_train_down": True}
+    assert {k: f[k] for k in ("best_epoch", "best_at_cap", "val_up_train_down")} == {
+        "best_epoch": 2, "best_at_cap": False, "val_up_train_down": True}
+    assert f["epochs_run"] == 4 and f["stop_reason"] == "patience"
     f = evaluate3.curve_flags(_hist([(3, 3), (2, 2), (1.9, 1.9)], best=2), max_epochs=3)
     assert f["best_at_cap"] is True and f["val_up_train_down"] is False
     run30 = [(3.0 - 0.01 * e, 3.0 - 0.01 * e) for e in range(30)]
@@ -699,6 +704,10 @@ def test_fold_budget_scales_the_epoch_with_training_rows():
     base = {"batch_size": 128, "steps_per_epoch": 400, "max_epochs": c["training"]["max_epochs"],
             "seconds_per_step": 1.5, "eval_seconds_per_epoch": 60.0, "inference_seconds_per_row": 0.001,
             "end_of_run_seconds": 600.0, "val_rows": 6000}
+    from futures_foundation.finetune.classifiers.chronos2.flow_cause.stability import STABILITY_KEYS
+    with pytest.raises(ValueError):                                       # the stability settings are required (v3.2)
+        fold_budget_v32(base, 240_000, c)
+    base |= {k: c["training"][k] for k in STABILITY_KEYS}
     big = fold_budget_v32(base, 240_000, c)
     assert big["steps_per_epoch"] == int(np.ceil(240_000 * frac / 128)) and big["train_rows"] == 240_000
     assert big["max_epochs"] == base["max_epochs"] and base["steps_per_epoch"] == 400        # input not mutated
@@ -852,6 +861,10 @@ def _wired_hooks(seen):
     return H()
 
 
+_STABILITY = {"lr_schedule": {"kind": "warmup_plateau", "warmup_epochs": 1, "factor": 0.5, "plateau_patience": 3,
+                               "min_fraction": 0.05}, "ema_tau_epochs": 2.5, "min_epochs": 20}
+
+
 def test_runner_power_uses_the_v32_inner_split_and_fold_budget(tmp_path, monkeypatch):
     from futures_foundation.orchestration.flow_cause import Runner
     runner = _runner(tmp_path, "wire1")
@@ -863,7 +876,7 @@ def test_runner_power_uses_the_v32_inner_split_and_fold_budget(tmp_path, monkeyp
                         seen.setdefault("train", []).append((fid, budget["steps_per_epoch"])))
     budget = {"batch_size": 128, "steps_per_epoch": 91, "max_epochs": 30, "seconds_per_step": 1.0,
               "eval_seconds_per_epoch": 10.0, "inference_seconds_per_row": 0.001, "end_of_run_seconds": 0.0,
-              "val_rows": 6000}
+              "val_rows": 6000} | _STABILITY
     with pytest.raises(_Stop):
         runner.power(runner.contract("A"), tmp_path, budget, _wired_hooks(seen))
     fid, override = seen["builder"]
@@ -883,7 +896,7 @@ def test_runner_run_fold_applies_the_fold_budget(tmp_path, monkeypatch):
     monkeypatch.setattr(Runner, "train_unit", capture)
     budget = {"batch_size": 128, "steps_per_epoch": 91, "max_epochs": 30, "seconds_per_step": 1.0,
               "eval_seconds_per_epoch": 10.0, "inference_seconds_per_row": 0.001, "end_of_run_seconds": 0.0,
-              "val_rows": 6000}
+              "val_rows": 6000} | _STABILITY
     with pytest.raises(_Stop):
         runner.run_fold(runner.contract("A"), tmp_path, "A", budget, _wired_hooks(seen))
     assert seen["budget"]["steps_per_epoch"] == int(np.ceil(240_000 * 0.2 / 128)) and seen["budget"]["train_rows"] == 240_000
@@ -957,7 +970,7 @@ def test_runner_power_trains_with_the_v32_family(tmp_path, monkeypatch):
     monkeypatch.setattr(Runner, "train_unit", lambda self, *a, **k: seen.setdefault("trainer", k.get("trainer")))
     budget = {"batch_size": 128, "steps_per_epoch": 91, "max_epochs": 30, "seconds_per_step": 1.0,
               "eval_seconds_per_epoch": 10.0, "inference_seconds_per_row": 0.001, "end_of_run_seconds": 0.0,
-              "val_rows": 6000}
+              "val_rows": 6000} | _STABILITY
     with pytest.raises(_Stop):
         runner.power(runner.contract("A"), tmp_path, budget, _wired_hooks(seen))
     assert seen["trainer"].keywords["family"] is StageA32Family

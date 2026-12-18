@@ -464,6 +464,8 @@ class Runner:
         budget = {k: tr[k] for k in ("batch_size", "learning_rate", "weight_decay", "max_epochs",
                                      "patience", "val_rows", "readout_rows")}
         budget["steps_per_epoch"] = steps
+        from futures_foundation.finetune.classifiers.chronos2.flow_cause.stability import carry
+        budget = carry(budget, tr)            # contract v3.2: LR schedule, EMA weights, min epochs (others: unchanged)
         if self.quick:
             budget.update({"steps_per_epoch": 30, "max_epochs": 2, "val_rows": 1500, "readout_rows": 2000})
         est_run_h = budget["max_epochs"] * (budget["steps_per_epoch"] * step_s + eval_s) / 3600 + end_s / 3600

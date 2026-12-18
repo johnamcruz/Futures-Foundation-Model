@@ -40,9 +40,11 @@ def fold32(tmp_path_factory):
     contract["evaluation"]["collapse"]["effective_rank_min"] = 1
     out = tmp_path_factory.mktemp("v32fold")
     factory = _factory()
+    from futures_foundation.finetune.classifiers.chronos2.flow_cause.stability import carry
     trainer = partial(train_arm, family=StageA32Family)
+    budget = carry(BUDGET, contract["training"], required=True)     # v3.2 trains with the schedule, EMA and min epochs
     for arm, seed in fail_fast3.plan(contract, StageA32Hooks):
-        trainer(arm=arm, seed=seed, builder=b, out_dir=out / f"{arm}_seed{seed}", budget=BUDGET,
+        trainer(arm=arm, seed=seed, builder=b, out_dir=out / f"{arm}_seed{seed}", budget=budget,
                 weights=contract["objective"]["weights"], device="cpu", backbone_factory=factory, identity="t")
     return b, contract, out, factory
 
@@ -60,6 +62,9 @@ def test_v32_family_saves_curves_fit_q_and_swap_predictions(fold32):
         assert "test_q_swap" not in p.files
     history = json.loads((out / "FLOWD_seed0" / "history.json").read_text())["history"]
     assert all({"train_pinball_s1", "validation_pinball_s1"} <= set(h["curves"]) for h in history)
+    assert all(h["lr_end"] > 0 and "lr_scale_next" in h for h in history)
+    report = json.loads((out / "FLOWD_seed0" / "report.json").read_text())
+    assert report["min_epochs"] == 20 and report["epochs_run"] == 2 and 0 < report["ema_decay"] < 1   # the cap (2) binds
 
 
 def test_v32_metrics_decision_and_smoke_power(fold32):
