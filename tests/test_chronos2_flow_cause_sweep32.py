@@ -184,3 +184,11 @@ def test_stride_offsets_differ_by_session_and_top_needs_feasible():
     assert len(out["s"]) == len(days) and len(set(out["j"].tolist())) > 1       # offsets vary across sessions
     trials = [{"number": 0, "state": "COMPLETE", "value": 0.5, "attrs": {"feasible": False}}]
     assert sweep32.top_feasible(trials, 5) == []
+
+
+
+def test_remaining_constraint_gaps_are_closed():
+    assert not _ev(collapse_ok=False)["feasible"] and not _ev(collapse_ok=None)["feasible"]
+    assert not _ev(oot_ratio_over_lin=0.0)["feasible"] and not _ev(oot_ratio_over_lin=-1.0)["feasible"]
+    assert not _ev(max_ratio=float("inf"))["feasible"] and not _ev(rank_min=None)["feasible"]
+    assert not _ev(gate={"swap_floor": 0.0})["feasible"]

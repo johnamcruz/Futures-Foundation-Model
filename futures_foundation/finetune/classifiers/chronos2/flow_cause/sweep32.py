@@ -75,7 +75,7 @@ def pruner_value(record: dict) -> float:
 
 def evaluate(*, worst_window_vs_lin: float, swap_forward: float, swap_reverse: float, rank: float, rank_min: float,
              best_at_cap, oot_ratio_over_lin: float, max_ratio: float, enforce_cap: bool = True,
-             gate: dict | None = None) -> dict:
+             gate: dict | None = None, collapse_ok=True) -> dict:
     """The trial's objective and constraints (fail closed: a missing or non-finite value is infeasible). Search trials
     (``enforce_cap`` False: a 20-epoch cap, owner 2026-12-17) record ``hit_cap`` instead of failing on it; the seed-1
     re-score and the confirmation run at 40 epochs and enforce it. ``gate`` carries the smoke gate's own items (review
@@ -84,11 +84,17 @@ def evaluate(*, worst_window_vs_lin: float, swap_forward: float, swap_reverse: f
     ``swap_reverse_lower`` (> 0, and the reverse point > 0), ``underfit`` (exactly False) and ``reverse_vs_rev_price``
     (point > 0). A missing gate item is infeasible."""
     reasons = []
+    if not (_finite(rank_min) and _finite(max_ratio) and max_ratio >= 1.0):
+        reasons.append("contract constants (rank_min, max_ratio) malformed")
     vals = (worst_window_vs_lin, swap_forward, rank, oot_ratio_over_lin)
     if not all(isinstance(v, (int, float, np.floating)) and not isinstance(v, bool) and math.isfinite(float(v))
                for v in vals):
         reasons.append("missing or non-finite value")
-    else:
+    elif not reasons:
+        if oot_ratio_over_lin <= 0:
+            reasons.append("non-positive out-of-time/train ratio (corrupted input)")
+        if collapse_ok is not True:
+            reasons.append(f"z collapsed (std rule ok={collapse_ok!r})")
         if rank < rank_min:
             reasons.append(f"rank {rank:.1f} < {rank_min:g}")
         if enforce_cap and best_at_cap is not False:
@@ -122,6 +128,8 @@ def gate_reasons(gate: dict | None, swap_forward, swap_reverse) -> list:
             "reverse_vs_rev_price")
     if not all(_finite(g[k]) for k in nums) or not _finite(swap_reverse):
         return ["a gate item is missing or non-finite"]
+    if g["swap_floor"] <= 0:
+        return ["swap floor must be positive (contract constant malformed)"]
     out = []
     if g["skill_vs_lin"] < 0:
         out.append(f"skill over LIN {g['skill_vs_lin']:.4f} < 0")

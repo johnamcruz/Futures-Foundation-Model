@@ -43,6 +43,8 @@ def parser():
     p.add_argument("--stride", type=int, default=2)
     p.add_argument("--warmup", type=int, default=sweep32.SEARCH_WARMUP)
     p.add_argument("--device", default="mps", choices=("mps", "cpu", "cuda"))
+    p.add_argument("--tiny", action="store_true", help="pre-launch pipeline check only: 2 epochs of 5 steps (throwaway "
+                                                       "--study-dir; never for the real sweep)")
     return p
 
 
@@ -85,7 +87,7 @@ class Sweep:
         self.builder, self.split, self.info, _ = self.hooks.builder(r, self.contract, inner["id"], inner)
         self.full_train = self.builder.tab.rows["train"]
         self.study = open_study(args)
-        guard = {"stride": args.stride, "warmup": args.warmup, "search_epochs": sweep32.SEARCH_EPOCHS,
+        guard = {"stride": args.stride, "warmup": args.warmup, "search_epochs": sweep32.SEARCH_EPOCHS, "tiny": args.tiny,
                  "contract_sha256": self.contract["_sha256"], "code_sha256": r.code_sha()}
         held = {k: self.study.user_attrs.get(k) for k in guard}
         if all(v is None for v in held.values()):
@@ -102,9 +104,12 @@ class Sweep:
         n = len(self.builder.tab.rows["train"]["s"])
         lo, hi = tr["steps_per_epoch_bounds"]
         steps = int(min(max(math.ceil(n * tr["epoch_rows_fraction"] / tr["batch_size"]), lo), hi))
-        return {k: tr[k] for k in ("batch_size", "learning_rate", "weight_decay", "max_epochs", "patience", "val_rows",
-                                   "readout_rows")} | {"steps_per_epoch": steps, "span_weights": dict(tr["span_weights"]),
-                                                       "train_rows": n, "stride": stride}
+        out = {k: tr[k] for k in ("batch_size", "learning_rate", "weight_decay", "max_epochs", "patience", "val_rows",
+                                  "readout_rows")} | {"steps_per_epoch": steps, "span_weights": dict(tr["span_weights"]),
+                                                      "train_rows": n, "stride": stride}
+        if self.args.tiny:
+            out.update(max_epochs=2, steps_per_epoch=5, val_rows=500, readout_rows=1000)
+        return out
 
     def run_trial(self, params, seed, out, stride, report=None, max_epochs=None, enforce_cap=True) -> dict:
         from futures_foundation.finetune.classifiers.chronos2.flow_cause import evaluate3
@@ -130,14 +135,15 @@ class Sweep:
                                      [evaluate3.reverse_loss(out, b, "REV_PRICE", 0)], days, draws=ev["bootstrap_draws"])
         gen = evaluate3.generalization(out, b, "FLOWD", seed, max_epochs=budget["max_epochs"], patience=budget["patience"])
         col = ev["collapse"]
-        rank = collapse_check(load_preds(out, "FLOWD", [seed])[0]["test_zf"], rank_min=col["effective_rank_min"],
-                              std_min=col["std_min"], std_frac=col["std_frac"])["effective_rank"]
+        col_check = collapse_check(load_preds(out, "FLOWD", [seed])[0]["test_zf"], rank_min=col["effective_rank_min"],
+                                   std_min=col["std_min"], std_frac=col["std_frac"])
+        rank = col_check["effective_rank"]
         res = sweep32.evaluate(worst_window_vs_lin=sc["pairs"]["LIN"]["worst_window"],
                                swap_forward=sw["forward"]["point"], swap_reverse=sw["reverse"]["point"], rank=float(rank),
                                rank_min=col["effective_rank_min"], best_at_cap=gen.get("best_at_cap"),
                                oot_ratio_over_lin=gen["oot_ratio_over_lin"],
                                max_ratio=self.contract["decision"]["smoke_gate"]["max_oot_ratio_over_lin"],
-                               enforce_cap=enforce_cap,
+                               enforce_cap=enforce_cap, collapse_ok=col_check["ok"],
                                gate={"skill_vs_lin": sc["pairs"]["LIN"]["all"]["point"],
                                      "worst_window_upper_vs_lin": sc["pairs"]["LIN"]["worst_window_upper"],
                                      "swap_forward_lower": sw["forward"]["lower"],
