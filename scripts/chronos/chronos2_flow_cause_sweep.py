@@ -180,6 +180,8 @@ class Sweep:
         params = sweep32.suggest(trial)
         out = self.dir / f"trial_{trial.number:03d}" / "search_seed0"
         first = dict(self.reference() or {})        # a common reference: the base trial's epoch 0 (review)
+        if not first and params != sweep32.CURRENT:
+            raise RuntimeError("no base-trial reference for the pruner: only the base design may run first")
 
         def report(epoch, record):
             if epoch == 0 and not first:
@@ -198,14 +200,24 @@ class Sweep:
     def trials(self):
         return trial_rows(self.study)
 
+    def base_trial(self):
+        done = [t for t in self.trials() if t["state"] == "COMPLETE" and t["params"] == sweep32.CURRENT]
+        return done[0] if done else None
+
     def reference(self) -> dict | None:
-        path = self.dir / "trial_000" / "search_seed0" / "FLOWD_seed0" / "history.json"
-        if not path.is_file():
+        base = self.base_trial()             # located by its params (it may not be trial 0 after a crash)
+        if base is None:
             return None
-        return json.loads(path.read_text())["history"][0]
+        path = self.dir / f"trial_{base['number']:03d}" / "search_seed0" / "FLOWD_seed0" / "history.json"
+        return json.loads(path.read_text())["history"][0] if path.is_file() else None
 
     def verdict_path(self) -> Path:
         return self.dir / "discrimination.json"
+
+    def require_discrimination(self) -> None:
+        if not sweep32.discrimination_passed(self.verdict_path()):
+            raise SystemExit("the discrimination check has not run and passed (checked, no trigger): re-score and "
+                             "confirmation refused")
 
     def refuse_if_triggered(self) -> None:
         fired = sweep32.sticky(self.verdict_path())
@@ -267,6 +279,7 @@ def main() -> int:
         search(s, args)
     elif args.mode == "rescore":
         s.refuse_if_triggered()
+        s.require_discrimination()
         path = s.dir / "rescore.json"
         scores = json.loads(path.read_text()) if path.is_file() else {}
 
@@ -282,20 +295,22 @@ def main() -> int:
         current = {str(t["number"]) for t in top}         # the pick is over the CURRENT top only
         chosen = sweep32.pick({int(k): v for k, v in scores.items() if k in current})
         base_min = min(scores[str(base[0]["number"])]) if base else float("nan")
-        chosen = sweep32.pick_over_base(chosen, base_min, json.loads((s.dir / "noise.json").read_text())["seed_sd"]["value"])
+        chosen = sweep32.pick_over_base(chosen, base_min, json.loads((s.dir / "noise.json").read_text())["seed_sd"]["value"],
+                                        base_number=base[0]["number"] if base else None)
         rows = {t["number"]: t for t in s.trials()}
         chosen["params"] = {n: rows[n]["params"] for n in chosen["order"]}
         (s.dir / "chosen.json").write_text(json.dumps(chosen, indent=1))
     else:                                 # confirm, with the fallback order
         s.refuse_if_triggered()
+        s.require_discrimination()
         chosen = json.loads((s.dir / "chosen.json").read_text())
-        if chosen.get("beats_base") is not True:
+        if chosen.get("beats_base") is not True or not chosen.get("eligible"):
             (s.dir / "confirm.json").write_text(json.dumps({"frozen": None, "note": "the pick does not beat the base "
                                                             "design by 2 x the seed SD: the base design stays"}, indent=1))
             return 0
         params = {int(k): v for k, v in chosen["params"].items()}
         out = sweep32.confirm_with_fallback(
-            [int(n) for n in chosen["order"]],
+            [int(n) for n in chosen["eligible"]],           # only trials that beat the base by 2 x the seed SD
             lambda n: s.run_trial(params[n], 2, s.dir / f"trial_{n:03d}" / "confirm_seed2", 1, "A"))
         if out["frozen"] is not None:
             out["params"] = params[out["frozen"]]

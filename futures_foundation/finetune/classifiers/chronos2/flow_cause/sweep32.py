@@ -239,13 +239,20 @@ def top_feasible(trials: list[dict], k: int) -> list[dict]:
     return sorted(ok, key=lambda t: -t["value"])[:k]
 
 
-def pick_over_base(chosen: dict, base_min: float, seed_sd: float, k: float = 2.0) -> dict:
-    """Freeze the pick only if its two-block minimum beats the base design's (re-scored the same way) by at least
-    ``k`` x the seed SD of the objective; otherwise the base design stays (the sweep found nothing above noise)."""
-    margin = float(chosen["value"]) - float(base_min) if _finite(base_min) else float("inf")
-    keep = bool(_finite(seed_sd) and seed_sd > 0 and margin >= k * float(seed_sd))
-    return {**chosen, "base_min": base_min, "margin_over_base": margin, "required": k * float(seed_sd),
-            "beats_base": keep}
+def pick_over_base(chosen: dict, base_min: float, seed_sd: float, k: float = 2.0, base_number=None) -> dict:
+    """Keep only picks that beat the base design (re-scored the same way) by at least ``k`` x the seed SD of the
+    objective: ``eligible`` is the pick's order filtered to those trials (the base itself excluded); the confirmation
+    walks only ``eligible``. A base with no score (NaN: it was not re-scored) refuses (fail closed). A base that is
+    infeasible on a block (-inf) cannot pass the gates, so every feasible pick clears it (stated in the contract)."""
+    sd_ok = _finite(seed_sd) and seed_sd > 0
+    if not sd_ok or (isinstance(base_min, float) and math.isnan(base_min)) or base_min is None:
+        return {**chosen, "base_min": base_min, "eligible": [], "beats_base": False,
+                "note": "no noise floor or no base score: nothing is frozen (fail closed)"}
+    need = k * float(seed_sd)
+    mins = chosen["mins"]
+    eligible = [n for n in chosen["order"] if n != base_number and float(mins[n]) - float(base_min) >= need]
+    return {**chosen, "base_min": base_min, "required": need, "eligible": eligible,
+            "margin_over_base": float(chosen["value"]) - float(base_min), "beats_base": bool(eligible)}
 
 
 def pick(rescored: dict) -> dict:
@@ -330,6 +337,17 @@ def sweep_blocks(contract: dict, design: str) -> dict:
                              "and before 2024 (fail closed)")
         out[name] = {"id": f"sweep{design[0]}{name}", "fit_start": start, **b}
     return out
+
+
+def discrimination_passed(verdict_path) -> bool:
+    """The re-score and the confirmation need the discrimination check to have RUN and passed (checked, no trigger)."""
+    import json
+    from pathlib import Path
+    p = Path(verdict_path)
+    if not p.is_file():
+        return False
+    v = json.loads(p.read_text())
+    return v.get("checked") is True and v.get("trigger") is False
 
 
 def sticky(verdict_path) -> dict | None:

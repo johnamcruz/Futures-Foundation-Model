@@ -265,15 +265,34 @@ def test_stride_offsets_differ_by_session_and_top_needs_feasible():
 
 def test_the_pick_must_beat_the_base_design_above_noise_and_the_trigger_is_sticky(tmp_path):
     chosen = sweep32.pick({4: [0.10, 0.08], 2: [0.03, 0.02]})
-    assert sweep32.pick_over_base(chosen, 0.03, 0.02)["beats_base"] is True       # 0.08 - 0.03 >= 0.04
-    assert sweep32.pick_over_base(chosen, 0.05, 0.02)["beats_base"] is False      # 0.03 < 0.04
-    assert sweep32.pick_over_base(chosen, 0.0, 0.0)["beats_base"] is False        # no floor: fail closed
+    ok = sweep32.pick_over_base(chosen, 0.03, 0.02)
+    assert ok["beats_base"] is True and ok["eligible"] == [4]                    # 0.08 - 0.03 >= 0.04; 0.02 - 0.03 < 0.04
+    assert sweep32.pick_over_base(chosen, 0.05, 0.02)["eligible"] == []          # 0.03 < 0.04
+    assert sweep32.pick_over_base(chosen, 0.0, 0.0)["beats_base"] is False       # no floor: fail closed
+    assert sweep32.pick_over_base(chosen, float("nan"), 0.02)["beats_base"] is False   # no base score: fail closed
+    inf = sweep32.pick_over_base(chosen, float("-inf"), 0.02)
+    assert inf["eligible"] == [4, 2]                                             # an infeasible base: any feasible pick
+    with_base = sweep32.pick({4: [0.10, 0.08], 0: [0.09, 0.09]})
+    assert 0 not in sweep32.pick_over_base(with_base, -1.0, 0.02, base_number=0)["eligible"]
+    (tmp_path / "d.json").write_text('{"checked": true, "trigger": false}')
+    assert sweep32.discrimination_passed(tmp_path / "d.json")
+    (tmp_path / "e.json").write_text('{"checked": false, "n": 3}')
+    assert not sweep32.discrimination_passed(tmp_path / "e.json") and not sweep32.discrimination_passed(tmp_path / "x.json")
     assert sweep32.sticky(tmp_path / "none.json") is None
     (tmp_path / "v.json").write_text('{"trigger": true, "why": "discrimination"}')
     assert sweep32.sticky(tmp_path / "v.json")["why"] == "discrimination"
     (tmp_path / "w.json").write_text('{"trigger": false}')
     assert sweep32.sticky(tmp_path / "w.json") is None
     text = (Path(__file__).resolve().parents[1] / "scripts/chronos/chronos2_flow_cause_sweep.py").read_text()
+    rescore_branch = text[text.index('elif args.mode == "rescore":'):text.index("else:                                 # confirm")]
+    confirm_branch = text[text.index("else:                                 # confirm"):text.index("def summary(")]
+    assert "s.refuse_if_triggered()" in rescore_branch and "s.require_discrimination()" in rescore_branch
+    assert "s.refuse_if_triggered()" in confirm_branch and "s.require_discrimination()" in confirm_branch
+    assert 'chosen.get("beats_base") is not True or not chosen.get("eligible")' in confirm_branch
+    assert 'chosen["eligible"]' in confirm_branch and 'chosen["order"]' not in confirm_branch
+    search_fn = text[text.index("def search("):text.index("def main(")]
+    assert 'if args.design == "fallback" and sweep32.sticky(' in search_fn and "raise SystemExit" in search_fn
+    assert "no base-trial reference for the pruner" in text and "def base_trial(self)" in text
     for needle in ("s.refuse_if_triggered()", "if sweep32.sticky(s.verdict_path()) is None:",
                    "--design fallback needs the primary study's fired trigger", "sweep32.pick_over_base(",
                    "first = dict(self.reference() or {})", "for seed in range(1, sweep32.NOISE_SEEDS)"):
@@ -306,3 +325,12 @@ def test_direction_card_keeps_thin_slices_out_of_the_worst_statistics():
     card = evaluate3.direction_card(lc, np.ones(n), b)
     assert "vol_low" in card["all_slices"] and card["all_slices"]["vol_low"] < -10
     assert "vol_low" not in card["slices"] and card["slice_rows"]["vol_low"] == 5
+
+
+
+def test_fallback_blocks_stop_before_2024_even_if_the_untouched_fold_moves():
+    c = copy.deepcopy(load_contract(V32))
+    c["settings_sweep"]["blocks"]["fallback"]["first_untouched_fold"] = "C"
+    c["settings_sweep"]["blocks"]["fallback"]["A"].update(test_end="2024-02-01")
+    with pytest.raises(ValueError):
+        sweep32.sweep_blocks(c, "fallback")
