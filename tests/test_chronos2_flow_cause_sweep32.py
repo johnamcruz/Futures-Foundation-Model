@@ -89,7 +89,7 @@ def test_the_objective_is_generalization_in_both_directions_and_always_finite():
     assert not bad["feasible"] and math.isfinite(bad["value"]) and bad["value"] == pytest.approx(r["value"])
     assert len(bad["constraints"]) == len(sweep32.CONSTRAINT_NAMES)
     con = dict(zip(sweep32.CONSTRAINT_NAMES, bad["constraints"]))
-    assert con["rank"] == pytest.approx(6.0) and con["underfit"] == 1.0 and con["swap_floor"] == pytest.approx(0.505)
+    assert con["rank"] == pytest.approx(6.0 / 16) and con["underfit"] == 1.0 and con["swap_floor"] == pytest.approx(0.505)
     ok = dict(zip(sweep32.CONSTRAINT_NAMES, r["constraints"]))
     assert all(v <= 0 for v in ok.values())
     assert _ev(swap_forward=10.0)["value"] == r["value"]                     # the swap is never rewarded
@@ -153,15 +153,23 @@ def test_noise_floor_discrimination_and_the_fallback_trigger():
              "reverse_regime_penalty": 0.0},
             {"value": 0.03, "forward_worst2_month": 0.02, "reverse_worst2_month": 0.01, "forward_regime_penalty": 0.0,
              "reverse_regime_penalty": 0.0}]
-    floor = sweep32.noise_floor(runs)
-    assert floor["seed_sd"]["value"] == pytest.approx(np.std([0.01, 0.03], ddof=1))
+    assert sweep32.NOISE_SEEDS == 4
     with pytest.raises(RuntimeError):
-        sweep32.noise_floor(runs[:1])
+        sweep32.noise_floor(runs)                                          # two seeds are not a floor
+    runs4 = runs + [dict(runs[0], value=0.02), dict(runs[1], value=0.0)]
+    floor = sweep32.noise_floor(runs4)
+    assert floor["seed_sd"]["value"] == pytest.approx(np.std([0.01, 0.03, 0.02, 0.0], ddof=1))
+    with pytest.raises(RuntimeError):
+        sweep32.noise_floor([dict(runs[0])] * 4)                           # a zero SD: seeds not wired
+    assert sweep32.discrimination([0.01] * 8, 0.0)["separates"] is False
+    outlier = sweep32.discrimination([0.010, 0.011, 0.012, 0.010, 0.011, 0.012, 0.010, -0.24], 0.02)
+    assert outlier["separates"] is False                                   # one diverged trial cannot pass it
     sd = floor["seed_sd"]["value"]
     assert sweep32.discrimination([0.0] * 7, sd)["checked"] is False
     flat = sweep32.discrimination([0.010, 0.012, 0.011, 0.009, 0.010, 0.011, 0.012, 0.010], sd)
     assert flat["checked"] and not flat["separates"] and "STOP" in flat["action"]
     wide = sweep32.discrimination([-0.2, -0.1, 0.0, 0.1, 0.2, 0.15, -0.15, 0.05], sd)
+    assert wide["spread"] == pytest.approx(1.4826 * np.median(np.abs(np.array([-0.2, -0.1, 0.0, 0.1, 0.2, 0.15, -0.15, 0.05]) - 0.025)))
     assert wide["separates"]
     assert sweep32.fallback_trigger([0.01] * 8, 5, 8, sd)["trigger"] is True
     assert sweep32.fallback_trigger([-0.2, -0.1, 0.0, 0.1, 0.2, 0.15, -0.15, 0.05], 2, 12, sd)["trigger"] is True
@@ -252,3 +260,49 @@ def test_stride_offsets_differ_by_session_and_top_needs_feasible():
 
 
 
+
+
+
+def test_the_pick_must_beat_the_base_design_above_noise_and_the_trigger_is_sticky(tmp_path):
+    chosen = sweep32.pick({4: [0.10, 0.08], 2: [0.03, 0.02]})
+    assert sweep32.pick_over_base(chosen, 0.03, 0.02)["beats_base"] is True       # 0.08 - 0.03 >= 0.04
+    assert sweep32.pick_over_base(chosen, 0.05, 0.02)["beats_base"] is False      # 0.03 < 0.04
+    assert sweep32.pick_over_base(chosen, 0.0, 0.0)["beats_base"] is False        # no floor: fail closed
+    assert sweep32.sticky(tmp_path / "none.json") is None
+    (tmp_path / "v.json").write_text('{"trigger": true, "why": "discrimination"}')
+    assert sweep32.sticky(tmp_path / "v.json")["why"] == "discrimination"
+    (tmp_path / "w.json").write_text('{"trigger": false}')
+    assert sweep32.sticky(tmp_path / "w.json") is None
+    text = (Path(__file__).resolve().parents[1] / "scripts/chronos/chronos2_flow_cause_sweep.py").read_text()
+    for needle in ("s.refuse_if_triggered()", "if sweep32.sticky(s.verdict_path()) is None:",
+                   "--design fallback needs the primary study's fired trigger", "sweep32.pick_over_base(",
+                   "first = dict(self.reference() or {})", "for seed in range(1, sweep32.NOISE_SEEDS)"):
+        assert needle in text, needle
+
+
+def test_the_objective_checks_its_own_inputs_and_drops_thin_slices():
+    assert _ev(forward=dict(_card(), worst2_slice=float("nan")))["value"] is None
+    assert _ev(reverse=dict(_card(), worst2_window=float("nan")))["value"] is None
+
+
+def test_primary_blocks_stop_before_2023_even_if_the_untouched_fold_moves():
+    c = copy.deepcopy(load_contract(V32))
+    c["settings_sweep"]["blocks"]["primary"]["first_untouched_fold"] = "B"
+    c["settings_sweep"]["blocks"]["primary"]["A"].update(test_end="2023-02-01")
+    with pytest.raises(ValueError):
+        sweep32.sweep_blocks(c, "primary")
+
+
+def test_direction_card_keeps_thin_slices_out_of_the_worst_statistics():
+    from types import SimpleNamespace
+    from futures_foundation.finetune.classifiers.chronos2.flow_cause import evaluate3
+    n = 200
+    days = np.repeat([f"2022-10-{d:02d}" for d in range(3, 23)], 10)
+    sigma = np.ones((n, 4)); sigma[:5, 0] = 0.01                        # 5 rows (2.5%) in the low-vol tercile
+    rows = {"day": days, "sigma_sp": sigma, "t": np.full(n, 200), "r0_sp": np.tile([[1.0], [-1.0]], (100, 4))}
+    train = {"sigma_sp": np.tile(np.linspace(0.5, 1.5, 30)[:, None], (1, 4))}
+    b = SimpleNamespace(tab=SimpleNamespace(rows={"test": rows, "train": train}))
+    lc = np.ones(n); lc[:5] = 100.0                                    # terrible only in the thin slice
+    card = evaluate3.direction_card(lc, np.ones(n), b)
+    assert "vol_low" in card["all_slices"] and card["all_slices"]["vol_low"] < -10
+    assert "vol_low" not in card["slices"] and card["slice_rows"]["vol_low"] == 5

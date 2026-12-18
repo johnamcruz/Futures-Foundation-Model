@@ -624,6 +624,9 @@ def regime_slices(rows: dict, train_sigma: np.ndarray) -> dict:
             "up": y > 0, "down": y < 0}
 
 
+MIN_SLICE_SHARE = 0.10
+
+
 def direction_card(lc: np.ndarray, lk: np.ndarray, builder, period: str = "month") -> dict:
     """One direction's relative skill (1 - sum L_run / sum L_control) on the test block: overall, per calendar window
     (``period``; windows of at least 5 sessions) and per regime slice (``regime_slices``); worst and mean of each."""
@@ -631,8 +634,13 @@ def direction_card(lc: np.ndarray, lk: np.ndarray, builder, period: str = "month
     days = np.asarray([str(d) for d in rows["day"]])
     sk = lambda m: float(1 - lc[m].sum() / lk[m].sum())
     windows = {k: sk(np.isin(days, list(ds))) for k, ds in oot_windows(days, period=period)}
-    slices = {k: sk(m) for k, m in regime_slices(rows, builder.tab.rows["train"]["sigma_sp"][:, 0]).items() if m.any()}
+    # a slice under MIN_SLICE_SHARE of the block's rows is reported but kept out of the worst-slice statistics (noise)
+    all_slices = {k: (sk(m), int(m.sum())) for k, m in regime_slices(rows, builder.tab.rows["train"]["sigma_sp"][:, 0]).items()
+                  if m.any()}
+    slices = {k: v for k, (v, n) in all_slices.items() if n >= MIN_SLICE_SHARE * len(lc)}
     worst2 = lambda d: float(np.mean(sorted(d.values())[:2]))         # the mean of the two worst (one if only one)
     return {"all": sk(np.ones(len(lc), bool)), "windows": windows, "worst_window": float(min(windows.values())),
             "worst2_window": worst2(windows), "mean_window": float(np.mean(list(windows.values()))), "slices": slices,
+            "slice_rows": {k: n for k, (_, n) in all_slices.items()},
+            "all_slices": {k: v for k, (v, _) in all_slices.items()},
             "worst_slice": float(min(slices.values())), "worst2_slice": worst2(slices)}

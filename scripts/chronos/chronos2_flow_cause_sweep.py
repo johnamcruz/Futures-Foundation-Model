@@ -179,17 +179,17 @@ class Sweep:
     def objective(self, trial):
         params = sweep32.suggest(trial)
         out = self.dir / f"trial_{trial.number:03d}" / "search_seed0"
-        first = {}
+        first = dict(self.reference() or {})        # a common reference: the base trial's epoch 0 (review)
 
         def report(epoch, record):
-            if epoch == 0:
-                first.update(record)
+            if epoch == 0 and not first:
+                first.update(record)                  # the base trial itself
             trial.report(sweep32.pruner_value_both(record, first), epoch)
             if trial.should_prune():
                 import optuna
                 raise optuna.TrialPruned(f"pruned at epoch {epoch}")
         res = self.run_trial(params, 0, out, self.args.stride, "A", report, sweep32.SEARCH_EPOCHS, enforce_cap=False)
-        for k, v in res.items():
+        for k, v in json.loads(json.dumps(res, default=float)).items():       # plain JSON types (numpy -> float)
             trial.set_user_attr(k, v if not isinstance(v, float) or math.isfinite(v) else str(v))
         if res["value"] is None:          # a missing or non-finite metric: FAIL the trial (excluded), never a value
             raise RuntimeError(f"trial {trial.number}: {res['infeasible_reasons']}")
@@ -197,6 +197,21 @@ class Sweep:
 
     def trials(self):
         return trial_rows(self.study)
+
+    def reference(self) -> dict | None:
+        path = self.dir / "trial_000" / "search_seed0" / "FLOWD_seed0" / "history.json"
+        if not path.is_file():
+            return None
+        return json.loads(path.read_text())["history"][0]
+
+    def verdict_path(self) -> Path:
+        return self.dir / "discrimination.json"
+
+    def refuse_if_triggered(self) -> None:
+        fired = sweep32.sticky(self.verdict_path())
+        if fired is not None:
+            raise SystemExit(f"the pre-registered fallback trigger fired ({fired.get('why')}): this study is closed; "
+                             "run --design fallback (and apply the fold-role change in the contract)")
 
 
 def noise_floor(s: Sweep) -> dict:
@@ -206,15 +221,19 @@ def noise_floor(s: Sweep) -> dict:
     base = [t for t in s.trials() if t["state"] == "COMPLETE" and t["params"] == sweep32.CURRENT]
     if not base:
         raise SystemExit("noise floor: the base design's trial 0 has not completed")
-    seed1 = s.run_trial(dict(sweep32.CURRENT), 1, s.dir / "noise_base_seed1", s.args.stride, "A", None,
-                        sweep32.SEARCH_EPOCHS, enforce_cap=False)
-    runs = [base[0]["attrs"], seed1]
+    runs = [base[0]["attrs"]]
+    for seed in range(1, sweep32.NOISE_SEEDS):           # extra measured runs, not trials
+        runs.append(s.run_trial(dict(sweep32.CURRENT), seed, s.dir / f"noise_base_seed{seed}", s.args.stride, "A", None,
+                                sweep32.SEARCH_EPOCHS, enforce_cap=False))
     out = sweep32.noise_floor(runs) | {"runs": [{k: r.get(k) for k in sweep32.TERMS} for r in runs]}
     path.write_text(json.dumps(out, indent=1, default=float))
     return out
 
 
 def search(s: Sweep, args) -> None:
+    s.refuse_if_triggered()
+    if args.design == "fallback" and sweep32.sticky(args.study_dir / f"{STUDY_BASE}_primary" / "discrimination.json") is None:
+        raise SystemExit("--design fallback needs the primary study's fired trigger (pre-registered): refused")
     if sweep32.needs_base_trial(s.trials()):
         s.study.enqueue_trial(dict(sweep32.CURRENT))
     finished = lambda: sum(t.state.name in ("COMPLETE", "PRUNED") for t in s.study.trials)
@@ -228,7 +247,8 @@ def search(s: Sweep, args) -> None:
         feas = sum((t["attrs"] or {}).get("feasible") is True for t in done)
         fin = sum(t["state"] in ("COMPLETE", "PRUNED") for t in rows)
         verdict = sweep32.fallback_trigger([t["value"] for t in done], feas, fin, seed_sd)
-        (s.dir / "discrimination.json").write_text(json.dumps(verdict, indent=1, default=float))
+        if sweep32.sticky(s.verdict_path()) is None:     # a fired trigger is never overwritten (terminal)
+            s.verdict_path().write_text(json.dumps(verdict, indent=1, default=float))
         if verdict["trigger"]:
             s.runner.log(f"sweep STOP (pre-registered fallback trigger): {verdict}")
             study.stop()
@@ -246,22 +266,33 @@ def main() -> int:
     if args.mode == "search":
         search(s, args)
     elif args.mode == "rescore":
+        s.refuse_if_triggered()
         path = s.dir / "rescore.json"
         scores = json.loads(path.read_text()) if path.is_file() else {}
 
         def run(t, block):
             return s.run_trial(t["params"], 1, s.dir / f"trial_{t['number']:03d}" / f"rescore_seed1_{block}",
                                args.stride, block)
-        for t in sweep32.top_feasible(s.trials(), args.top):
-            if str(t["number"]) not in scores:
+        top = sweep32.top_feasible(s.trials(), args.top)
+        base = [t for t in s.trials() if t["state"] == "COMPLETE" and t["params"] == sweep32.CURRENT][:1]
+        for t in top + [b for b in base if b["number"] not in {x["number"] for x in top}]:
+            if str(t["number"]) not in scores:            # the base design is always re-scored the same way
                 sweep32.rescore([t], run, scores)
                 path.write_text(json.dumps(scores, indent=1))
-        chosen = sweep32.pick({int(k): v for k, v in scores.items()})
+        current = {str(t["number"]) for t in top}         # the pick is over the CURRENT top only
+        chosen = sweep32.pick({int(k): v for k, v in scores.items() if k in current})
+        base_min = min(scores[str(base[0]["number"])]) if base else float("nan")
+        chosen = sweep32.pick_over_base(chosen, base_min, json.loads((s.dir / "noise.json").read_text())["seed_sd"]["value"])
         rows = {t["number"]: t for t in s.trials()}
         chosen["params"] = {n: rows[n]["params"] for n in chosen["order"]}
         (s.dir / "chosen.json").write_text(json.dumps(chosen, indent=1))
     else:                                 # confirm, with the fallback order
+        s.refuse_if_triggered()
         chosen = json.loads((s.dir / "chosen.json").read_text())
+        if chosen.get("beats_base") is not True:
+            (s.dir / "confirm.json").write_text(json.dumps({"frozen": None, "note": "the pick does not beat the base "
+                                                            "design by 2 x the seed SD: the base design stays"}, indent=1))
+            return 0
         params = {int(k): v for k, v in chosen["params"].items()}
         out = sweep32.confirm_with_fallback(
             [int(n) for n in chosen["order"]],
