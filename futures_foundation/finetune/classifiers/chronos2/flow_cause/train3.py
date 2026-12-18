@@ -168,8 +168,24 @@ def fit_lin_unit(builder, out_dir: Path, seed: int, budget: dict, identity: str)
 
 class StageA32Family(StageA3Family):
     """Contract v3.2: v3.1's family plus the generalization diagnostics (report only, never selection): per-epoch
-    learning curves and the fit rows' span-1 quantiles in pred.npz. v3 and v3.1 runs keep StageA3Family unchanged."""
+    learning curves and the fit rows' span-1 quantiles in pred.npz; and the depth swap test's predictions: a depth
+    arm's trained model on the test rows with the OTHER depth source (FLOWD: the donor's depth, the DEPTH_SHUF batch;
+    DEPTH_SHUF: its own session's real depth), forward and reverse (``test_q_swap``, ``test_rev_swap``). v3 and v3.1
+    runs keep StageA3Family unchanged."""
     save_fit_q = True
+    SWAP_OF = {"FLOWD": "DEPTH_SHUF", "DEPTH_SHUF": "FLOWD"}
+
+    @staticmethod
+    def predict_and_save(model, builder, out_dir, arm, device, fit_idx, family):
+        StageA3Family.predict_and_save(model, builder, out_dir, arm, device, fit_idx, family)
+        if arm in StageA32Family.SWAP_OF and builder.tab.rows.get("test") is not None:
+            idx = np.arange(len(builder.tab.rows["test"]["s"]))
+            out = infer3(model, builder, "test", idx, StageA32Family.SWAP_OF[arm], device, span=1)
+            path = Path(out_dir) / "pred.npz"
+            with np.load(path) as data:
+                arrays = {k: data[k] for k in data.files}
+            arrays["test_q_swap"], arrays["test_rev_swap"] = out["q"], out["rev"]
+            _atomic_npz(path, **arrays)
 
     @staticmethod
     @torch.no_grad()

@@ -14,11 +14,15 @@ SCALAR seed k and with every single-seed control and baseline), so fail-fast nev
 - after FLOW / SCALAR seed k: FLOWD k over it (forward or reverse) has point < 0; after FLOW also a departure
   slice with n >= min_slice_n;
 - after DEPTH_SHUF, SHUF (forward and reverse) and PRICE (forward), seed 0: FLOWD seed 0 over it has point < 0.
+Contract v3.2: after FLOWD seed k, its depth swap skill (real vs donor depth, same model) has point <= 0, forward or
+reverse (the gating swap test needs every seed positive); the trained DEPTH_SHUF arm stops nothing (reported, failing
+only when FLOWD is confidently worse over all seeds, which one seed cannot establish).
 """
 from __future__ import annotations
 
 from .checks import collapse_check
 from .fail_fast import before_training, compute_account, enabled, secondary_seeds, stops_apply, v1_plan  # noqa: F401
+from .evaluate3 import contract_label, swap_test
 from .stats import paired_skill
 
 CANDIDATE, PER_SEED = "FLOWD", ("FLOWD", "FLOW", "SCALAR")
@@ -71,8 +75,18 @@ def after_run(contract: dict, hooks, fold_dir, builder, arm: str, seed: int) -> 
         _check(reasons, numbers, f"reverse_FLOWD_s{k}_vs_{ctrl_arm}", rev(),
                hooks.reverse_loss(fold_dir, builder, ctrl_arm, ctrl_seed), days, draws, text)
 
+    v32 = contract_label(contract) == "v3.2"
     if arm == CANDIDATE:
         forward_vs("LIN", seed0, f"FLOWD seed {k} explains less of r0_1 than LIN")
+        if v32:                          # the gating depth swap needs every seed positive, in both directions
+            swap = swap_test(fold_dir, builder, [k], draws=draws)
+            numbers[f"FLOWD_s{k}_depth_swap"] = {d: {x: swap[d][x] for x in ("point", "lower", "upper")}
+                                                 for d in ("forward", "reverse")}
+            for d in ("forward", "reverse"):
+                if not swap[d]["point"] > 0:             # NaN fails closed
+                    reasons.append(f"fail-fast: FLOWD seed {k} reads no {d} value from the book's content (depth swap "
+                                   f"skill {swap[d]['point']:.4f}); every-seed-positive cannot hold, so the fold "
+                                   "cannot pass")
         col = ev["collapse"]
         check = collapse_check(hooks.candidate_z(fold_dir, CANDIDATE, k), rank_min=col["effective_rank_min"],
                                std_min=col["std_min"], std_frac=col["std_frac"])
@@ -100,6 +114,8 @@ def after_run(contract: dict, hooks, fold_dir, builder, arm: str, seed: int) -> 
                     continue
                 _check(reasons, numbers, f"slice_{name}_s{k}", cand[sel], flow[sel], days[sel], draws,
                        f"departure slice {name}, FLOWD seed {k} below FLOW seed {k}")
+    elif v32 and arm == "DEPTH_SHUF":    # v3.2: reported; it fails only if FLOWD is confidently worse over all seeds
+        return [], {}
     else:                                    # seed-0 controls, paired with every FLOWD seed
         forward_vs(arm, seed, f"FLOWD seed {k} explains less than {arm}")
         if arm in ("DEPTH_SHUF", "SHUF"):

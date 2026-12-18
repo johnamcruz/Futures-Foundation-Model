@@ -19,7 +19,7 @@ else failed; otherwise FAIL.
 from __future__ import annotations
 
 from .decision import _combine
-from .evaluate3 import CANDIDATE, FORWARD_PRIMARY, HOLM_FAMILY, LEARNED, LEARNED_ALLOWED, LEARNED_V31, REVERSE_PRIMARY
+from .evaluate3 import CANDIDATE, HOLM_FAMILY, LEARNED, LEARNED_ALLOWED, LEARNED_V31, primaries_for
 from .stats import holm
 
 SLICES = ("strong_effort_top_decile", "weak_effort_bottom_tercile")
@@ -56,8 +56,10 @@ def _decide(metrics: dict, run_reports: dict) -> dict:
         return _stop("LIN did not converge (or its flag is missing)")
     if metrics["noninferiority_baseline_converged"] is not True:
         return _stop("the non-inferiority baseline LIN_OFI_DEPTH_P did not converge (or its flag is missing)")
+    version = metrics.get("contract_version", "v3")
+    forward_primary, reverse_primary = primaries_for(version)
     primary = {f"non-inferiority {d}": metrics["noninferiority"][d] for d in ("forward", "reverse")}
-    for direction, names in (("forward", FORWARD_PRIMARY), ("reverse", REVERSE_PRIMARY)):
+    for direction, names in (("forward", forward_primary), ("reverse", reverse_primary)):
         for name in names:
             primary[f"superiority {direction} {CANDIDATE} over {name}"] = metrics[f"primary_{direction}"][name]
     if any(t["outcome"] == "INVALID" for t in primary.values()):
@@ -67,6 +69,18 @@ def _decide(metrics: dict, run_reports: dict) -> dict:
         if t["outcome"] != "PASS":
             margin = f", delta {t['delta']:.4f}" if "delta" in t else f", power {t['power_at_sesoi']:.2f}"
             reasons.append(f"{name}: {t['outcome']} (LB {t['lower']:.4f}, point {t['point']:.4f}{margin})")
+    if version == "v3.2":     # the depth claim: the within-model swap test gates; the trained DEPTH_SHUF is reported
+        swap = metrics["depth_swap"]
+        for direction in ("forward", "reverse"):
+            t = swap[direction]
+            if not (t["outcome"] == "PASS" and t["lower"] > 0 and t["all_seeds_positive"] is True):
+                reasons.append(f"depth swap {direction} (real vs donor depth, same model): LB {t['lower']:.4f}, "
+                               f"per seed {t['per_seed']}: FAIL")
+        ds = metrics["depth_shuf_trained"]
+        for direction in ("forward", "reverse"):
+            if ds[direction]["confidently_worse"] is not False:
+                reasons.append(f"{CANDIDATE} confidently worse than the trained DEPTH_SHUF ({direction}, upper "
+                               f"{ds[direction].get('upper', float('nan')):.4f}): FAIL")
     for name in SLICES:
         if metrics["departure_slices"][name]["outcome"] != "PASS":
             reasons.append(f"departure slice {name} ({CANDIDATE} vs FLOW): {metrics['departure_slices'][name]['outcome']}")
@@ -75,7 +89,7 @@ def _decide(metrics: dict, run_reports: dict) -> dict:
     gating = tuple(metrics["learned_it"].get("gating", LEARNED))    # v3 metrics: all three
     if gating not in LEARNED_ALLOWED:
         return _stop(f"learned-it gating items {list(gating)} are not a contract's set: fail closed")
-    version = metrics.get("contract_version", "v3")       # the gating set must be its own contract's (review)
+    # the gating set must be its own contract's (review)
     if {"v3": LEARNED, "v3.1": LEARNED_V31, "v3.2": LEARNED_V31}.get(version) != gating:
         return _stop(f"learned-it gating items {list(gating)} do not match contract {version!r}: fail closed")
     for name in gating:

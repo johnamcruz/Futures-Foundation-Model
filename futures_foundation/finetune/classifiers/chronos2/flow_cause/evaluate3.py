@@ -43,6 +43,54 @@ NI_FORWARD, NI_REVERSE = "LIN_OFI_DEPTH_P", "REV_LIN"
 FORWARD_PRIMARY = ("LIN", "FLOW", "DEPTH_SHUF", "SCALAR", "PRICE", "SHUF")
 REVERSE_PRIMARY = ("REV_PRICE", "FLOW", "DEPTH_SHUF", "SHUF", "SCALAR")
 LEARNED = ("ofi_from_zf", "ad_from_zf", "reverse_head_ofi")       # gating; the z_rev items are reported
+# contract v3.2: the trained DEPTH_SHUF arm is reported (with its own not-confidently-worse check); the depth claim is
+# gated by the within-model depth swap test (swap_test), which holds the trained model fixed
+FORWARD_PRIMARY_V32 = tuple(n for n in FORWARD_PRIMARY if n != "DEPTH_SHUF")
+REVERSE_PRIMARY_V32 = tuple(n for n in REVERSE_PRIMARY if n != "DEPTH_SHUF")
+
+
+def primaries_for(version: str) -> tuple:
+    """(forward, reverse) gating superiority controls of a contract version (v3.2 drops the trained DEPTH_SHUF arm)."""
+    return (FORWARD_PRIMARY_V32, REVERSE_PRIMARY_V32) if version == "v3.2" else (FORWARD_PRIMARY, REVERSE_PRIMARY)
+
+
+def swap_test(run_dir, builder, seeds, *, draws: int, arm: str = CANDIDATE) -> dict:
+    """Contract v3.2 depth swap test (held-out permutation importance of the book's content): the same trained model
+    on the test rows with its real depth and with the donor's depth (another session, same decision minute; the
+    DEPTH_SHUF donor rule), forward (pinball of r0_1) and reverse (MSE of the span's targets). Skill = 1 - L(real) /
+    L(swapped), day-block bootstrap with seeds resampled. PASS needs, in both directions, the one-sided 5% lower bound
+    > 0 and every seed's skill > 0. Per half-month window the forward skill is reported."""
+    rows = builder.tab.rows["test"]
+    y, days = rows["r0_sp"][:, 0], np.asarray([str(d) for d in rows["day"]])
+    truth = reverse_truth(builder)
+    preds = load_preds(run_dir, arm, seeds)
+    real = [pinball_rows(p["test_q"], y) for p in preds]
+    swap = [pinball_rows(p["test_q_swap"], y) for p in preds]
+    rreal = [mse_rows(p["test_rev"], truth) for p in preds]
+    rswap = [mse_rows(p["test_rev_swap"], truth) for p in preds]
+    out = {"arm": arm, "seeds": list(seeds)}
+    for name, a, b in (("forward", real, swap), ("reverse", rreal, rswap)):
+        t = paired_skill(a, b, days, draws=draws)
+        ok = bool(np.isfinite(t["lower"]) and t["lower"] > 0 and t["all_seeds_positive"])
+        out[name] = {k: t[k] for k in ("point", "lower", "upper", "se", "per_seed", "all_seeds_positive", "n_days")}
+        out[name]["outcome"] = "PASS" if ok else "FAIL"
+    out["windows"] = {}
+    for k, ds in oot_windows(days):
+        m = np.isin(days, list(ds))
+        out["windows"][k] = float(1 - sum(x[m].sum() for x in real) / sum(x[m].sum() for x in swap))
+    out["outcome"] = "PASS" if out["forward"]["outcome"] == out["reverse"]["outcome"] == "PASS" else "FAIL"
+    return out
+
+
+def trained_depth_shuf(primary: dict) -> dict:
+    """Contract v3.2: the trained DEPTH_SHUF arm is reported; FAIL only if FLOWD is confidently worse than it (the
+    one-sided 5% upper bound of FLOWD's skill over DEPTH_SHUF below 0, forward or reverse)."""
+    out = {}
+    for direction, t in primary.items():
+        out[direction] = {k: t[k] for k in ("point", "lower", "upper") if k in t}
+        out[direction]["confidently_worse"] = bool(not (np.isfinite(t["upper"]) and t["upper"] >= 0))
+    out["outcome"] = "FAIL" if any(v["confidently_worse"] for v in out.values()) else "PASS"
+    return out
 # contract v3.1 (evaluation.learned_it.ad_from_zf = "reported"): ad_from_zf is report-only. Span-1 AD is the hidden
 # token's own time-weighted touch sizes, so the item is a near-passthrough (it fails only with a collapsed or
 # uninformative z_f, which the collapse check and the smoke gate already stop): not informative as a gate.
@@ -379,6 +427,8 @@ def fold_metrics3(run_dir: Path, builder, contract: dict) -> dict:
         "primary_forward": primary_forward, "primary_reverse": primary_reverse,
         "departure_slices": slices, "readout_S6": readout,
         "learned_it": learned_it(run_dir, builder, contract, seeds, draws),
+        **(v32_depth_items(run_dir, builder, seeds, draws, primary_forward, primary_reverse)
+           if contract_label(contract) == "v3.2" else {}),
         "impact": impact_curve(builder, median),
         "impact_control_PRICE": impact_curve(builder, price_median),
         "secondary": secondary, "reference_ceiling": reference,
@@ -504,4 +554,18 @@ def scorecard(run_dir, builder, pairs: dict, *, draws: int = 1000) -> dict:
                               "losing_windows": sorted(k for k, v in ci_w.items() if v["upper"] < 0),
                               "slices": per_s,
                               "worst_regime_slice": min(regime.values())}
+    return out
+
+
+
+def v32_depth_items(run_dir, builder, seeds, draws, primary_forward, primary_reverse) -> dict:
+    """Contract v3.2 metrics: the gating depth swap test over every FLOWD seed, the trained DEPTH_SHUF arm's report
+    (and its swap counterpart: the DEPTH_SHUF-trained model fed real depth), never silently absent."""
+    out = {"depth_swap": swap_test(run_dir, builder, seeds, draws=draws),
+           "depth_shuf_trained": trained_depth_shuf({"forward": primary_forward["DEPTH_SHUF"],
+                                                     "reverse": primary_reverse["DEPTH_SHUF"]})}
+    try:
+        out["depth_shuf_fed_real_depth"] = swap_test(run_dir, builder, [0], draws=draws, arm="DEPTH_SHUF")
+    except (OSError, KeyError) as error:          # report only
+        out["depth_shuf_fed_real_depth"] = {"error": repr(error)}
     return out

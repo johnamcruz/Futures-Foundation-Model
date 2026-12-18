@@ -336,11 +336,12 @@ def smoke_gate_reasons_v32(contract: dict, power: dict) -> list[str]:
     """Contract v3.2 pre-fold gate on foldA_inner (fold A's fit data only; its out-of-time block is the last
     ``inner_test_trading_days`` of the fit window, after the inner fit, its validation tail and the purge): v3.1's
     items (FLOWD s0 below LIN, z collapse) plus STOP if
-    - FLOWD s0's forward skill over DEPTH_SHUF s0 (point) is below 0 (the real book must not explain less than
-      another session's book at the same decision);
-    - FLOWD s0 loses to LIN or to DEPTH_SHUF in an out-of-time half-month window: that window's 90% interval is wholly
-      below 0 (an informative loss; a window whose interval spans 0 is uninformative, neither pass nor fail; the
-      worst window's point, the selection metric, is logged);
+    - the depth swap test fails on FLOWD s0 (the same trained model with the donor's depth explains no less, forward
+      or reverse: one-sided 5% lower bound of the skill not above 0); the trained DEPTH_SHUF arm is reported (training
+      variance between separately trained arms, about 0.02, exceeds the effect; H0 in the docs);
+    - FLOWD s0 loses to LIN in an out-of-time half-month window: that window's 90% interval is wholly below 0 (an
+      informative loss; a window whose interval spans 0 is uninformative, neither pass nor fail; the worst window's
+      point, the selection metric, is logged);
     - FLOWD s0 is underfit: its forward pinball on its training rows is above LIN's on the same rows, or its best
       epoch is the cap (stopped by the clock, not by patience);
     - FLOWD s0 is overfit: its out-of-time / train pinball ratio over LIN's exceeds ``max_oot_ratio_over_lin``.
@@ -359,17 +360,19 @@ def smoke_gate_reasons_v32(contract: dict, power: dict) -> list[str]:
         _number(power["collapse_FLOWD_seed0"]["effective_rank"])
         if not isinstance(power["collapse_FLOWD_seed0"]["ok"], bool):
             raise TypeError("collapse ok flag must be a bool")
-        point = _number(power["tests"]["DEPTH_SHUF"]["point"])
-        worst = {c: _number(power["scorecard"]["pairs"][c]["worst_window_upper"]) for c in ("LIN", "DEPTH_SHUF")}
+        swap = {d: (_number(power["depth_swap"][d]["point"]), _number(power["depth_swap"][d]["lower"]))
+                for d in ("forward", "reverse")}
+        worst = {"LIN": _number(power["scorecard"]["pairs"]["LIN"]["worst_window_upper"])}
         gen = power["generalization_FLOWD_seed0"]
         underfit, at_cap, ratio = gen["underfit"], gen["best_at_cap"], _number(gen["oot_ratio_over_lin"])
         if ratio <= 0:
             raise ValueError(f"oot_ratio_over_lin {ratio} must be positive (pinball ratios)")
     except (KeyError, TypeError, ValueError, AttributeError) as error:
         return reasons + [f"smoke gate: a v3.2 value is missing or malformed ({error!r}): fail closed"]
-    if point < 0:
-        reasons.append(f"smoke gate: FLOWD seed 0 explains less of r0_1 than DEPTH_SHUF (another session's depth) on "
-                       f"foldA_inner (skill {point:.4f} < 0)")
+    for d, (point, lower) in swap.items():
+        if not (point > 0 and lower > 0):
+            reasons.append(f"smoke gate: depth swap {d} on foldA_inner: FLOWD seed 0 with the donor's depth explains no "
+                           f"less (skill {point:.4f}, lower bound {lower:.4f}): the book's content is not read")
     for c, w in worst.items():
         if w < 0:
             reasons.append(f"smoke gate: FLOWD seed 0 loses to {c} in an out-of-time window (its 90% upper bound "
@@ -545,7 +548,10 @@ class StageA32Hooks(StageA31Hooks):
                          builder.tab.rows["test"]["day"], draws=ev["bootstrap_draws"])
         sesoi = ev["sesoi"]["forward"]["DEPTH_SHUF"]
         out["tests"]["DEPTH_SHUF"] = {"point": t["point"], "lower": t["lower"], "se": t["se"], "sesoi": sesoi,
-                                      "power": power_at(sesoi, t["se"]), "n_days": t["n_days"]}
+                                      "power": power_at(sesoi, t["se"]), "n_days": t["n_days"], "gating": False}
+        from .evaluate3 import swap_test
+        out["depth_swap"] = swap_test(fold_dir, builder, [0], draws=ev["bootstrap_draws"])
+        out["depth_shuf_fed_real_depth"] = swap_test(fold_dir, builder, [0], draws=ev["bootstrap_draws"], arm="DEPTH_SHUF")
         out["scorecard"] = scorecard(fold_dir, builder, {c: (("FLOWD", 0), (c, 0)) for c in ("LIN", "DEPTH_SHUF", "FLOW")},
                                      draws=ev["bootstrap_draws"])
         epochs, patience = contract["training"]["max_epochs"], contract["training"]["patience"]

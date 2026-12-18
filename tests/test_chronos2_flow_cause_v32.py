@@ -20,23 +20,25 @@ V32 = ROOT / "configs/flow_cause/chronos2_flow_cause_stage_a_v3_2.json"
 
 
 def _power(point=0.01, rank=20.0, ok=True, ds=0.01, worst_lin=0.005, worst_ds=0.002, underfit=False, ratio=1.0,
-           at_cap=False):
-    tests = {"LIN": {"point": point}}
-    if ds is not None:
-        tests["DEPTH_SHUF"] = {"point": ds}
-    return {"tests": tests, "collapse_FLOWD_seed0": {"effective_rank": rank, "ok": ok},
+           at_cap=False, swap_f=(0.01, 0.002), swap_r=(0.05, 0.01)):
+    tests = {"LIN": {"point": point}, "DEPTH_SHUF": {"point": ds}}
+    swap = {"reverse": {"point": swap_r[0], "lower": swap_r[1]}}
+    if swap_f is not None:
+        swap["forward"] = {"point": swap_f[0], "lower": swap_f[1]}
+    return {"tests": tests, "collapse_FLOWD_seed0": {"effective_rank": rank, "ok": ok}, "depth_swap": swap,
             "scorecard": {"pairs": {"LIN": {"worst_window_upper": worst_lin}, "DEPTH_SHUF": {"worst_window_upper": worst_ds}}},
             "generalization_FLOWD_seed0": {"underfit": underfit, "oot_ratio_over_lin": ratio, "best_at_cap": at_cap}}
 
 
 # ------------------------------------------------------------------ the gate
-def test_v32_gate_stops_when_flowd_explains_less_than_depth_shuf():
+def test_v32_gate_stops_when_the_depth_swap_fails_and_only_reports_depth_shuf():
     c = load_contract(V32)
     assert smoke_gate_reasons_v32(c, _power()) == []
-    assert smoke_gate_reasons_v32(c, _power(ds=0.0)) == []
-    reasons = smoke_gate_reasons_v32(c, _power(ds=-1e-6))
-    assert len(reasons) == 1 and "DEPTH_SHUF" in reasons[0]
-    assert len(smoke_gate_reasons_v32(c, _power(point=-0.1, rank=10.0, ds=-0.1))) == 3     # v3.1's items still gate
+    assert smoke_gate_reasons_v32(c, _power(ds=-0.05, worst_ds=-0.05)) == []          # the trained DS is reported only
+    for kw in ({"swap_f": (0.01, 0.0)}, {"swap_f": (0.0, -0.01)}, {"swap_r": (0.02, -0.001)}, {"swap_r": (-0.1, -0.2)}):
+        reasons = smoke_gate_reasons_v32(c, _power(**kw))
+        assert len(reasons) == 1 and "depth swap" in reasons[0]
+    assert len(smoke_gate_reasons_v32(c, _power(point=-0.1, rank=10.0, swap_f=(-0.1, -0.2)))) == 3   # v3.1's items gate
 
 
 def test_v32_gate_stops_on_a_losing_window_underfit_or_overfit():
@@ -44,21 +46,22 @@ def test_v32_gate_stops_on_a_losing_window_underfit_or_overfit():
     cap = c["decision"]["smoke_gate"]["max_oot_ratio_over_lin"]
     assert smoke_gate_reasons_v32(c, _power(worst_lin=0.0, worst_ds=0.0, ratio=cap)) == []
     assert any("loses to LIN in an out-of-time window" in r for r in smoke_gate_reasons_v32(c, _power(worst_lin=-1e-6)))
-    assert any("loses to DEPTH_SHUF" in r for r in smoke_gate_reasons_v32(c, _power(worst_ds=-1e-6)))
+    assert smoke_gate_reasons_v32(c, _power(worst_ds=-1.0)) == []
     assert any("underfit" in r for r in smoke_gate_reasons_v32(c, _power(underfit=True)))
     assert any("overfit" in r for r in smoke_gate_reasons_v32(c, _power(ratio=cap + 1e-6)))
     assert any("best epoch is the cap" in r for r in smoke_gate_reasons_v32(c, _power(at_cap=True)))
     assert any("best epoch is the cap" in r for r in smoke_gate_reasons_v32(c, _power(at_cap=None)))
-    assert len(smoke_gate_reasons_v32(c, _power(worst_lin=-1, worst_ds=-1, underfit=True, ratio=9.0, at_cap=True))) == 5
+    assert len(smoke_gate_reasons_v32(c, _power(worst_lin=-1, worst_ds=-1, underfit=True, ratio=9.0, at_cap=True))) == 4
 
 
 @pytest.mark.parametrize("power", [
-    _power(ds=None), _power(ds=float("nan")), _power(ds=float("inf")), _power(ds="x"),
+    _power(swap_f=None), _power(swap_f=(float("nan"), 0.1)), _power(swap_r=(0.1, float("inf"))), _power(swap_f=("x", 0.1)),
+    _power(swap_r=(True, 0.1)), {k: v for k, v in _power().items() if k != "depth_swap"},
     {"tests": {"LIN": {"point": 0.1}, "DEPTH_SHUF": {}}, "collapse_FLOWD_seed0": {"effective_rank": 20.0, "ok": True}},
     {"tests": {"LIN": {"point": 0.1}, "DEPTH_SHUF": None}, "collapse_FLOWD_seed0": {"effective_rank": 20.0, "ok": True}},
-    {}, None, _power(worst_lin=float("nan")), _power(worst_ds=None), _power(underfit=None), _power(underfit="False"),
-    _power(ratio=float("nan")), _power(ratio=None), _power(ds=True), _power(ratio=True), _power(ratio="1.0"),
-    _power(worst_lin="1"), _power(worst_ds=True), _power(worst_lin=float("nan")), _power(point=True),
+    {}, None, _power(worst_lin=float("nan")), _power(underfit=None), _power(underfit="False"),
+    _power(ratio=float("nan")), _power(ratio=None), _power(ratio=True), _power(ratio="1.0"),
+    _power(worst_lin="1"), _power(worst_lin=float("nan")), _power(point=True),
     _power(rank="20"), _power(ok="True"), _power(ratio=0), _power(ratio=-5.0),
     {k: v for k, v in _power().items() if k != "scorecard"},
     {k: v for k, v in _power().items() if k != "generalization_FLOWD_seed0"},
@@ -109,6 +112,9 @@ def test_v32_power_records_flowd_over_depth_shuf(monkeypatch):
     losses = {"FLOWD": np.full(40, 0.9), "DEPTH_SHUF": np.full(40, 1.0)}
     monkeypatch.setattr(stage_a3, "forward_loss", lambda fold_dir, builder, arm, seed: losses[arm])
     seen = {}
+    monkeypatch.setattr(evaluate3, "swap_test", lambda fold_dir, builder, seeds, draws, arm="FLOWD":
+                        seen.setdefault("swap", []).append((arm, list(seeds))) or
+                        {"forward": {"point": 0.01, "lower": 0.001}, "reverse": {"point": 0.02, "lower": 0.01}})
     monkeypatch.setattr(evaluate3, "scorecard", lambda fold_dir, builder, pairs, draws: seen.setdefault("pairs", pairs)
                         and {"pairs": {k: {"worst_window_upper": 0.01} for k in pairs}})
     monkeypatch.setattr(evaluate3, "generalization", lambda fold_dir, builder, arm, seed, max_epochs, patience:
@@ -124,6 +130,7 @@ def test_v32_power_records_flowd_over_depth_shuf(monkeypatch):
     assert ds["point"] == pytest.approx(0.1) and ds["sesoi"] == contract["evaluation"]["sesoi"]["forward"]["DEPTH_SHUF"]
     assert {"se", "power", "n_days", "lower"} <= set(ds)
     assert seen["pairs"] == {c: (("FLOWD", 0), (c, 0)) for c in ("LIN", "DEPTH_SHUF", "FLOW")}
+    assert seen["swap"] == [("FLOWD", [0]), ("DEPTH_SHUF", [0])] and out["tests"]["DEPTH_SHUF"]["gating"] is False
     assert {out[f"generalization_{a}_seed0"]["arm"] for a in ("FLOWD", "DEPTH_SHUF", "FLOW")} == {"FLOWD", "DEPTH_SHUF", "FLOW"}
     assert out["generalization_FLOWD_seed0"]["max_epochs"] == contract["training"]["max_epochs"]
     assert smoke_gate_reasons_v32(contract, out) == []
@@ -157,13 +164,13 @@ def test_a_depth_shuf_gate_stop_is_terminal_before_any_fold(tmp_path, monkeypatc
     from futures_foundation.orchestration.flow_cause import Runner
     runner = _runner(tmp_path)
     assert runner.contract("A")["name"] == "chronos2_flow_cause_stage_a_v3_2"
-    runner.power = lambda contract, stage_dir, budget, hooks: _power(ds=-0.02) | {"underpowered": []}
+    runner.power = lambda contract, stage_dir, budget, hooks: _power(swap_f=(0.001, -0.002)) | {"underpowered": []}
     folds = []
     monkeypatch.setattr(Runner, "run_fold", lambda self, *a, **k: folds.append(a) or {"outcome": "PASS", "reasons": []})
     assert runner.run_stage("A", StageA32Hooks(), smoke_only=smoke_only) == "STOP"
     assert folds == [] and runner.done("A/pre_fold_stop")["outcome"] == "STOP"
     summary = json.loads((runner.run_dir / "stage_A" / "summary.json").read_text())
-    assert any("DEPTH_SHUF" in r for r in summary["reasons"])
+    assert any("depth swap" in r for r in summary["reasons"])
     runner.power = lambda *a: _power() | {"underpowered": []}
     assert runner.run_stage("A", StageA32Hooks()) == "STOP" and folds == []
 
@@ -282,8 +289,10 @@ def test_v32_changes_only_the_recorded_keys():
     v31dec.pop("smoke_gate")
     assert dec.pop("data_scaling_check") and dec.pop("stage") != v31dec.pop("stage")
     assert "foldA_inner" in dec.pop("smoke_power") and v31dec.pop("smoke_power")       # restated: recorded only
+    swap_rule = dec.pop("depth_swap")
+    assert "lower bound > 0 AND every FLOWD seed" in swap_rule["rule"] and "-0.022" in swap_rule["reason"]
     assert dec == v31dec
-    changed = {"max_epochs": 30, "patience": 4, "budget_hours_per_run": 5.0}
+    changed = {"max_epochs": 40, "patience": 5, "budget_hours_per_run": 8.0}
     for key in v31["training"]:
         assert v32["training"][key] == changed.get(key, v31["training"][key]), key
     assert set(v32["training"]) - set(v31["training"]) == {"epoch_rows_fraction", "budget_note"}
@@ -299,11 +308,97 @@ def test_v32_metrics_use_the_v31_gating_set():
     assert evaluate3.contract_label(c) == "v3.2" and evaluate3.learned_gating(c) == evaluate3.LEARNED_V31
     assert evaluate3.contract_label(load_contract(V31)) == "v3.1"
     from test_chronos2_flow_cause_v31 import _passing_metrics
-    m, reports = _passing_metrics()
-    m["contract_version"], m["learned_it"]["gating"] = "v3.2", list(evaluate3.LEARNED_V31)
+    m, reports = _v32_metrics()
     assert decision3.stage_a3_fold(m, reports)["outcome"] == "PASS"
     m["learned_it"]["gating"] = list(evaluate3.LEARNED)
     assert decision3.stage_a3_fold(m, reports)["outcome"] == "STOP"
+
+
+def _swap(point=0.01, lower=0.002, per_seed=(0.01, 0.012, 0.008)):
+    t = {"point": point, "lower": lower, "upper": point + 0.01, "per_seed": list(per_seed),
+         "all_seeds_positive": all(x > 0 for x in per_seed)}
+    t["outcome"] = "PASS" if lower > 0 and t["all_seeds_positive"] else "FAIL"
+    return t
+
+
+def _v32_metrics(fwd=None, rev=None, ds_upper=(0.01, 0.01)):
+    from test_chronos2_flow_cause_v31 import _passing_metrics
+    m, reports = _passing_metrics()
+    m["contract_version"], m["learned_it"]["gating"] = "v3.2", list(evaluate3.LEARNED_V31)
+    f, r = fwd or _swap(), rev or _swap(0.05, 0.02)
+    m["depth_swap"] = {"forward": f, "reverse": r, "outcome": "PASS" if f["outcome"] == r["outcome"] == "PASS" else "FAIL"}
+    m["depth_shuf_trained"] = {d: {"upper": u, "confidently_worse": u < 0} for d, u in zip(("forward", "reverse"), ds_upper)}
+    return m, reports
+
+
+def test_v32_decision_gates_on_the_swap_test_not_the_trained_depth_shuf():
+    m, reports = _v32_metrics()
+    for d in ("forward", "reverse"):                        # a losing trained DEPTH_SHUF point no longer gates
+        m["primary_" + d]["DEPTH_SHUF"].update(outcome="FAIL", point=-0.02, lower=-0.04)
+    assert decision3.stage_a3_fold(m, reports)["outcome"] == "PASS"
+    for kw in ({"fwd": _swap(lower=-0.001)}, {"rev": _swap(0.05, 0.02, per_seed=(0.1, -0.01, 0.1))},
+               {"fwd": _swap(point=0.0, lower=float("nan"))}, {"ds_upper": (-0.001, 0.01)}, {"ds_upper": (0.01, -0.5)}):
+        m, reports = _v32_metrics(**kw)
+        assert decision3.stage_a3_fold(m, reports)["outcome"] == "FAIL", kw
+    m, reports = _v32_metrics()
+    m.pop("depth_swap")
+    assert decision3.stage_a3_fold(m, reports)["outcome"] == "STOP"
+    m, reports = _v32_metrics()
+    m["depth_swap"]["forward"].pop("all_seeds_positive")
+    assert decision3.stage_a3_fold(m, reports)["outcome"] == "STOP"
+    from test_chronos2_flow_cause_v31 import _passing_metrics
+    m31, reports = _passing_metrics()
+    m31["primary_forward"]["DEPTH_SHUF"].update(outcome="FAIL", point=-0.02, lower=-0.04)
+    assert decision3.stage_a3_fold(m31, reports)["outcome"] != "PASS"        # v3 / v3.1 keep DEPTH_SHUF gating
+
+
+def test_swap_test_fails_a_model_that_does_not_read_depth_content(tmp_path):
+    """The mutation the lead asked for, on predictions: a model whose output ignores the depth content (identical
+    predictions with real and donor depth) cannot pass; a model whose real-depth predictions are better passes."""
+    from flow_cause_synthetic import make_builder3, make_corpus, make_depth
+    corpus = make_corpus()
+    b, _ = make_builder3(corpus, make_depth(corpus), options=dict(V32_OFF))
+    rows = b.tab.rows["test"]
+    y, n = rows["r0_sp"][:, 0], len(rows["s"])
+    truth = evaluate3.reverse_truth(b)
+    rng = np.random.default_rng(0)
+    base_q = np.sort(y[:, None] + rng.normal(0, 1.0, (n, 13)), 1)
+    base_r = truth + rng.normal(0, 1.0, truth.shape)
+    good_q = np.sort(y[:, None] + rng.normal(0, 0.5, (n, 13)), 1)
+    good_r = truth + rng.normal(0, 0.5, truth.shape)
+    for s in (0, 1, 2):
+        d = tmp_path / f"FLOWD_seed{s}"
+        d.mkdir()
+        np.savez(d / "pred.npz", test_q=base_q, test_q_swap=base_q, test_rev=base_r, test_rev_swap=base_r)
+    out = evaluate3.swap_test(tmp_path, b, [0, 1, 2], draws=200)
+    assert out["outcome"] == "FAIL" and out["forward"]["point"] == pytest.approx(0.0)
+    for s in (0, 1, 2):
+        np.savez(tmp_path / f"FLOWD_seed{s}" / "pred.npz", test_q=good_q, test_q_swap=base_q, test_rev=good_r,
+                 test_rev_swap=base_r)
+    out = evaluate3.swap_test(tmp_path, b, [0, 1, 2], draws=200)
+    assert out["outcome"] == "PASS" and out["forward"]["lower"] > 0 and out["reverse"]["all_seeds_positive"]
+    assert set(out["windows"]) and all(v > 0 for v in out["windows"].values())
+    np.savez(tmp_path / "FLOWD_seed1" / "pred.npz", test_q=base_q, test_q_swap=good_q, test_rev=good_r,
+             test_rev_swap=base_r)                                       # one seed reads it backwards
+    assert evaluate3.swap_test(tmp_path, b, [0, 1, 2], draws=200)["forward"]["outcome"] == "FAIL"
+
+
+def test_v32_fail_fast_stops_on_a_seed_without_depth_reading_and_not_on_depth_shuf(monkeypatch):
+    from types import SimpleNamespace
+    from futures_foundation.finetune.classifiers.chronos2.flow_cause import fail_fast3
+    c = load_contract(V32)
+    days = np.repeat(np.arange(10), 10)
+    hooks = SimpleNamespace(primary_loss=lambda d, b, arm, s: np.ones(100) * (0.9 if arm == "FLOWD" else 1.0),
+                            reverse_loss=lambda d, b, arm, s: np.ones(100) * (0.9 if arm == "FLOWD" else 1.0),
+                            candidate_z=lambda d, arm, s: np.random.default_rng(0).normal(size=(100, 32)),
+                            noninferiority=lambda *a: {})
+    builder = SimpleNamespace(tab=SimpleNamespace(rows={"test": {"day": days}}))
+    swaps = {"forward": {"point": 0.01, "lower": 0.0, "upper": 0.02}, "reverse": {"point": -0.01, "lower": -0.02, "upper": 0.0}}
+    monkeypatch.setattr(fail_fast3, "swap_test", lambda d, b, seeds, draws: swaps)
+    reasons, numbers = fail_fast3.after_run(c, hooks, None, builder, "FLOWD", 0)
+    assert any("reverse value from the book" in r for r in reasons) and "FLOWD_s0_depth_swap" in numbers
+    worse = SimpleNamespace(**{**vars(hooks), "primary_loss": lambda d, b, arm, s: np.ones(100) * (2.0 if arm == "FLOWD" else 1.0)})
+    assert fail_fast3.after_run(c, worse, None, builder, "DEPTH_SHUF", 0) == ([], {})
 
 
 def test_cli_accepts_v3_2_for_stage_a_only():
@@ -590,7 +685,7 @@ def test_fold_budget_scales_the_epoch_with_training_rows():
     assert big["steps_per_epoch"] == int(np.ceil(240_000 * frac / 128)) and big["train_rows"] == 240_000
     assert big["max_epochs"] == base["max_epochs"] and base["steps_per_epoch"] == 400        # input not mutated
     assert fold_budget_v32(base, 1_000, c)["steps_per_epoch"] == lo                           # the rows decide, not the smoke
-    assert big["hours_upper"] == pytest.approx((30 * (big["steps_per_epoch"] * 1.5 + 60 + 10_000 * 0.001) + 600) / 3600,
+    assert big["hours_upper"] == pytest.approx((base["max_epochs"] * (big["steps_per_epoch"] * 1.5 + 60 + 10_000 * 0.001) + 600) / 3600,
                                                rel=1e-3)
     assert fold_budget_v32(base | {"quick": True, "steps_per_epoch": 30}, 240_000, c)["steps_per_epoch"] == 30
     from futures_foundation.finetune.classifiers.chronos2.flow_cause import stage_a3

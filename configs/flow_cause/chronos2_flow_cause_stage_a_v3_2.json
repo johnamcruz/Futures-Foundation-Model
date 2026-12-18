@@ -142,12 +142,12 @@
     "batch_size": 128,
     "learning_rate": 0.0003,
     "weight_decay": 0.01,
-    "max_epochs": 30,
-    "patience": 4,
+    "max_epochs": 40,
+    "patience": 5,
     "val_fraction": 0.1,
     "val_rows": 6000,
     "readout_rows": 8000,
-    "budget_hours_per_run": 5.0,
+    "budget_hours_per_run": 8.0,
     "steps_per_epoch_bounds": [
       50,
       3000
@@ -180,7 +180,7 @@
     "lin_ofi_inputs": "LIN inputs + the span's paper OFI sum (LIN_OFI); + OFI/AD and OFI*|OFI|/AD with AD = mean of the span minutes' AD (LIN_OFI_DEPTH). REFERENCE CEILING only: the paper's OFI moves with the in-span touch price and queue events, which the leak rule removed from FLOWD's forward view",
     "lin_ofi_parity_inputs": "parity variants, the non-inferiority baseline (owner, 2026-12-16: information parity): only what FLOWD's forward view has. LIN_OFI_P = LIN inputs + qofi_P, the touch queue change from the tokens' end-of-minute L1 touch sizes ((bid_end[t-1] - bid_end[t-s-1]) - (ask_end[t-1] - ask_end[t-s-1]), sizes only, no price); LIN_OFI_DEPTH_P = LIN_OFI_P + delta/AD_P, delta*|delta|/AD_P, qofi_P/AD_P with delta the span's trade-signed flow (aggressor volume, as LIN) and AD_P = the span-start depth (mean of the last context minute's time-weighted bid and ask touch sizes, a token channel). Pinned by test_parity_baselines_read_only_what_the_forward_view_gives_flowd",
     "epoch_rows_fraction": 0.2,
-    "budget_note": "v3.2: an epoch covers epoch_rows_fraction (0.2) of the fold's training rows (stage_a3.fold_budget_v32, within steps_per_epoch_bounds); max_epochs 30 and patience 4 so patience, not the cap, ends a run (foldA_inner attempts at about 0.2 passes per epoch were still improving at v3.1's cap of 12). The fold refuses before training if max_epochs x (steps x the smoke's seconds per step + its evaluation seconds) exceeds 1.5 x budget_hours_per_run (5.0 h): fold B (about 240k training rows, about 375 steps per epoch at about 1.5 s) is about 5-6 h at the cap. Frozen runs train on every decision minute (train_stride_minutes 1, enforced in dataset3.build_rows3)"
+    "budget_note": "v3.2 (owner 2026-12-17): max_epochs 40 and patience 5 on the fit data's chronologically last validation tail, the best-validation-epoch state kept (not the last); every foldA_inner attempt at v3.1's cap of 12 had peaked at epoch 11 (underfit by the clock). An epoch covers epoch_rows_fraction (0.2) of the fold's training rows (stage_a3.fold_budget_v32, within steps_per_epoch_bounds). The fold refuses before training if 40 x (steps x the smoke's seconds per step + its evaluation and learning-curve seconds) + end-of-run seconds exceeds 1.5 x budget_hours_per_run (8.0 h): fold B (about 240-260k training rows, about 400 steps per epoch at about 1.5 s) is up to about 8 h at the cap, so the clock never binds before the cap. Frozen runs train on every decision minute (train_stride_minutes 1, enforced in dataset3.build_rows3)"
   },
   "splits": {
     "purge_trading_days": 5,
@@ -342,15 +342,19 @@
       "rule": "v3.1's items, on foldA_inner under v3.2: STOP, terminal for the run id, if FLOWD seed 0's forward pinball skill over LIN on the out-of-time block (point) is below 0, or its z_f collapsed (evaluation.collapse: effective rank below effective_rank_min = 16, or the std rule). Runs before the smoke-only return and on every resume; a missing, malformed or non-finite value is a STOP",
       "disclosure": "v3.2's configuration was chosen on these foldA_inner rows (attempts in docs/chronos2_flow_cause_ssl.md, v3.2), so the gate is a necessary check, not an unbiased estimate; the gating folds decide",
       "depth_shuf": true,
-      "depth_shuf_rule": "the smoke trains DEPTH_SHUF seed 0 on foldA_inner right after FLOWD seed 0; STOP before any fold, terminal for the run id, if FLOWD seed 0's forward pinball skill over DEPTH_SHUF seed 0 on the out-of-time block (point, span 1) is below 0. Runs with v3.1's items (rule), before the smoke-only return and on every resume; a missing, malformed or non-finite value is a STOP",
-      "generalization_rule": "on the out-of-time block the scorecard of FLOWD seed 0 over LIN, DEPTH_SHUF and FLOW seed 0 per half-month window (n days, n rows, bootstrap 90% interval; a window under 5 trading days merged into its neighbour) and per regime slice (causal-sigma terciles, open hour / midday / last hour, up / down rows) is logged with the train vs out-of-time forward pinball of FLOWD, DEPTH_SHUF and FLOW seed 0 (and LIN's on the same rows) and their per-epoch learning curves. STOP if, against LIN or DEPTH_SHUF, any window's 90% interval is wholly below 0 (an informative loss; a window whose interval spans 0 is uninformative, neither pass nor fail; the worst window's point is the selection metric and is logged), if FLOWD seed 0 is underfit (its train pinball above LIN's on the same training rows, or its best epoch is the cap), or if its out-of-time / train pinball ratio over LIN's exceeds max_oot_ratio_over_lin. Not gated: validation rising after the best epoch while train falls (that is what early stopping selects against)",
+      "depth_shuf_rule": "the smoke trains DEPTH_SHUF seed 0 on foldA_inner right after FLOWD seed 0; it is REPORTED (power_A.tests.DEPTH_SHUF, gating false). The depth claim is gated by the depth swap test on FLOWD seed 0 (decision.depth_swap): STOP before any fold, terminal for the run id, if, forward or reverse, the swap skill's point or one-sided 5% lower bound is not above 0. Runs with v3.1's items (rule), before the smoke-only return and on every resume; a missing, malformed or non-finite value is a STOP",
+      "generalization_rule": "on the out-of-time block the scorecard of FLOWD seed 0 over LIN, DEPTH_SHUF and FLOW seed 0 per half-month window (n days, n rows, bootstrap 90% interval; a window under 5 trading days merged into its neighbour) and per regime slice (causal-sigma terciles, open hour / midday / last hour, up / down rows) is logged with the train vs out-of-time forward pinball of FLOWD, DEPTH_SHUF and FLOW seed 0 (and LIN's on the same rows) and their per-epoch learning curves. STOP if, against LIN, any window's 90% interval is wholly below 0 (an informative loss; a window whose interval spans 0 is uninformative, neither pass nor fail; the worst window's point is the selection metric and is logged), if FLOWD seed 0 is underfit (its train pinball above LIN's on the same training rows, or its best epoch is the cap), or if its out-of-time / train pinball ratio over LIN's exceeds max_oot_ratio_over_lin. Not gated: validation rising after the best epoch while train falls (that is what early stopping selects against)",
       "max_oot_ratio_over_lin": 1.1,
       "max_oot_ratio_reason": "PLACEHOLDER",
       "inner_fold": "A",
       "inner_test_trading_days": 63,
       "inner_rule": "the smoke's power split is inside fold A's fit window (fit data only, through 2022-12-30; never 2023-2025): its last 63 trading days (about Oct-Dec 2022) are the out-of-time block, after the inner fit, its validation tail and the purge (stage_a3.inner_split_v32); every smoke arm trains on all inner-fit decision minutes"
     },
-    "data_scaling_check": "information only (gates nothing): on foldA_inner, FLOWD s0 and DEPTH_SHUF s0 trained on nested random 25%, 50% and 100% subsets of the inner-fit sessions (seed 20261217, stride 1); the out-of-time skill over LIN and over DEPTH_SHUF per size says whether about two years of fit is near plateau"
+    "data_scaling_check": "information only (gates nothing): on foldA_inner, FLOWD s0 and DEPTH_SHUF s0 trained on nested random 25%, 50% and 100% subsets of the inner-fit sessions (seed 20261217, stride 1); the out-of-time skill over LIN and over DEPTH_SHUF per size says whether about two years of fit is near plateau",
+    "depth_swap": {
+      "rule": "contract v3.2 fold pass, replacing the trained DEPTH_SHUF arm as the gating depth control: the depth swap test on the fold's test rows (evaluate3.swap_test). Each trained FLOWD seed is evaluated with its real depth and with the donor's depth (another session, same decision minute; the DEPTH_SHUF donor rule); skill = 1 - L(real) / L(swapped), forward (pinball of r0_1) and reverse (MSE of the span's targets), day-block bootstrap with seeds resampled. PASS needs, in both directions, the one-sided 5% lower bound > 0 AND every FLOWD seed's skill > 0. The swap skill per half-month window is reported. The trained DEPTH_SHUF arm stays, with all its runs, and is REPORTED: the fold FAILs if FLOWD is confidently worse than it (the one-sided 5% upper bound of FLOWD's skill over DEPTH_SHUF below 0, forward or reverse); it no longer gates on its point at seed 0. Fail-fast: after FLOWD seed k a swap point <= 0 (forward or reverse) stops the fold; the trained DEPTH_SHUF stops nothing",
+      "reason": "H0 (docs, v3.2): training variance between separately trained arms is larger than the depth effect. On 2021 data FLOWD vs a separately trained DEPTH_SHUF was +0.017 [-0.000, +0.033] for one run pair (fold_0inner) and -0.022 [-0.039, -0.007] for another (fold 0's Dec-2021 validation tail): a sign flip of about 0.02 from training alone, so a single-seed trained control is underpowered for an effect of about 0.01-0.015. The swap test measures the same claim (the model reads the book's content, not only its presence) with the trained model held fixed: inside one fold_0inner checkpoint real depth beat the donor's by +0.015 [+0.008, +0.023] on held-out rows. It is held-out permutation importance on out-of-time rows, so spurious in-sample reliance cannot produce it; a model trained on donor (noise) depth reads no content and fails it (the DEPTH_SHUF-trained model fed real depth is reported as that control). A more precise test of the same claim, not a weaker rule (lead decision 2026-12-17)"
+    }
   },
   "rationale_1_minute": "absorption, refills and translation play out in seconds to a minute; a 5-minute aggregate nets an absorption episode and its breakout into one number; 1-minute decisions at stride 1 give about 5x more evaluation rows than v2's 5-minute stride. Spans 2, 3 and 5 in training keep the encoder's view of multi-minute spans; span 5 is a secondary report (comparable with v2)",
   "disclosures": [
@@ -417,8 +421,8 @@
       "reason": "owner: one clear measure of what generalizes; the worst window's point is the selection metric"
     },
     {
-      "change": "training.epoch_rows_fraction 0.2 (stage_a3.fold_budget_v32), max_epochs 30 (v3.1: 12), patience 4 (3), budget_hours_per_run 5.0 (1.0); a fold whose upper bound exceeds 1.5 x the budget refuses before training",
-      "reason": "foldA_inner: the best epoch sat at v3.1's cap (11 of 12; train and validation pinball still falling together): underfit by the clock; the gating folds have 2-3x fold 0's rows"
+      "change": "training.epoch_rows_fraction 0.2 (stage_a3.fold_budget_v32), max_epochs 40 (v3.1: 12), patience 5 (3), budget_hours_per_run 8.0 (1.0); a fold whose upper bound exceeds 1.5 x the budget refuses before training",
+      "reason": "foldA_inner: every attempt's best epoch sat at v3.1's cap (11 of 12; train and validation pinball still falling together): underfit by the clock; owner 2026-12-17: 40 epochs, patience 5, the clock never binding before the cap; the gating folds have 2-3x fold 0's rows"
     },
     {
       "change": "model.options gains the depth presentation keys (depth_relative_minutes, depth_levels, depth_linear_relative_minutes; hidden_touch_queue must be false); the values are the chosen configuration (Research applied)",
@@ -427,6 +431,10 @@
     {
       "change": "lever Q (hidden-minute same-level queue flow at the touch) measured and excluded: check_model_options and Builder3 refuse it; every hidden-minute depth input stays zero",
       "reason": "fails the pre-registered leak gate (standalone R^2 0.365, gain 0.091); the independent review adjudicated it an effect: it exists only while the touch persists, its signed imbalance scales with the ticks moved, rem mixes fills already in delta, and it would break every parity baseline"
+    },
+    {
+      "change": "depth claim gated by the within-model depth swap test (decision.depth_swap) on every fold and in the smoke; the trained DEPTH_SHUF arm reported, failing the fold only if FLOWD is confidently worse",
+      "reason": "see decision.depth_swap.reason: training variance (about 0.02) exceeds the depth effect for a single-seed trained control; the swap test holds the model fixed"
     }
   ]
 }
