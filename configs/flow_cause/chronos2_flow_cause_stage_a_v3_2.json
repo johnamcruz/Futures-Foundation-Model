@@ -346,8 +346,8 @@
       "depth_shuf": true,
       "depth_shuf_rule": "the smoke trains DEPTH_SHUF seed 0 on foldA_inner right after FLOWD seed 0; it is REPORTED (power_A.tests.DEPTH_SHUF, gating false). The depth claim is gated by the depth swap test on FLOWD seed 0 (decision.depth_swap): STOP before any fold, terminal for the run id, if, forward or reverse, the swap skill's point or one-sided 5% lower bound is not above 0. Runs with v3.1's items (rule), before the smoke-only return and on every resume; a missing, malformed or non-finite value is a STOP",
       "generalization_rule": "on the out-of-time block the scorecard of FLOWD seed 0 over LIN, DEPTH_SHUF and FLOW seed 0 per half-month window (n days, n rows, bootstrap 90% interval; a window under 5 trading days merged into its neighbour) and per regime slice (causal-sigma terciles, open hour / midday / last hour, up / down rows) is logged with the train vs out-of-time forward pinball of FLOWD, DEPTH_SHUF and FLOW seed 0 (and LIN's on the same rows) and their per-epoch learning curves. STOP if, against LIN, any window's 90% interval is wholly below 0 (an informative loss; a window whose interval spans 0 is uninformative, neither pass nor fail; the worst window's point is the selection metric and is logged), if FLOWD seed 0 is underfit (its train pinball above LIN's on the same training rows, or its best epoch is the cap), or if its out-of-time / train pinball ratio over LIN's exceeds max_oot_ratio_over_lin. Not gated: validation rising after the best epoch while train falls (that is what early stopping selects against)",
-      "max_oot_ratio_over_lin": 1.1,
-      "max_oot_ratio_reason": "PLACEHOLDER",
+      "max_oot_ratio_over_lin": 1.06,
+      "max_oot_ratio_reason": "set from the attempts before freezing: FLOWD, DEPTH_SHUF and FLOW's out-of-time / train pinball ratio over LIN's was 1.014-1.033 in all nine measured runs (fold_0inner FLOWD 1.020, DEPTH_SHUF 1.033, FLOW 1.017; foldA_inner FLOWD 1.024, DEPTH_SHUF 1.022, FLOW 1.019, LR5 FLOWD 1.014 and DEPTH_SHUF 1.016, Q FLOWD 1.018), every one with train and validation pinball falling together (no overfit). 1.06 allows about twice the largest excess gap seen (0.033) before calling a run overfit; at this project's skill scale a 6% relative out-of-time loss beyond LIN's is several times the effects being tested",
       "inner_fold": "A",
       "inner_test_trading_days": 63,
       "inner_rule": "the smoke's power split is inside fold A's fit window (fit data only, through 2022-12-30; never 2023-2025): its last 63 trading days (about Oct-Dec 2022) are the out-of-time block, after the inner fit, its validation tail and the purge (stage_a3.inner_split_v32); every smoke arm trains on all inner-fit decision minutes"
@@ -427,8 +427,8 @@
       "reason": "foldA_inner: every attempt's best epoch sat at v3.1's cap (11 of 12; train and validation pinball still falling together): underfit by the clock; owner 2026-12-17: 40 epochs, patience 5, the clock never binding before the cap; the gating folds have 2-3x fold 0's rows"
     },
     {
-      "change": "model.options gains the depth presentation keys (depth_relative_minutes, depth_levels, depth_linear_relative_minutes; hidden_touch_queue must be false); the values are the chosen configuration (Research applied)",
-      "reason": "research applied (Cont/Kukanov/Stoikov, the atsez replication, Gould & Bonart, multi-level OFI); each lever was an attempt on foldA_inner with the scorecard"
+      "change": "model.options gains the depth presentation keys (depth_relative_minutes, depth_levels, depth_linear_relative_minutes: all 0, i.e. v3.1's presentation; hidden_touch_queue must be false): the frozen design is v3.1's C4 configuration with the depth module as is",
+      "reason": "owner 2026-12-17: one design, with depth, fully trained. The swap test showed the base design reads depth content out of time (+0.015 [0.008, 0.023]); H0 found no 2021->2022 shift (training variance), removing the main reason for relative depth; every base attempt was cut at the 12-epoch cap. Research applied records each lever: LR5 tested and not kept, R30 and L5 not pursued, Q refused"
     },
     {
       "change": "lever Q (hidden-minute same-level queue flow at the touch) measured and excluded: check_model_options and Builder3 refuse it; every hidden-minute depth input stays zero",
@@ -437,6 +437,36 @@
     {
       "change": "depth claim gated by the within-model depth swap test (decision.depth_swap) on every fold and in the smoke; the trained DEPTH_SHUF arm reported, failing the fold only if FLOWD is confidently worse",
       "reason": "see decision.depth_swap.reason: training variance (about 0.02) exceeds the depth effect for a single-seed trained control; the swap test holds the model fixed"
+    }
+  ],
+  "research_applied": [
+    {
+      "paper": "Cont, Kukanov & Stoikov 2014 (arXiv 1011.6402)",
+      "says": "short-interval price change is about linear in the order-flow imbalance at the best quotes, slope inversely proportional to best-level depth; it holds when only events that do not change the best price are counted",
+      "drove": "OFI/AD as baselines and reverse targets, never inputs; the parity baselines LIN_OFI_P / LIN_OFI_DEPTH_P from the forward view only, the paper's in-span OFI a reported ceiling; the learn-it-don't-beat-it non-inferiority rule; the 1/depth impact-slope check by AD quintile; the time-bin alignment checks; v3.2 lever Q (the exclusion test)",
+      "tested": "lever Q on fold-0 fit data: hidden-minute same-level queue flow standalone R^2 0.365, gain 0.091 over [hidden delta + 5-s aggressor] (fails the pre-registered leak gate), gain 0.071 over that plus the zeroed path information; foldA_inner attempt (12 epochs, patience stopped at epoch 7) FLOWD vs LIN -0.024 [-0.033, -0.016]",
+      "kept": "baselines, non-inferiority, impact slope and alignment checks kept; Q refused: the independent review adjudicated it a path-conditioned effect (it exists only while the touch persists, its signed imbalance scales with ticks moved, rem mixes fills already in delta, it breaks every parity baseline)"
+    },
+    {
+      "paper": "atsez/lob-order-flow-imbalance replication",
+      "says": "reproduces the OFI regression and scales impact by depth relative to normal (OFI over a causal trailing 300-second mean of best-level depth)",
+      "drove": "v3.2 levers R30 (each depth size over its causal trailing 30-minute level, log) and LR5 (best-level sizes over their trailing 5-minute level, linear)",
+      "tested": "inputs only: the 2022 near-touch book sat 0.79 SD below 2021 under the 2021 scale, 0.11 SD relative to its trailing level. LR5 attempt (foldA_inner, 12 epochs): FLOWD vs DEPTH_SHUF -0.016 [-0.026, -0.007], vs LIN -0.000, vs FLOW +0.008; R30 not completed",
+      "kept": "not kept (LR5 lost to its trained DEPTH_SHUF; R30 not pursued: H0 found the fold-0 loss was training variance, not the 2021->2022 shift R30 targets; owner decision to freeze one design)"
+    },
+    {
+      "paper": "Gould & Bonart 2016 (arXiv 1512.03492)",
+      "says": "best-queue imbalance predicts the next mid move, the power concentrated at extreme imbalance",
+      "drove": "no hand-made imbalance feature; the best-level sizes reach the model linearly (LR5) so it can form it",
+      "tested": "LR5 above",
+      "kept": "not kept (LR5); the touch sizes reach the model through the v2 token channels and the depth module as before"
+    },
+    {
+      "paper": "multi-level OFI (Xu, Gould & Howison)",
+      "says": "levels beyond the first add explanatory power with sharply diminishing returns; most is in the first few",
+      "drove": "v3.2 lever L5: depth restricted to the first 5 levels per side plus the touch series (fewer effective inputs)",
+      "tested": "not run (queue stopped by the owner's freeze decision before its attempt)",
+      "kept": "not pursued; the frozen design keeps the depth module as is"
     }
   ]
 }
