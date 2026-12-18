@@ -67,52 +67,149 @@ GATE = {"skill_vs_lin": 0.01, "worst_window_upper_vs_lin": 0.002, "swap_forward_
         "swap_reverse_lower": 0.02, "underfit": False, "reverse_vs_rev_price": 0.3}
 
 
-def _ev(gate=None, **kw):
-    base = dict(worst_window_vs_lin=-0.01, swap_forward=0.02, swap_reverse=0.1, rank=20.0, rank_min=16,
-                best_at_cap=False, oot_ratio_over_lin=1.02, max_ratio=1.06, gate=dict(GATE, **(gate or {})))
+def _card(worst2=0.01, worst=0.0, slice2=0.005, slice1=-0.01, mean=0.02):
+    return {"worst2_window": worst2, "worst_window": worst, "mean_window": mean, "worst2_slice": slice2,
+            "worst_slice": slice1, "windows": {}, "slices": {}}
+
+
+def _ev(gate=None, forward=None, reverse=None, **kw):
+    base = dict(forward=forward or _card(), reverse=reverse or _card(0.02, 0.01, -0.03, -0.05), swap_forward=0.02,
+                swap_reverse=0.1, rank=20.0, rank_min=16, best_at_cap=False, oot_ratio_over_lin=1.02, max_ratio=1.06,
+                gate=dict(GATE, **(gate or {})))
     return sweep32.evaluate(**{**base, **kw})
 
 
-def test_objective_and_hard_constraints():
+def test_the_objective_is_generalization_in_both_directions_and_always_finite():
     r = _ev()
-    assert r["feasible"] and r["value"] == pytest.approx(0.01)
-    for kw in ({"rank": 15.9}, {"best_at_cap": True}, {"best_at_cap": None}, {"oot_ratio_over_lin": 1.07},
-               {"swap_forward": float("nan")}, {"rank": True}, {"worst_window_vs_lin": None}):
-        r = _ev(**kw)
-        assert not r["feasible"] and r["value"] == float("-inf"), kw
-    assert not _ev(swap_reverse=float("nan"))["feasible"]                      # the reverse swap is a gate item now
+    # forward: mean of the two worst months 0.01, no regime penalty (worst2 slice +0.005); reverse: 0.02 - 0.03 penalty
+    assert r["feasible"] and r["value"] == pytest.approx(0.01 + 0.02 - 0.0 - 0.03)
+    assert r["forward_regime_penalty"] == 0 and r["reverse_regime_penalty"] == pytest.approx(0.03)
+    assert r["forward_worst_month"] == 0.0 and r["reverse_worst_slice"] == -0.05            # hard minima reported
+    bad = _ev(rank=10.0, gate={"underfit": True}, swap_forward=-0.5)
+    assert not bad["feasible"] and math.isfinite(bad["value"]) and bad["value"] == pytest.approx(r["value"])
+    assert len(bad["constraints"]) == len(sweep32.CONSTRAINT_NAMES)
+    con = dict(zip(sweep32.CONSTRAINT_NAMES, bad["constraints"]))
+    assert con["rank"] == pytest.approx(6.0) and con["underfit"] == 1.0 and con["swap_floor"] == pytest.approx(0.505)
+    ok = dict(zip(sweep32.CONSTRAINT_NAMES, r["constraints"]))
+    assert all(v <= 0 for v in ok.values())
+    assert _ev(swap_forward=10.0)["value"] == r["value"]                     # the swap is never rewarded
 
 
-@pytest.mark.parametrize("gate", [{"skill_vs_lin": -0.001}, {"worst_window_upper_vs_lin": -0.001},
-                                  {"swap_forward_lower": 0.0}, {"swap_floor": 0.03}, {"swap_reverse_lower": 0.0},
-                                  {"underfit": True}, {"underfit": None}, {"reverse_vs_rev_price": 0.0},
-                                  {"skill_vs_lin": float("nan")}, {"reverse_vs_rev_price": True}])
-def test_the_smoke_gate_items_are_constraints(gate):
-    r = _ev(gate=gate)
-    assert not r["feasible"] and r["value"] == float("-inf")
+@pytest.mark.parametrize("kw", [{"rank": 15.9}, {"oot_ratio_over_lin": 1.07}, {"collapse_ok": False},
+                                {"collapse_ok": None}, {"gate": {"skill_vs_lin": -0.001}},
+                                {"gate": {"worst_window_upper_vs_lin": -0.001}}, {"gate": {"swap_forward_lower": 0.0}},
+                                {"gate": {"swap_floor": 0.03}}, {"gate": {"swap_reverse_lower": 0.0}},
+                                {"swap_reverse": 0.0}, {"gate": {"underfit": None}}, {"gate": {"reverse_vs_rev_price": 0.0}},
+                                {"best_at_cap": True}])
+def test_each_constraint_makes_the_run_infeasible_with_a_positive_margin(kw):
+    r = _ev(**kw)
+    assert not r["feasible"] and math.isfinite(r["value"]) and max(r["constraints"]) > 0
 
 
-def test_a_missing_gate_is_infeasible():
-    assert not sweep32.evaluate(worst_window_vs_lin=0.0, swap_forward=0.02, swap_reverse=0.1, rank=20.0, rank_min=16,
-                                best_at_cap=False, oot_ratio_over_lin=1.0, max_ratio=1.06)["feasible"]
-    g = dict(GATE)
-    g.pop("underfit")
-    assert not sweep32.evaluate(worst_window_vs_lin=0.0, swap_forward=0.02, swap_reverse=0.1, rank=20.0, rank_min=16,
-                                best_at_cap=False, oot_ratio_over_lin=1.0, max_ratio=1.06, gate=g)["feasible"]
+def test_the_cap_is_recorded_in_search_and_enforced_at_40_epochs():
+    assert (sweep32.SEARCH_EPOCHS, sweep32.SEARCH_WARMUP) == (20, 6)
+    r = _ev(best_at_cap=True, enforce_cap=False)
+    assert r["feasible"] and r["hit_cap"] is True and r["cap_enforced"] is False
+    assert not _ev(best_at_cap=True)["feasible"]
 
 
-def test_top_feasible_and_the_pick():
+@pytest.mark.parametrize("kw", [{"rank": float("nan")}, {"swap_forward": None}, {"gate": {"skill_vs_lin": True}},
+                                {"oot_ratio_over_lin": 0.0}, {"max_ratio": float("inf")}, {"rank_min": None},
+                                {"gate": {"swap_floor": 0.0}}, {"forward": {"worst2_window": 0.1}}])
+def test_a_missing_metric_or_malformed_input_has_no_value(kw):
+    r = _ev(**kw)
+    assert r["value"] is None and not r["feasible"] and all(c > 0 for c in r["constraints"])
+
+
+def test_constraints_func_reads_the_margins_and_fails_closed():
+    from types import SimpleNamespace
+    good = [-1.0] * len(sweep32.CONSTRAINT_NAMES)
+    assert sweep32.constraints_func(SimpleNamespace(user_attrs={"constraints": good})) == good
+    for attrs in ({}, {"constraints": [0.0]}, {"constraints": [float("nan")] * len(good)}, {"constraints": "x"}):
+        assert all(c > 0 for c in sweep32.constraints_func(SimpleNamespace(user_attrs=attrs)))
+
+
+def test_seed_value_and_the_pick_use_hard_feasibility_and_the_worst_block():
+    assert sweep32.seed_value({"value": 0.3, "feasible": False}) == float("-inf")
+    assert sweep32.seed_value({"value": 0.3, "feasible": True}) == 0.3
+    chosen = sweep32.pick({1: [0.10, -0.01], 4: [0.03, 0.02], 0: [0.01, 0.05]})
+    assert chosen["number"] == 4 and chosen["order"] == [4, 0, 1]            # by the minimum over the two blocks
+    assert sweep32.pick({1: [0.05, float("-inf")], 0: [0.01, 0.01]})["number"] == 0
+    with pytest.raises(RuntimeError):
+        sweep32.pick({1: [0.05, float("-inf")]})
+
+
+def test_top_feasible_needs_hard_feasibility():
     trials = [{"number": 0, "state": "COMPLETE", "value": 0.01, "attrs": {"feasible": True}},
               {"number": 1, "state": "COMPLETE", "value": 0.05, "attrs": {"feasible": True}},
               {"number": 2, "state": "PRUNED", "value": None, "attrs": {}},
-              {"number": 3, "state": "COMPLETE", "value": float("-inf"), "attrs": {"feasible": False}},
+              {"number": 3, "state": "COMPLETE", "value": 0.9, "attrs": {"feasible": False}},
               {"number": 4, "state": "COMPLETE", "value": 0.03, "attrs": {"feasible": True}}]
     assert [t["number"] for t in sweep32.top_feasible(trials, 5)] == [1, 4, 0]
-    assert sweep32.pick({1: [0.05, -0.01], 4: [0.03, 0.02], 0: [0.01, 0.01]})["number"] == 4
-    assert sweep32.pick({1: [0.05, float("-inf")], 0: [0.01, 0.01]})["number"] == 0       # infeasible on seed 1
-    assert sweep32.pick({3: [0.02, 0.02], 1: [0.02, 0.02]})["number"] == 1
+
+
+def test_noise_floor_discrimination_and_the_fallback_trigger():
+    runs = [{"value": 0.01, "forward_worst2_month": 0.0, "reverse_worst2_month": 0.01, "forward_regime_penalty": 0.0,
+             "reverse_regime_penalty": 0.0},
+            {"value": 0.03, "forward_worst2_month": 0.02, "reverse_worst2_month": 0.01, "forward_regime_penalty": 0.0,
+             "reverse_regime_penalty": 0.0}]
+    floor = sweep32.noise_floor(runs)
+    assert floor["seed_sd"]["value"] == pytest.approx(np.std([0.01, 0.03], ddof=1))
     with pytest.raises(RuntimeError):
-        sweep32.pick({1: [0.05, float("-inf")]})
+        sweep32.noise_floor(runs[:1])
+    sd = floor["seed_sd"]["value"]
+    assert sweep32.discrimination([0.0] * 7, sd)["checked"] is False
+    flat = sweep32.discrimination([0.010, 0.012, 0.011, 0.009, 0.010, 0.011, 0.012, 0.010], sd)
+    assert flat["checked"] and not flat["separates"] and "STOP" in flat["action"]
+    wide = sweep32.discrimination([-0.2, -0.1, 0.0, 0.1, 0.2, 0.15, -0.15, 0.05], sd)
+    assert wide["separates"]
+    assert sweep32.fallback_trigger([0.01] * 8, 5, 8, sd)["trigger"] is True
+    assert sweep32.fallback_trigger([-0.2, -0.1, 0.0, 0.1, 0.2, 0.15, -0.15, 0.05], 2, 12, sd)["trigger"] is True
+    assert sweep32.fallback_trigger([-0.2, -0.1, 0.0, 0.1, 0.2, 0.15, -0.15, 0.05], 3, 12, sd)["trigger"] is False
+    assert sweep32.fallback_trigger([0.01] * 8, 5, 8, None)["trigger"] is True             # no floor: fail closed
+
+
+def test_the_pruning_proxy_uses_both_directions():
+    first = {"curves": {"validation_pinball_s1": 0.2, "validation_reverse_s1": 2.0}}
+    rec = {"curves": {"validation_pinball_s1": 0.1, "validation_reverse_s1": 1.0}}
+    assert sweep32.pruner_value_both(rec, first) == pytest.approx(-1.0)
+    assert sweep32.pruner_value_both({"curves": {"validation_pinball_s1": 0.1}}, first) == float("-inf")
+    assert sweep32.gap_trend([{"epoch": e, "curves": {"validation_pinball_s1": 0.1 + 0.01 * e,
+                                                       "train_pinball_s1": 0.1}} for e in range(4)]) == pytest.approx(0.01)
+    assert sweep32.gap_trend([]) is None
+
+
+def test_sweep_blocks_never_reach_the_untouched_folds():
+    c = load_contract(V32)
+    p, f = sweep32.sweep_blocks(c, "primary"), sweep32.sweep_blocks(c, "fallback")
+    assert p["A"]["test_start"] == "2022-10-01" and p["A"]["test_end"] == "2022-12-31" and p["P"]["test_end"] == "2022-06-30"
+    assert f["A"]["test_start"] == "2023-07-01" and f["P"]["fit_end"] == "2022-12-31"
+    assert all(b["test_end"] < "2023-01-01" for b in p.values()) and all(b["test_end"] < "2024-01-01" for b in f.values())
+    for design, mutate in (("primary", lambda s: s["primary"]["A"].update(test_end="2023-01-15")),
+                           ("fallback", lambda s: s["fallback"]["A"].update(test_end="2024-02-01")),
+                           ("primary", lambda s: s["primary"].update(first_untouched_fold="0")),
+                           ("primary", lambda s: s["primary"]["P"].update(fit_end="x"))):
+        bad = copy.deepcopy(c)
+        mutate(bad["settings_sweep"]["blocks"])
+        with pytest.raises((ValueError, KeyError)):
+            sweep32.sweep_blocks(bad, design)
+
+
+def test_the_contract_preregisters_the_fallback_and_its_walk_forward_consequence():
+    s = load_contract(V32)["settings_sweep"]
+    assert "fold A (test 2023) becomes REPORTED" in s["fallback"] and "using 2024 in the sweep is not allowed" in s["fallback"]
+    assert "worst month, worst regime, worst period" in s["objective"] and "constraint only" in s["objective"]
+
+
+def test_rescore_runs_both_blocks_and_confirm_falls_back():
+    calls = []
+    scores = {"2": [0.02, 0.01]}
+    run = lambda t, block: calls.append((t["number"], block)) or {"value": 0.05, "feasible": block == "A"}
+    out = sweep32.rescore([{"number": 7, "value": 0.03}, {"number": 2, "value": 0.02}], run, scores)
+    assert calls == [(7, "A"), (7, "P")] and out["7"] == [0.05, float("-inf")]
+    res = {7: {"value": 0.0, "feasible": False, "infeasible_reasons": ["cap"]}, 2: {"value": 0.01, "feasible": True}}
+    conf = sweep32.confirm_with_fallback([7, 2], lambda n: res[n])
+    assert conf["frozen"] == 2
 
 
 def test_pruner_value_and_iteration_stride():
@@ -124,14 +221,10 @@ def test_pruner_value_and_iteration_stride():
     assert sweep32.iteration_stride(rows, 1) is rows
 
 
-def test_the_sweep_reads_nothing_after_fold_a_fit():
-    from futures_foundation.finetune.classifiers.chronos2.flow_cause.stage_a3 import inner_split_v32
-    c = load_contract(V32)
-    cal = [str(d) for d in np.arange(np.datetime64("2020-12-01"), np.datetime64("2025-12-01"))
-           if np.datetime64(d, "D").astype(object).weekday() < 5]
-    assert inner_split_v32(c, cal)["test_end"] == "2022-12-31"
+def test_the_sweep_reads_nothing_after_its_blocks():
     text = (Path(__file__).resolve().parents[1] / "scripts/chronos/chronos2_flow_cause_sweep.py").read_text()
-    assert "inner_split_v32" in text and "hooks.builder(r, self.contract, inner[\"id\"], inner)" in text
+    assert "self.blocks = sweep32.sweep_blocks(self.contract, args.design)" in text
+    assert "self.hooks.builder(self.runner, self.contract, rec[\"id\"], rec)" in text and "inner_split" not in text
 
 
 def test_the_contract_preregisters_one_walk_forward_on_the_chosen_settings():
@@ -139,34 +232,6 @@ def test_the_contract_preregisters_one_walk_forward_on_the_chosen_settings():
     assert "ONCE" in s["preregistration"] and "no retuning" in s["preregistration"]
     assert "nothing from 2023 on" in s["protocol"] and "seed 2 at stride 1" in s["protocol"]
 
-
-
-def test_search_trials_record_the_cap_and_the_rescore_enforces_it():
-    assert (sweep32.SEARCH_EPOCHS, sweep32.SEARCH_WARMUP) == (20, 6)
-    r = _ev(best_at_cap=True, enforce_cap=False)
-    assert r["feasible"] and r["hit_cap"] is True and r["cap_enforced"] is False
-    assert not _ev(best_at_cap=True, enforce_cap=True)["feasible"]
-    assert not _ev(rank=10.0, enforce_cap=False)["feasible"] and not _ev(oot_ratio_over_lin=1.2, enforce_cap=False)["feasible"]
-    text = (Path(__file__).resolve().parents[1] / "scripts/chronos/chronos2_flow_cause_sweep.py").read_text()
-    assert "max_epochs=sweep32.SEARCH_EPOCHS" in text and "enforce_cap=False" in text
-    s = load_contract(V32)["settings_sweep"]
-    assert "20 epochs" in s["protocol"] and "40 epochs / patience 5 (cap enforced)" in s["protocol"] and s["bias"]
-
-
-
-def test_rescore_and_confirm_with_fallback():
-    top = [{"number": 7, "value": 0.03}, {"number": 2, "value": 0.02}]
-    calls = []
-    scores = {"2": [0.02, 0.01]}                                  # resumable: 2 already re-scored
-    out = sweep32.rescore(top, lambda t: calls.append(t["number"]) or {"value": 0.05}, scores)
-    assert calls == [7] and out == {"2": [0.02, 0.01], "7": [0.03, 0.05]}
-    chosen = sweep32.pick({int(k): v for k, v in out.items()})
-    assert chosen["order"] == [7, 2]
-    res = {7: {"value": float("-inf"), "feasible": False, "infeasible_reasons": ["cap"]}, 2: {"value": 0.01, "feasible": True}}
-    conf = sweep32.confirm_with_fallback(chosen["order"], lambda n: res[n])
-    assert conf["frozen"] == 2 and [x["number"] for x in conf["tried"]] == [7, 2]
-    none = sweep32.confirm_with_fallback([7], lambda n: res[7])
-    assert none["frozen"] is None and "base design stays" in none["note"]
 
 
 def test_resume_helpers():
@@ -187,8 +252,3 @@ def test_stride_offsets_differ_by_session_and_top_needs_feasible():
 
 
 
-def test_remaining_constraint_gaps_are_closed():
-    assert not _ev(collapse_ok=False)["feasible"] and not _ev(collapse_ok=None)["feasible"]
-    assert not _ev(oot_ratio_over_lin=0.0)["feasible"] and not _ev(oot_ratio_over_lin=-1.0)["feasible"]
-    assert not _ev(max_ratio=float("inf"))["feasible"] and not _ev(rank_min=None)["feasible"]
-    assert not _ev(gate={"swap_floor": 0.0})["feasible"]

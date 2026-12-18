@@ -910,25 +910,46 @@ removing the main reason for R30; every base attempt was cut at the 12-epoch cap
 inconclusive.
 
 Settings sweep (contract `settings_sweep`; `scripts/chronos/chronos2_flow_cause_sweep.py`, `flow_cause/sweep32.py`):
-24 Optuna TPE trials on foldA_inner (seed 0, stride 2, capped at 20 epochs with patience 5, median pruner after 6
-epochs; trial 0 the base design) over the
-learning rate (0.3x-3x), LoRA rank {4, 8, 16}, VICReg var [0.1, 1.0] / cov [0.01, 0.1], dropout [0, 0.2] on the token
-embedding, depth-module width {0.5x, 1x, 2x} and the span-1 weight [0.4, 0.8]; objective = worst half-month window's
-forward skill over LIN + the forward swap skill. A run is infeasible below rank 16, above the overfit cap, or when any
-smoke-gate item fails (skill over LIN < 0, an out-of-time window wholly below 0 against LIN, the forward swap below its
-0.005 floor or its lower bound <= 0, the reverse swap's lower bound <= 0, underfit, the reverse head not above
-REV_PRICE): a pick must be able to pass the pre-fold gate and the fold's reverse items. Search trials record whether
-they hit the 20-epoch cap rather than failing on it. The top 5 feasible
-trials are re-scored with seed 1 at the real 40 epochs / patience 5 with the cap enforced (pick = best two-seed mean),
-the pick confirmed with seed 2 at stride 1 and 40 epochs (cap enforced; the first trial in the pick's order whose
-confirmation is feasible is frozen, and if none is, the base design stays), and written into the contract with the
-study summary here. Resume: one directory per phase per trial, a fresh TPE seed per invocation, the base design
-re-enqueued until a finished trial holds it, and the study refuses a resume with other settings or code. Bias, noted: a 20-epoch search cap favours fast-learning settings (e.g. a higher learning rate); the
-40-epoch re-score of the top 5 is the guard against settings that only looked good as fast learners or that overfit
-after 20 epochs. The median pruner (span-1 validation pinball at equal epochs) adds to it: it prunes slow learners and
-low span-1 weights before the re-score can see them. The pick's two-seed mean mixes the 20-epoch seed-0 value
-(chosen as a winner, so biased upward) with the 40-epoch seed-1 value, as decided. Pre-registered: the walk-forward runs
-ONCE on the chosen settings; no retuning after any 2023-2025 result.
+24 Optuna trials over the learning rate (0.3x-3x), LoRA rank {4, 8, 16}, VICReg var [0.1, 1.0] / cov [0.01, 0.1],
+dropout [0, 0.2] on the token embedding, depth-module width {0.5x, 1x, 2x} and the span-1 weight [0.4, 0.8]. The
+ranges stay as specified: the attempts showed VICReg and the learning-rate scale move the model (rank 14.8 -> 37.6,
+skill -0.24 -> -0.005) and gave no evidence that the other ranges are too narrow.
+
+**Sweep objective = out-of-time generalization (worst month, worst regime, worst period), both directions.** Per
+direction, the mean of the two worst calendar months' skill on the out-of-time block (forward over LIN, reverse over
+REV_LIN; months of at least 5 sessions; the mean of the two worst is smoother than the hard minimum, which is
+reported) minus a regime penalty, max(0, -(mean of the two worst regime slices: causal-sigma terciles, open hour /
+midday / last hour, up / down r0)); the value is the sum of the two directions and is always finite when the metrics
+are (a missing metric FAILs the trial). The depth swap is NOT rewarded (a model fragile to wrong depth would raise
+it without predicting better); it is a constraint. Constraints go to Optuna's constrained TPE as continuous margins
+(rank, the overfit ratio, skill over LIN, the worst half-month window's upper bound, the forward swap's floor and
+lower bound, the reverse swap, the reverse head over REV_PRICE, underfit, collapse, and the cap at 40 epochs), so TPE
+learns toward the feasible region; the re-score, the pick and the confirmation select only fully feasible runs.
+Search trials: seed 0, stride 2, 20 epochs (the cap recorded as `hit_cap`), pruned by a median pruner (4 start-up
+trials, warm-up 6) on -(validation forward pinball + validation reverse loss, each over its epoch-0 value); pruned
+trials are never picked. Trial 0 is the base design; then the base design runs at seed 1 with the same scoring (the
+noise floor: the seed SD of the objective and of each term). After 8 completed trials the objective's SD across
+trials must be at least 2x the seed SD, else the search stops. The top 5 feasible trials are re-scored with seed 1 at
+40 epochs (cap enforced) on block A and on a second out-of-time block from another period (block P); the pick is the
+best MINIMUM of the two blocks among trials feasible on both; the pick is confirmed with seed 2 at stride 1 and 40
+epochs on block A (the first feasible confirmation in the pick's order is frozen; if none, the base design stays).
+Bias, noted: the 20-epoch cap and the equal-epoch pruner favour fast learners; the 40-epoch two-block re-score is the
+guard. Pre-registered: the walk-forward runs ONCE on the chosen settings; no retuning after any 2023-2025 result.
+
+### Sweep data and its consequence for the walk-forward
+
+Pre-registered before any sweep result (`settings_sweep.blocks`, `settings_sweep.fallback`):
+
+| design | block A (fit / out of time) | block P (fit / out of time) | gating folds |
+|---|---|---|---|
+| primary | 2020-12-01..2022-09-30 / 2022-10..12 | ..2022-03-31 / 2022-04..06 | A (2023), B (2024); C one look |
+| fallback | 2020-12-01..2023-06-30 / 2023-07..12 | ..2022-12-31 / 2023-01..03 | B (2024), C (2025, one look, gating); A reported |
+
+The fallback triggers if the discrimination check fails or fewer than 3 trials are feasible after 12; it runs under a
+new study name (the old study stays in the DB) with the noise floor re-run. 2024 and 2025 are never touched by the
+sweep in either design; using 2024 is not allowed (it would leave only 2025 clean). The fold-role change is a
+contract edit made only if the fallback triggers. Each block is a fold record from `splits.fit_start` with the purge
+(`sweep32.sweep_blocks` refuses a block that reaches the design's first untouched fold or 2024).
 
 ### Running v3.2
 
@@ -940,7 +961,7 @@ sessions, so the pre-extension data dir is refused.
 cd <REPO_DIR>
 export HF_HOME=<HF_HOME> HF_HUB_OFFLINE=1
 COMMON=(--data-dir <EXTENDED_DATA_DIR> --l1-parquet <ORDERBOOK_PARQUET_DIR> --reuse-cache-dir <EXTENDED_CACHE_ROOT>)
-# 1. the settings sweep (foldA_inner only), then the re-score, the confirmation and the summary; resumable
+# 1. the settings sweep (settings_sweep.blocks.primary), then the re-score, the confirmation and the summary; resumable
 .venv/bin/python -I scripts/chronos/chronos2_flow_cause_sweep.py search --n-trials 24 --study-dir <STUDY_DIR> --work-dir <WORK_DIR> "${COMMON[@]}"
 .venv/bin/python -I scripts/chronos/chronos2_flow_cause_sweep.py rescore --top 5 --study-dir <STUDY_DIR> --work-dir <WORK_DIR> "${COMMON[@]}"
 .venv/bin/python -I scripts/chronos/chronos2_flow_cause_sweep.py confirm --study-dir <STUDY_DIR> --work-dir <WORK_DIR> "${COMMON[@]}"

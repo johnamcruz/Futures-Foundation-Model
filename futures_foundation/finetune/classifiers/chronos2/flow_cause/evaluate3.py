@@ -520,13 +520,16 @@ SCORECARD_MIN_WINDOW_DAYS = 5
 OPEN_END, LAST_START = 150, 420             # decision minute index on the 08:00 ET grid: 10:30 and 15:00 ET
 
 
-def oot_windows(days: np.ndarray, min_days: int = SCORECARD_MIN_WINDOW_DAYS) -> list:
-    """Out-of-time windows of a test block: calendar half-months (1-15, 16-end); a window with fewer than
-    ``min_days`` trading days is merged into the previous one (the first into the next)."""
+def oot_windows(days: np.ndarray, min_days: int = SCORECARD_MIN_WINDOW_DAYS, period: str = "half") -> list:
+    """Out-of-time windows of a test block: calendar half-months (1-15, 16-end), or calendar months with
+    ``period="month"``; a window with fewer than ``min_days`` trading days is merged into the previous one (the first
+    into the next)."""
+    if period not in ("half", "month"):
+        raise ValueError(f"window period {period!r}")
     uniq = sorted(set(str(d) for d in days))
     keys = []
     for d in uniq:
-        k = f"{d[:7]}-{'a' if int(d[8:10]) <= 15 else 'b'}"
+        k = d[:7] if period == "month" else f"{d[:7]}-{'a' if int(d[8:10]) <= 15 else 'b'}"
         if not keys or keys[-1][0] != k:
             keys.append([k, []])
         keys[-1][1].append(d)
@@ -575,6 +578,7 @@ def scorecard(run_dir, builder, pairs: dict, *, draws: int = 1000) -> dict:
                               "window_ci": ci_w, "worst_window": min(per_w.values()),
                               # a NaN interval propagates (min() would drop it): the gate then fails closed
                               "worst_window_upper": float(np.min([v["upper"] for v in ci_w.values()])),
+                              "mean_window": float(np.mean(list(per_w.values()))),
                               "losing_windows": sorted(k for k, v in ci_w.items() if v["upper"] < 0),
                               "slices": per_s,
                               "worst_regime_slice": min(regime.values())}
@@ -591,3 +595,44 @@ def v32_depth_items(run_dir, builder, seeds, draws, primary_forward, primary_rev
                                                       "reverse": primary_reverse["DEPTH_SHUF"]}),
             "swap_diagnostics": swap_diagnostics(run_dir, builder, seeds, draws=draws),
             "depth_shuf_fed_real_depth": swap_test(run_dir, builder, [0], draws=draws, arm="DEPTH_SHUF")}
+
+
+
+def reverse_windows(run_dir, builder, arm: str, seed: int, control: str = "REV_LIN") -> dict:
+    """The reverse view's skill of a run over a closed-form reverse baseline (MSE of the span's targets) per half-month
+    window of the test block (windows of at least 5 sessions, ``oot_windows``): per window, the worst and the mean."""
+    rows = builder.tab.rows["test"]
+    days = np.asarray([str(d) for d in rows["day"]])
+    truth = reverse_truth(builder)
+    lc, lk = reverse_loss(run_dir, builder, arm, seed, truth), reverse_loss(run_dir, builder, control, 0, truth)
+    per = {}
+    for k, ds in oot_windows(days):
+        m = np.isin(days, list(ds))
+        per[k] = float(1 - lc[m].sum() / lk[m].sum())
+    return {"windows": per, "worst": float(np.min(list(per.values()))), "mean": float(np.mean(list(per.values()))),
+            "all": float(1 - lc.sum() / lk.sum())}
+
+
+
+def regime_slices(rows: dict, train_sigma: np.ndarray) -> dict:
+    """The scorecard's regime slices of a test block: causal-sigma terciles (cutpoints from the training rows), open
+    hour / midday / last hour (ET), and up / down rows (sign of r0_1)."""
+    sigma, tt, y = rows["sigma_sp"][:, 0], rows["t"], rows["r0_sp"][:, 0]
+    cuts = np.quantile(train_sigma, [1 / 3, 2 / 3])
+    return {"vol_low": sigma <= cuts[0], "vol_mid": (sigma > cuts[0]) & (sigma <= cuts[1]), "vol_high": sigma > cuts[1],
+            "open_hour": tt < OPEN_END, "midday": (tt >= OPEN_END) & (tt < LAST_START), "last_hour": tt >= LAST_START,
+            "up": y > 0, "down": y < 0}
+
+
+def direction_card(lc: np.ndarray, lk: np.ndarray, builder, period: str = "month") -> dict:
+    """One direction's relative skill (1 - sum L_run / sum L_control) on the test block: overall, per calendar window
+    (``period``; windows of at least 5 sessions) and per regime slice (``regime_slices``); worst and mean of each."""
+    rows = builder.tab.rows["test"]
+    days = np.asarray([str(d) for d in rows["day"]])
+    sk = lambda m: float(1 - lc[m].sum() / lk[m].sum())
+    windows = {k: sk(np.isin(days, list(ds))) for k, ds in oot_windows(days, period=period)}
+    slices = {k: sk(m) for k, m in regime_slices(rows, builder.tab.rows["train"]["sigma_sp"][:, 0]).items() if m.any()}
+    worst2 = lambda d: float(np.mean(sorted(d.values())[:2]))         # the mean of the two worst (one if only one)
+    return {"all": sk(np.ones(len(lc), bool)), "windows": windows, "worst_window": float(min(windows.values())),
+            "worst2_window": worst2(windows), "mean_window": float(np.mean(list(windows.values()))), "slices": slices,
+            "worst_slice": float(min(slices.values())), "worst2_slice": worst2(slices)}

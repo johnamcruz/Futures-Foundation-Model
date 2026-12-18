@@ -203,8 +203,12 @@ class StageA32Family(StageA3Family):
         from .stats import pinball_rows
         out = {}
         for block, idx in (("train", train_idx), ("validation", val_idx)):
-            q = infer3(model, builder, block, idx, arm, device, want_rev=False)["q"]
-            out[f"{block}_pinball_s1"] = float(pinball_rows(q, builder.tab.rows[block]["r0_sp"][idx, 0]).mean())
+            res = infer3(model, builder, block, idx, arm, device, want_rev=model.encoder is not None)
+            out[f"{block}_pinball_s1"] = float(pinball_rows(res["q"], builder.tab.rows[block]["r0_sp"][idx, 0]).mean())
+            if "rev" in res:                  # the reverse view's loss too (the sweep's pruning proxy uses both)
+                rows = builder.tab.rows[block]
+                truth = builder.rev_targets(rows["s"][idx], rows["t"][idx], np.ones(len(idx), np.int64))
+                out[f"{block}_reverse_s1"] = float(((res["rev"] - truth) ** 2).mean())
         return out
 
 

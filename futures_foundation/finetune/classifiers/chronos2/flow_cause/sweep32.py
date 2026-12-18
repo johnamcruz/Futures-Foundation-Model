@@ -6,8 +6,11 @@ Epochs: search trials cap at ``SEARCH_EPOCHS`` (20; pruner warm-up 6) without th
 attribute); the seed-1 re-score of the top 5 and the seed-2 confirmation run at the contract's 40 epochs with it. A
 20-epoch cap favours fast learners (e.g. a higher learning rate); the 40-epoch re-score is the guard.
 
-Objective (maximise): the worst half-month window's forward skill of FLOWD over LIN on the out-of-time block plus the
-forward depth swap skill (real vs donor depth, same model). Hard constraints (else infeasible, value -inf): the
+Objective (maximise) = out-of-time generalization (worst month, worst regime, worst period), both directions: the
+worst calendar month's forward skill over LIN + the worst month's reverse skill over REV_LIN on the out-of-time block
+(months of at least 5 sessions), minus max(0, -worst regime slice skill) per direction. The re-score adds a second
+out-of-time block from another period (fit to 2022-03, test 2022-04..06) and the pick is the best MINIMUM of the two
+blocks. The depth swap is a constraint only. Hard constraints (else infeasible, value -inf): the
 effective rank of z_f >= the contract's collapse threshold; the best epoch not ended by the cap (patience-aware); the
 out-of-time / train pinball ratio over LIN's <= the smoke gate's cap. The reverse swap skill is an attribute.
 """
@@ -73,42 +76,146 @@ def pruner_value(record: dict) -> float:
     return -float(v) if v is not None and math.isfinite(float(v)) else float("-inf")
 
 
-def evaluate(*, worst_window_vs_lin: float, swap_forward: float, swap_reverse: float, rank: float, rank_min: float,
+CONSTRAINT_NAMES = ("rank", "oot_ratio", "skill_vs_lin", "worst_window_upper", "swap_floor", "swap_forward_lower",
+                    "swap_reverse_lower", "swap_reverse", "reverse_vs_rev_price", "underfit", "collapse", "cap")
+
+
+def objective_value(forward: dict, reverse: dict) -> dict:
+    """Sweep objective = out-of-time generalization (worst months, worst regimes, worst period), both directions
+    (owner 2026-12-17): per direction, the mean of the two worst calendar months' skill (forward over LIN, reverse
+    over REV_LIN; months of at least 5 sessions) minus a regime penalty, max(0, -(mean of the two worst regime
+    slices)). The mean of the two worst is a smoother, still conservative statistic than the hard minimum (seed noise
+    is about 0.02); the hard minima are reported. ``forward`` / ``reverse``: ``evaluate3.direction_card`` results."""
+    pen_f, pen_r = max(0.0, -float(forward["worst2_slice"])), max(0.0, -float(reverse["worst2_slice"]))
+    f2, r2 = float(forward["worst2_window"]), float(reverse["worst2_window"])
+    return {"value": f2 + r2 - pen_f - pen_r, "forward_worst2_month": f2, "reverse_worst2_month": r2,
+            "forward_regime_penalty": pen_f, "reverse_regime_penalty": pen_r,
+            "forward_worst_month": float(forward["worst_window"]), "reverse_worst_month": float(reverse["worst_window"]),
+            "forward_worst_slice": float(forward["worst_slice"]), "reverse_worst_slice": float(reverse["worst_slice"]),
+            "forward_mean_month": float(forward["mean_window"]), "reverse_mean_month": float(reverse["mean_window"])}
+
+
+TERMS = ("value", "forward_worst2_month", "reverse_worst2_month", "forward_regime_penalty", "reverse_regime_penalty")
+
+
+def noise_floor(results: list[dict]) -> dict:
+    """The seed SD of the objective and of each term from the base design's runs at different seeds (the sweep's exact
+    scoring); fewer than two finite runs is no floor (fail closed)."""
+    out = {}
+    for k in TERMS:
+        vals = [float(r[k]) for r in results if _finite(r.get(k))]
+        if len(vals) < 2:
+            raise RuntimeError(f"noise floor needs two finite runs of {k!r} (got {len(vals)})")
+        out[k] = float(np.std(vals, ddof=1))
+    return {"seed_sd": out, "n": len(results)}
+
+
+def discrimination(values: list[float], seed_sd: float, k_min: int = 8, ratio: float = 2.0) -> dict:
+    """After ``k_min`` completed (not pruned) trials: can the objective separate configs? The SD of the objective
+    across completed trials must be at least ``ratio`` x the seed SD; else the search STOPS and reports the options
+    (more out-of-time rows, i.e. the block extended to 2022-07..12, or two seeds per trial)."""
+    vals = [float(v) for v in values if _finite(v)]
+    if len(vals) < k_min:
+        return {"checked": False, "n": len(vals)}
+    spread = float(np.std(vals, ddof=1))
+    ok = bool(_finite(seed_sd) and spread >= ratio * float(seed_sd))
+    return {"checked": True, "n": len(vals), "spread": spread, "seed_sd": float(seed_sd), "ratio": ratio,
+            "separates": ok, "action": "continue" if ok else
+            "STOP: the objective cannot separate configs from seed noise; options: extend the out-of-time block to "
+            "2022-07..12 (more rows) or two seeds per trial"}
+
+
+def pruner_value_both(record: dict, first: dict | None) -> float:
+    """Reported each epoch (higher is better), aligned with the two-direction objective: minus (validation forward
+    pinball / its epoch-0 value + validation reverse loss / its epoch-0 value) at span 1."""
+    c, f = record.get("curves") or {}, (first or {}).get("curves") or {}
+    keys = ("validation_pinball_s1", "validation_reverse_s1")
+    if not all(_finite(c.get(k)) and _finite(f.get(k)) and f.get(k) > 0 for k in keys):
+        return float("-inf")
+    return -float(sum(c[k] / f[k] for k in keys))
+
+
+def evaluate(*, forward: dict, reverse: dict, swap_forward: float, swap_reverse: float, rank: float, rank_min: float,
              best_at_cap, oot_ratio_over_lin: float, max_ratio: float, enforce_cap: bool = True,
              gate: dict | None = None, collapse_ok=True) -> dict:
-    """The trial's objective and constraints (fail closed: a missing or non-finite value is infeasible). Search trials
-    (``enforce_cap`` False: a 20-epoch cap, owner 2026-12-17) record ``hit_cap`` instead of failing on it; the seed-1
-    re-score and the confirmation run at 40 epochs and enforce it. ``gate`` carries the smoke gate's own items (review
-    round 4: a pick must be able to pass the pre-fold gate and the fold's reverse items): ``skill_vs_lin`` (point >= 0),
-    ``worst_window_upper_vs_lin`` (>= 0), ``swap_forward_lower`` (> 0) and ``swap_floor`` (forward point >= it),
-    ``swap_reverse_lower`` (> 0, and the reverse point > 0), ``underfit`` (exactly False) and ``reverse_vs_rev_price``
-    (point > 0). A missing gate item is infeasible."""
+    """The run's objective (``objective_value``: out-of-time generalization, worst month, worst regime, both
+    directions; always finite when the metrics are, so constrained TPE can learn toward the feasible region) and its
+    constraints as continuous margins for Optuna (each <= 0 when satisfied). The depth swap is a constraint only (a
+    model fragile to wrong depth would raise it without predicting better). ``value`` is None only when a metric is
+    missing or non-finite (the caller FAILs the trial). ``feasible`` is the HARD verdict that ``top_feasible``, the
+    re-score, ``pick`` and the confirmation use. Search trials (``enforce_cap`` False, the 20-epoch cap) record
+    ``hit_cap``; the 40-epoch runs enforce it. ``gate`` carries the smoke gate's own items (``GATE_KEYS``)."""
     reasons = []
     if not (_finite(rank_min) and _finite(max_ratio) and max_ratio >= 1.0):
         reasons.append("contract constants (rank_min, max_ratio) malformed")
-    vals = (worst_window_vs_lin, swap_forward, rank, oot_ratio_over_lin)
-    if not all(isinstance(v, (int, float, np.floating)) and not isinstance(v, bool) and math.isfinite(float(v))
-               for v in vals):
-        reasons.append("missing or non-finite value")
-    elif not reasons:
-        if oot_ratio_over_lin <= 0:
-            reasons.append("non-positive out-of-time/train ratio (corrupted input)")
-        if collapse_ok is not True:
-            reasons.append(f"z collapsed (std rule ok={collapse_ok!r})")
-        if rank < rank_min:
-            reasons.append(f"rank {rank:.1f} < {rank_min:g}")
-        if enforce_cap and best_at_cap is not False:
-            reasons.append(f"the cap ended the run (best_at_cap {best_at_cap!r})")
-        if oot_ratio_over_lin > max_ratio:
-            reasons.append(f"out-of-time/train over LIN {oot_ratio_over_lin:.4f} > {max_ratio:g}")
-    if not reasons:
-        reasons += gate_reasons(gate, swap_forward, swap_reverse)
-    feasible = not reasons
-    value = float(worst_window_vs_lin) + float(swap_forward) if feasible else float("-inf")
-    return {"value": value, "feasible": feasible, "infeasible_reasons": reasons,
-            "worst_window_vs_lin": worst_window_vs_lin, "swap_forward": swap_forward, "swap_reverse": swap_reverse,
-            "rank": rank, "best_at_cap": best_at_cap, "hit_cap": best_at_cap is not False,
-            "cap_enforced": bool(enforce_cap), "oot_ratio_over_lin": oot_ratio_over_lin}
+    g = gate if isinstance(gate, dict) else {}
+    try:
+        cards = [forward[k] for k in ("worst_window", "worst_slice", "mean_window")]
+        cards += [reverse[k] for k in ("worst_window", "worst_slice", "mean_window")]
+    except (KeyError, TypeError):
+        cards = [None]
+    nums = tuple(cards) + (swap_forward, swap_reverse, rank, oot_ratio_over_lin) + tuple(
+        g.get(k) for k in GATE_KEYS if k != "underfit")
+    if set(GATE_KEYS) - set(g):
+        reasons.append("gate items missing")
+    if not all(_finite(v) for v in nums):
+        reasons.append("a metric is missing or non-finite")
+    if not reasons and g["swap_floor"] <= 0:
+        reasons.append("swap floor must be positive (contract constant malformed)")
+    if not reasons and oot_ratio_over_lin <= 0:
+        reasons.append("non-positive out-of-time/train ratio (corrupted input)")
+    if reasons:
+        return {"value": None, "feasible": False, "infeasible_reasons": reasons,
+                "constraints": [1.0] * len(CONSTRAINT_NAMES), "hit_cap": best_at_cap is not False}
+    strict = lambda x: float(-x) if x != 0 else 1e-9        # "> 0" items: a margin of exactly 0 is a failure
+    margins = {
+        "rank": float(rank_min - rank),
+        "oot_ratio": float(oot_ratio_over_lin - max_ratio),
+        "skill_vs_lin": float(-g["skill_vs_lin"]),
+        "worst_window_upper": float(-g["worst_window_upper_vs_lin"]),
+        "swap_floor": float(g["swap_floor"] - swap_forward),
+        "swap_forward_lower": strict(g["swap_forward_lower"]),
+        "swap_reverse_lower": strict(g["swap_reverse_lower"]),
+        "swap_reverse": strict(swap_reverse),
+        "reverse_vs_rev_price": strict(g["reverse_vs_rev_price"]),
+        "underfit": 0.0 if g["underfit"] is False else 1.0,
+        "collapse": 0.0 if collapse_ok is True else 1.0,
+        "cap": (0.0 if best_at_cap is False else 1.0) if enforce_cap else 0.0,
+    }
+    for name, m in margins.items():
+        if m > 0:
+            reasons.append(f"{name} margin {m:+.4f}")
+    obj = objective_value(forward, reverse)
+    return {**obj, "feasible": not reasons, "infeasible_reasons": reasons,
+            "constraints": [margins[n] for n in CONSTRAINT_NAMES], "constraint_names": list(CONSTRAINT_NAMES),
+            "swap_forward": swap_forward, "swap_reverse": swap_reverse, "rank": rank, "best_at_cap": best_at_cap,
+            "hit_cap": best_at_cap is not False, "cap_enforced": bool(enforce_cap),
+            "oot_ratio_over_lin": oot_ratio_over_lin}
+
+
+def gap_trend(history: list) -> float | None:
+    """Slope per epoch of (validation - train) forward pinball over the run's learning curves (reported: a rising
+    gap is the overfit signal); None without at least 3 epochs of curves."""
+    pts = [(h["epoch"], h["curves"]["validation_pinball_s1"] - h["curves"]["train_pinball_s1"])
+           for h in history if (h.get("curves") or {}).get("validation_pinball_s1") is not None]
+    if len(pts) < 3:
+        return None
+    x, y = np.asarray(pts, float).T
+    return float(np.polyfit(x, y, 1)[0])
+
+
+def constraints_func(frozen_trial) -> list:
+    """Optuna constrained TPE: the trial's margins (each <= 0 satisfied) from its user attrs; a trial without them
+    (pruned before evaluation, or failed) counts as violating every constraint."""
+    con = (frozen_trial.user_attrs or {}).get("constraints")
+    if not isinstance(con, list) or len(con) != len(CONSTRAINT_NAMES) or not all(_finite(c) for c in con):
+        return [1.0] * len(CONSTRAINT_NAMES)
+    return [float(c) for c in con]
+
+
+def seed_value(res: dict) -> float:
+    """A re-score or confirmation run's value for ``pick``: its finite value only when HARD-feasible, else -inf."""
+    return float(res["value"]) if res.get("feasible") is True and _finite(res.get("value")) else float("-inf")
 
 
 GATE_KEYS = ("skill_vs_lin", "worst_window_upper_vs_lin", "swap_forward_lower", "swap_floor", "swap_reverse_lower",
@@ -119,33 +226,6 @@ def _finite(v) -> bool:
     return isinstance(v, (int, float, np.floating)) and not isinstance(v, bool) and math.isfinite(float(v))
 
 
-def gate_reasons(gate: dict | None, swap_forward, swap_reverse) -> list:
-    """The smoke gate's items as sweep constraints (fail closed)."""
-    if not isinstance(gate, dict) or set(GATE_KEYS) - set(gate):
-        return ["gate items missing"]
-    g = gate
-    nums = ("skill_vs_lin", "worst_window_upper_vs_lin", "swap_forward_lower", "swap_floor", "swap_reverse_lower",
-            "reverse_vs_rev_price")
-    if not all(_finite(g[k]) for k in nums) or not _finite(swap_reverse):
-        return ["a gate item is missing or non-finite"]
-    if g["swap_floor"] <= 0:
-        return ["swap floor must be positive (contract constant malformed)"]
-    out = []
-    if g["skill_vs_lin"] < 0:
-        out.append(f"skill over LIN {g['skill_vs_lin']:.4f} < 0")
-    if g["worst_window_upper_vs_lin"] < 0:
-        out.append("an out-of-time window loses to LIN (90% upper bound < 0)")
-    if not (g["swap_forward_lower"] > 0 and swap_forward >= g["swap_floor"]):
-        out.append("forward depth swap below its floor or lower bound <= 0")
-    if not (g["swap_reverse_lower"] > 0 and swap_reverse > 0):
-        out.append("reverse depth swap lower bound <= 0")
-    if g["underfit"] is not False:
-        out.append("underfit (train pinball above LIN's)")
-    if g["reverse_vs_rev_price"] <= 0:
-        out.append("reverse head not above REV_PRICE")
-    return out
-
-
 def top_feasible(trials: list[dict], k: int) -> list[dict]:
     """The k best COMPLETE feasible trials (``{"number", "value", "params", "attrs"}``), best first."""
     ok = [t for t in trials if t.get("state") == "COMPLETE" and t.get("value") is not None
@@ -154,23 +234,25 @@ def top_feasible(trials: list[dict], k: int) -> list[dict]:
 
 
 def pick(rescored: dict) -> dict:
-    """The final pick from the re-scored top trials: ``{number: [value_seed0, value_seed1]}`` -> the best mean among
-    trials feasible on both seeds (a -inf seed makes the trial infeasible). Ties go to the lower trial number. The
-    returned ``order`` (best first) is the fallback order for the confirmation."""
-    means = {n: float(np.mean(v)) for n, v in rescored.items() if len(v) == 2 and all(math.isfinite(x) for x in v)}
-    if not means:
-        raise RuntimeError("no trial is feasible on both seeds: nothing to freeze (fail closed)")
-    order = [n for n, _ in sorted(means.items(), key=lambda kv: (-kv[1], kv[0]))]
-    return {"number": order[0], "mean": means[order[0]], "means": means, "order": order}
+    """The final pick from the re-scored top trials: ``{number: [value_block_A, value_block_P]}`` (seed 1, 40 epochs,
+    on fold A's out-of-time block and on the second-period block; -inf unless HARD-feasible) -> the best MINIMUM over
+    the two blocks among trials feasible on both (owner: worst period, not the mean). Ties go to the lower trial
+    number. ``order`` (best first) is the confirmation's fallback order."""
+    mins = {n: float(min(v)) for n, v in rescored.items() if len(v) == 2 and all(math.isfinite(x) for x in v)}
+    if not mins:
+        raise RuntimeError("no trial is feasible on both blocks: nothing to freeze (fail closed)")
+    order = [n for n, _ in sorted(mins.items(), key=lambda kv: (-kv[1], kv[0]))]
+    return {"number": order[0], "value": mins[order[0]], "mins": mins, "order": order}
 
 
 def rescore(top: list[dict], run, scores: dict) -> dict:
-    """Seed-1 values of the top trials (resumable: ``scores`` holds the finished ones, keyed by str(number)); ``run``
-    is called as run(trial) -> the seed-1 result dict."""
+    """The top trials re-scored with seed 1 at 40 epochs on both blocks (resumable: ``scores`` holds the finished
+    ones, keyed by str(number)); ``run(trial, block)`` -> the result dict; a run that is not HARD-feasible scores
+    -inf (``seed_value``)."""
     for t in top:
         key = str(t["number"])
         if key not in scores:
-            scores[key] = [t["value"], run(t)["value"]]
+            scores[key] = [seed_value(run(t, "A")), seed_value(run(t, "P"))]
     return scores
 
 
@@ -211,3 +293,36 @@ def iteration_stride(rows: dict, k: int) -> dict:
     off = {d: int(hashlib.sha256(d.encode()).hexdigest(), 16) % k for d in np.unique(days)}
     keep = (np.asarray(rows["j"]) - np.asarray([off[d] for d in days])) % k == 0
     return {key: (v[keep] if isinstance(v, np.ndarray) and len(v) == len(keep) else v) for key, v in rows.items()}
+
+
+def sweep_blocks(contract: dict, design: str) -> dict:
+    """The sweep's out-of-time blocks for ``design`` (primary or fallback, settings_sweep.blocks): each a fold record
+    {id, fit_start, fit_end, test_start, test_end} from splits.fit_start. Fails closed if a block's test ends on or after
+    the first fold its design leaves untouched, or reaches 2024."""
+    from datetime import date
+    from . import contract as fc_contract
+    spec = contract["settings_sweep"]["blocks"][design]
+    untouched = fc_contract.fold_record(contract, spec["first_untouched_fold"])
+    start = contract["splits"]["fit_start"]
+    out = {}
+    for name in ("A", "P"):
+        b = spec[name]
+        for k in ("fit_end", "test_start", "test_end"):
+            date.fromisoformat(b[k])
+        if not (start < b["fit_end"] < b["test_start"] <= b["test_end"] < untouched["test_start"]) \
+                or b["test_end"] >= "2024-01-01":
+            raise ValueError(f"sweep block {design}/{name} {b} must lie before fold {spec['first_untouched_fold']}'s test "
+                             "and before 2024 (fail closed)")
+        out[name] = {"id": f"sweep{design[0]}{name}", "fit_start": start, **b}
+    return out
+
+
+def fallback_trigger(completed_values: list, n_feasible: int, n_finished: int, seed_sd: float | None) -> dict:
+    """The pre-registered fallback trigger: the discrimination check fails after 8 completed trials, or fewer than 3
+    feasible trials after 12 finished ones."""
+    d = discrimination(completed_values, seed_sd if seed_sd is not None else float("nan"))
+    if d["checked"] and not d["separates"]:
+        return {"trigger": True, "why": "discrimination", **d}
+    if n_finished >= 12 and n_feasible < 3:
+        return {"trigger": True, "why": f"{n_feasible} feasible trials after {n_finished}", **d}
+    return {"trigger": False, **d}
