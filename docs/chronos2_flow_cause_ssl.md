@@ -1084,6 +1084,60 @@ Compare its rank and hand-off match rates with `configs/flow_cause/depth_check_r
 0.999 at every depth for a sound book).
 
 
+## Stage C v3 (built 2026-12-18; runs after stage A v3.2)
+
+Contract `configs/flow_cause/chronos2_flow_cause_stage_c_v3.json`; code `flow_cause/temporal3.py` (rows, targets,
+inputs, pressure states, pre-check statistic), `temporal_model3.py` (model family), `evaluate_c3.py` (metrics and
+decision), `fail_fast_c3.py`, `stage_c3.py` (hooks), `report_temporal3.py` (layer 2). Stage C v2 is unchanged.
+
+- **Question**: does the order flow and the book over the last hour (pressure buildup) carry the size and the
+  along/against-pressure response of the next 1-30 minutes' move beyond what price alone carries?
+- **Rows and inputs**: a decision minute close t, 10:30..15:30 ET. History = the 60 one-minute flow + depth tokens
+  t-60..t-1 from stage A v3.2's fold builder (its normalizer, depth scales and token layout), all context, no
+  hidden minute, nothing from minute t on (pinned by a perturbation test). Every arm gets the same price side:
+  Zw(t), log sigma, minute of the day, the 60-minute realised range and path length, the history's price offsets.
+  The pressure side = sign of the 60-minute summed delta; every arm gets the sign (the frame of d_h).
+- **Targets** (self-supervised): d_h = side x (close[t+h-1] - close[t-1]) / sigma_t and m_h = |...| at
+  h = 1, 5, 15, 30; 13 pinball quantiles each. Primary loss per row: pinball(d_15) + pinball(m_15).
+- **Model**: g(Zw(t), price, side) + tanh(alpha) f(..., z_f), z_f = stage A's FlowEncoder3 over the history,
+  warm-started from stage A's encoder of the same fold, arm and seed (Mask adapter frozen); the v3.2 training
+  standard (warmup then reduce-on-plateau, EMA weights, min epochs 20, patience 8, max 60, the cut-short rule).
+- **Arms**: FLOWD-history (candidate), PRICE-history (no flow), LIN-history (linear flow physics), FLOW-history,
+  DEPTH_SHUF-history, SHUF-history; the depth swap = FLOWD-history fed the donor's depth.
+- **Pass rule** (gating folds A then B): superior to PRICE-history (lower bound > 0, every seed positive); the long-
+  and short-pressure rows each with point skill > 0 over PRICE-history; non-inferior to LIN-history (lower bound >
+  -0.005); the depth swap (lower bound > 0, every seed positive, point >= 0.005); no month lost to LIN-history;
+  LIN converged, no collapse, N5. Smoke gate on fold A's fit-internal tail (seed 0): STOP if z_f collapsed, the swap
+  point <= 0 or the skill over PRICE-history <= 0.
+- **Parent**: before the run id pins this contract (REFUSED, exit 4, otherwise): `parent_stage_a.contract_sha256`
+  names the confirmed stage A v3.2 contract (a placeholder now); the keys stage C restates (splits, the smoke split,
+  the training standard incl. seeds and learning rate, the VICReg weights) equal the parent's; the pre-check ran on
+  that parent. Stage A must have passed its development folds in the same run id. The LoRA and every model option
+  come from the parent. A reported fold 0 whose parent encoders are missing is recorded NOT_RUN (the runner's
+  reported-fold loop records any refusal of a non-gating fold as NOT_RUN, for stage A v3.2 too).
+- **Pre-check `stage_c_needed`** (pre-registered): a ridge of m_h on the price side with vs without stage A's frozen
+  foldA_inner FLOWD embedding, fitted on foldA_inner's fit rows and scored on fold A's fit-internal tail.
+  `stage_a_carries_forward` = lower bound > 0 at h15 and at least one other horizon. False: run Stage C. True: skip
+  it by default, recorded with the numbers; it runs only if the owner sets `pre_check.owner_override` (enforced: the
+  stage refuses otherwise). Disclosed: those rows are the ones the v3.2 settings were chosen on (biased toward skip).
+- **Layer 2 and the trading read-out** (report only): buildup -> displacement curves by quintile of the aggression
+  trend; realised m_h by pressure state (buildup: rising aggression with the defending book consumed; exhaustion:
+  falling aggression with rising passive refills; neutral); calibration of the forward |move| quantiles by state and
+  horizon; long and short pressure separately.
+
+```bash
+cd <REPO_DIR>
+export HF_HOME=<HF_HOME> HF_HUB_OFFLINE=1
+COMMON=(--work-dir <WORK_DIR> --data-dir <EXTENDED_DATA_DIR> --l1-parquet <ORDERBOOK_PARQUET_DIR> --reuse-cache-dir <EXTENDED_CACHE_ROOT>)
+# the pre-check (after stage A's smoke trained fold_Ainner in run <RUN_ID>; it takes the run id's lock, so run it
+# between or after stage runs, never while stage A is live in that run id)
+.venv/bin/python -I scripts/chronos/chronos2_flow_cause_stage_c_needed.py --run-id <RUN_ID> "${COMMON[@]}"
+# then record parent_stage_a.contract_sha256 (and copy the parent's confirmed settings into the mirrored keys);
+# after stage A v3.2 passed in <RUN_ID>: smoke, then the folds
+.venv/bin/python -I scripts/chronos/chronos2_ssl_flow_cause.py run --stage C --contract-version v3_2 --stage-c-version v3 --smoke-only --run-id <RUN_ID> "${COMMON[@]}"
+nohup .venv/bin/python -I scripts/chronos/chronos2_ssl_flow_cause.py run --stage C --contract-version v3_2 --stage-c-version v3 --run-id <RUN_ID> "${COMMON[@]}" > "<WORK_DIR>/<RUN_ID>_C.out" 2>&1 &
+```
+
 ## Order-book reconstruction (v3)
 
 Code: `flow_cause/depth_book.py` (book), `flow_cause/depth_features.py` (per-minute arrays and cache),

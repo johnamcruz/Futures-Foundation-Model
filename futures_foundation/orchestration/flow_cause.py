@@ -386,6 +386,8 @@ class Runner:
     # ---------------------------------------------------------------- training
     def backbone_factory(self, contract: dict):
         from futures_foundation.finetune.classifiers.chronos2.flow_cause.model import load_flow_backbone
+        if "parent_stage_a" in contract:               # stage C v3: the LoRA (and every model option) is stage A's
+            contract = self.contract("A")
         parent = contract["parent"]
         options = contract.get("model", {}).get("options") or {}
         lora = None
@@ -575,6 +577,9 @@ class Runner:
         stage_dir = self.run_dir / f"stage_{stage}"
         stage_dir.mkdir(parents=True, exist_ok=True)
         try:
+            before = getattr(hooks, "before_contract", None)
+            if before is not None:     # stage C v3: refuse (parent, pre-check) BEFORE this run id pins the contract sha
+                before(self, fc_contract.load_contract(self.paths.contracts_dir / self.contract_file(stage)))
             contract = self.contract(stage)
             fc_contract.require_frozen(contract)       # stage B: design pending -> refused
         except (RuntimeError, OSError, ValueError) as error:
@@ -623,7 +628,11 @@ class Runner:
                                    [f"fold {fold_id}: {r}" for r in folds[fold_id]["reasons"]],
                                    extra={"folds": folds} | self.compute_account(contract, hooks, every))
             for fold_id in reported:            # v3.2 diagnostics after every gating fold passed: never gate
-                folds[fold_id] = dict(self.run_fold(contract, stage_dir, fold_id, budget, hooks), gating=False)
+                try:
+                    folds[fold_id] = dict(self.run_fold(contract, stage_dir, fold_id, budget, hooks), gating=False)
+                except Refused as refused:      # e.g. stage C: a parent encoder of the reported fold is missing
+                    folds[fold_id] = {"outcome": "NOT_RUN", "reasons": [str(refused)], "gating": False}
+                    self.log(f"stage {stage} reported fold {fold_id}: not run ({refused})")
             self.retention_after(contract)
             notes = [f"fold {k} {folds[k]['outcome']}" for k in reported]
             passed = "folds 0-2 passed" if not reported and tuple(gating) == ("0", "1", "2") else (
@@ -796,6 +805,8 @@ class Runner:
 
     def _safe_export(self, contract, stage_dir, fold_id, builder, norm, info, hooks, decision) -> None:
         """Checkpoint export never changes a decision; a failure is recorded and retried on resume."""
+        if getattr(hooks, "exports", True) is False:     # stage C v3: its encoder is stage A's (no export)
+            return
         try:
             self.export_fold_checkpoints(contract, stage_dir, fold_id, builder, norm, info, hooks, decision)
         except Exception:  # noqa: BLE001

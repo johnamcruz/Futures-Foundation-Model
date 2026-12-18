@@ -10,7 +10,8 @@ TRAINING_AND_SELECTION = ("train", "model", "dataset", "features", "normalize", 
                           "decision", "evaluate", "checks", "folds", "store", "touch", "price_cache",
                           "temporal", "temporal_model", "contract", "contrastive",
                           "dataset3", "model3", "train3", "evaluate3", "decision3", "fail_fast3",
-                          "depth_features", "depth_book", "ofi")
+                          "depth_features", "depth_book", "ofi",
+                          "temporal3", "temporal_model3", "evaluate_c3", "fail_fast_c3")
 FORBIDDEN = ("report", "futures_foundation.labels", "futures_foundation.regime", "futures_foundation.trend",
              "futures_foundation.market_context", "futures_foundation.market_context_training",
              "futures_foundation.candle_psychology", "futures_foundation.pivots",

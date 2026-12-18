@@ -431,9 +431,10 @@ class Builder3:
         tok = np.concatenate(parts + [hidden[..., None].astype(np.float32), auction], 2).astype(np.float32)
         ladders = c.ladder[flat_s, flat_m].astype(np.float64).reshape(b, WINDOW, 3, LADDER_BINS)
         ladders[hidden] = 0.0             # hidden minutes: no per-minute ladder (order-free aggregate only)
-        agg = self.d["agg_ladder_sp"][src, t - DECISIONS[0], span_index(spans)].astype(np.float64)
-        if not AGG_LADDER_INPUT:     # pre-registered gate (GATE_RESULT): at span 1 it is the hidden minute's ladder
-            agg = np.zeros_like(agg)
+        if AGG_LADDER_INPUT:
+            agg = self.d["agg_ladder_sp"][src, t - DECISIONS[0], span_index(spans)].astype(np.float64)
+        else:                        # pre-registered gate (GATE_RESULT): at span 1 it is the hidden minute's ladder
+            agg = np.zeros((b, 3, LADDER_BINS))      # (no span lookup: stage C v3 windows have no hidden minute)
         lad = (np.log1p(np.concatenate([ladders, agg[:, None]], 1)) / self.ladder_scale).astype(np.float32)
         types = np.full((b, WINDOW + 1), TYPE_CONTEXT, np.int64)
         types[:, :WINDOW][hidden] = TYPE_HIDDEN

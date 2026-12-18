@@ -1,0 +1,254 @@
+{
+  "schema": "ffm_chronos2_flow_cause_contract_v1",
+  "name": "chronos2_flow_cause_stage_c_v3",
+  "stage": "C",
+  "status": "frozen",
+  "design": "Stage C v3: Stage A v3.2's flow + depth encoder over the 60 one-minute history tokens before a decision minute close -> quantiles of the later move along/against the built-up pressure and of its size, at 1/5/15/30 minutes. Built 2026-12-18; runs only after stage A v3.2 passed its development folds in the same run id and only once parent_stage_a.contract_sha256 names the confirmed parent",
+  "hypothesis": "the order flow and the book over the last hour (pressure buildup) carry information about the size and the along/against-pressure direction of the next 1-30 minutes' move beyond what price alone carries (buildup -> displacement)",
+  "self_supervised": "targets are the series' own later closes; no labels, no direction call (d_h is measured in the frame of the built-up pressure, m_h is the size); reports say 'along / against the built-up pressure' and show m_h beside d_h",
+  "universe": {
+    "ticker": "NQ",
+    "timeframe": "1min",
+    "session": "RTH decisions 09:35-16:00 ET",
+    "data_start": "2020-12-01",
+    "data_end": "2025-11-30"
+  },
+  "observation": {
+    "decision": "t = a minute close, 10:30..15:30 ET (grid boundaries 150..450 on the 08:00 grid; 60 RTH history minutes; t+29 inside RTH)",
+    "history": "the 60 one-minute tokens t-60..t-1 built by stage A v3.2's fold builder (same normalizer, depth scales, token layout and depth module inputs), every minute of type context; no hidden minute; no flow, depth or ladder from minute t on (leak rule, pinned by test_no_input_reads_minute_t_or_later); the aggregate slot stays zero as in stage A (AGG_LADDER_INPUT false). 60 rather than stage A's 64 tokens (owner brief); the encoder reads any length",
+    "price_side_every_arm": "the whitened Mask embedding Zw(t) (bars through t-1); log sigma_t in ticks; minute of the day; the 60-minute realised range and path length (sigma units); the 60 history minutes' vwap/high/low offsets from the vwap of minute t-1 (sigma units). Every arm, LIN-history and PRICE-history included, gets these, so FLOW cannot win on 'volume predicts volatility'",
+    "pressure_side": "side(t) = sign of the 60-minute summed delta (bv - sv); every arm gets the sign (it defines the frame of d_h); rows with a zero summed delta are excluded",
+    "targets_after_t_only": "move_h = (close[t+h-1] - close[t-1]) / sigma_t, h in 1, 5, 15, 30, same session; d_h = side x move_h, m_h = |move_h|",
+    "validity": "stage A's 64-minute flow and depth validity at t (a superset of the 60 history minutes), the embedding at t, sigma_t > 0, finite closes at t-1 and t+h-1, not an L2-gap day; the same for the donor (paired rows)"
+  },
+  "data": {
+    "price_csv": "NQ_1min.csv (back-adjusted, manifest output_sha256 checked)",
+    "flow_store": "data/derived/NQ, flow format 5, tick 0.25",
+    "l1_parquet": "nq_l2_parquet/l1, store row group and session ranges, l1Kept parity",
+    "load_end_exclusive": "2025-12-01",
+    "masks": [
+      "store vs CSV contract mismatch (both roll tables)",
+      "L1 gap days",
+      "days without a store day file (quarantine)",
+      "L1 kept-count parity failure",
+      "RTH clock check: < 0.9 of minutes with matching range or volume ratio outside [0.9, 1.1]",
+      "any window with an absent, incomplete (sideless > 0), L1-less or touch-less minute",
+      "v3 rows only: L2-gap sessions and windows with any depth-invalid minute (session masks unchanged, so the v2 feature and price caches are reused)"
+    ],
+    "depth": "per-minute depth cache (depth_features.DEPTH_VERSION chronos2_flow_cause_depth_v1) of the candidate days, identity = store manifest, depth/book/features/store code, days; reused read-only from --reuse-cache-dir when the identity matches",
+    "ofi": "ofi.py: per minute on the 08:00-16:00 ET grid, from the store day file's L1 row group (the stream the depth replay reads; quotes forward-filled as best bid/ask price and size, trades dropped), Cont, Kukanov & Stoikov (2014) e_n summed over events with t_m <= ts < t_m + 60 s, and AD = time-weighted mean of (qb + qa)/2 sampled each second at t_m + k + 0.5 s; cache keyed by its own identity (version, store manifest, ofi/depth_book/store/features code, days); rows need AD > 0 over the span minutes. Baselines and targets only, never model inputs",
+    "ofi_cache": "per day, keyed by its own identity (ofi.py version, store manifest, ofi/depth_book/store/features code, days); built once per universe with --workers processes and reused read-only by identity (--reuse-cache-dir); under v3.2's 2020-12-01 start the extended corpus's cache root holds the 1,240-session caches"
+  },
+  "parent": {
+    "tree_sha256": "de8dc18eedbb975c06847938365befa5fe0d527ec9d5ff8a96628c5ce3fe9547",
+    "adapter_sha256": "a5d31166f7cd36b3eb7f7d1242dd07d65c3eddda94d8c478e77a2e11307c1104",
+    "base_model": "autogluon/chronos-2-small",
+    "base_revision": "ddec01313e50b6bc58ebaa92ede81bc24a3d9f9a",
+    "retention_reference": "configs/flow_cause/retention_reference.json"
+  },
+  "parent_stage_a": {
+    "contract_name": "chronos2_flow_cause_stage_a_v3_2",
+    "contract_sha256": "PENDING_STAGE_A_CONFIRM",
+    "rule": "stage_c3.check_parent: the run refuses until this is the 64-hex sha of the stage A v3.2 contract the run's stage A used (recorded after the settings sweep's pick is frozen into it); model options (lora_rank, dropout, depth_width, alpha_init, linear delta, depth levers) are read from that parent contract through its fold builder, never restated here; before the run pins this contract's sha (StageC3Hooks.before_contract, REFUSED on failure): the parent sha, then the keys stage C restates from the parent must equal it (splits, the smoke split, the training standard incl. seeds and learning rate, the VICReg weights; stage_c3.MIRRORED), then the pre-check",
+    "warm_start": "fold X's FLOWD-history / FLOW-history seed k from stage A fold X's FLOWD / FLOW seed k flow_encoder.pt (k = 0, 1, 2); DEPTH_SHUF-history and SHUF-history from stage A's DEPTH_SHUF / SHUF seed 0; the smoke's inner fold Ainner from stage A's fold_Ainner encoders (FLOWD, DEPTH_SHUF seed 0); the Mask adapter stays merged and frozen; refused if an encoder is missing"
+  },
+  "features": {
+    "ladder_bins": 67,
+    "ladder": "1-tick bins to +-16, 2-tick to +-32, 4-tick to +-64, 2 overflow; channels buy at p, sell at p, sell at p-1 aligned at p",
+    "size_buckets": 6,
+    "size_bucket_fit": "per-fold volume quantiles of print size over 14 fine bins",
+    "channels": "log1p, winsorized at train 0.1/99.9 percentiles, standardized on train",
+    "n_slot": "per-fold train median volume per ET minute slot",
+    "whiten_dim": 128,
+    "whitening_anchor": "PCA whitening fitted on training rows' Zw(t-1) anchors (span 1, the headline)"
+  },
+  "objective": {
+    "quantiles": [
+      0.01,
+      0.05,
+      0.1,
+      0.2,
+      0.3,
+      0.4,
+      0.5,
+      0.6,
+      0.7,
+      0.8,
+      0.9,
+      0.95,
+      0.99
+    ],
+    "loss": "mean pinball (13 quantiles) over the 8 targets d_1, d_5, d_15, d_30, m_1, m_5, m_15, m_30 + VICReg on z_f",
+    "weights": {
+      "pinball": 1.0,
+      "vicreg_var": 0.3,
+      "vicreg_cov": 0.03,
+      "vicreg_std_target": 1.0
+    },
+    "weights_note": "VICReg weights copied from the parent; replaced by the sweep's confirmed values with the parent sha",
+    "primary_loss": "per test row: pinball(d_15) + pinball(m_15)"
+  },
+  "model": {
+    "head": "y = g(Zw(t), price side, side) + tanh(alpha) f(Zw(t), price side, side, z_f) -> 13 quantiles x 8 targets (monotone); z_f = stage A's FlowEncoder3 over the 60 history tokens (+ the depth module for FLOWD/DEPTH_SHUF/SHUF-history)",
+    "options": "from the parent stage A contract (parent_stage_a)"
+  },
+  "training": {
+    "seeds": [
+      0,
+      1,
+      2
+    ],
+    "batch_size": 128,
+    "learning_rate": 0.0003,
+    "weight_decay": 0.01,
+    "max_epochs": 60,
+    "patience": 8,
+    "lr_schedule": {
+      "kind": "warmup_plateau",
+      "warmup_epochs": 1,
+      "factor": 0.5,
+      "plateau_patience": 3,
+      "min_fraction": 0.05
+    },
+    "ema_tau_epochs": 2.5,
+    "min_epochs": 20,
+    "truncation_rule": {
+      "tail_fraction": 0.2,
+      "min_relative_improvement": 0.01,
+      "reason": "lead 2026-12-18: a run reaching max_epochs (60) while still improving is cut short; with reduce-on-plateau and early stopping that should be rare and is flagged and reported. best_at_cap = the run used every epoch AND its running-best validation loss (EMA weights) fell by more than 1% relative over the last 20% of the epochs (from the best over the first ceil(0.8 x max_epochs) epochs to the end); otherwise not cut short. (A best epoch near the end is not by itself truncation; truncation = still descending at the end.) Contracts without an lr_schedule keep the patience-window rule. The other underfit test is unchanged (FLOWD's pinball on its own training rows must beat LIN's)"
+    },
+    "val_fraction": 0.1,
+    "val_rows": 6000,
+    "readout_rows": 8000,
+    "budget_hours_per_run": 12.0,
+    "steps_per_epoch_bounds": [
+      50,
+      3000
+    ],
+    "epoch_rows_fraction": 0.2,
+    "source": "copied from the parent stage A v3.2 contract (the v3.2 training standard: warmup then reduce-on-plateau, EMA weights, min_epochs, patience, the cut-short rule); learning_rate is the parent's base and is replaced by the sweep's confirmed value when the parent sha is recorded",
+    "fail_fast": {
+      "secondary_seeds": [
+        0
+      ],
+      "order": "LIN-history; per seed k: FLOWD-history k, PRICE-history k, FLOW-history k; DEPTH_SHUF-history and SHUF-history after seed 0 only (stage A's DEPTH_SHUF and SHUF encoders exist on seed 0 only)",
+      "stops": [
+        "after PRICE-history seed k: FLOWD-history seed k over PRICE-history seed k has point <= 0 (superiority needs every seed positive)",
+        "after FLOWD-history seed k: its depth swap skill has point <= 0, or its z_f collapsed"
+      ]
+    },
+    "selection": "best EMA validation loss (mean pinball over the 8 targets; VICReg is a training term only) on the fit-internal validation tail; native readout (ridge m_15 <- frozen [Zw(t), price side, side, z_f]) must improve over the warm-started encoder (N5, fail closed)"
+  },
+  "splits": {
+    "purge_trading_days": 5,
+    "folds": [
+      {
+        "id": "0",
+        "fit_start": "2020-12-01",
+        "fit_end": "2021-12-31",
+        "test_start": "2022-01-01",
+        "test_end": "2022-12-31",
+        "role": "dev_reported"
+      },
+      {
+        "id": "A",
+        "fit_start": "2020-12-01",
+        "fit_end": "2022-12-31",
+        "test_start": "2023-01-01",
+        "test_end": "2023-12-31",
+        "role": "dev_gating"
+      },
+      {
+        "id": "B",
+        "fit_start": "2020-12-01",
+        "fit_end": "2023-12-31",
+        "test_start": "2024-01-01",
+        "test_end": "2024-12-31",
+        "role": "dev_gating"
+      },
+      {
+        "id": "C",
+        "fit_start": "2020-12-01",
+        "fit_end": "2024-12-31",
+        "test_start": "2025-01-01",
+        "test_end": "2025-11-30",
+        "role": "confirm_once",
+        "report_split": "2025-07-14"
+      },
+      {
+        "id": "final",
+        "fit_start": "2020-12-01",
+        "fit_end": "2025-11-30",
+        "role": "final_no_evaluation"
+      }
+    ],
+    "eval_stride_minutes": 1,
+    "train_stride_minutes": 1,
+    "disclosures": [
+      "parent trained on bars to 2025-07-14 and early-stopped on windows after it",
+      "every L1 year has been read before; fold 3 is a one-shot confirmation, not a sealed holdout"
+    ],
+    "eval_rows": "validation and test rows at stride 1 (every decision; no subsampling). If compute ever needs it, the rule is every k-th decision from 09:35 with k here",
+    "fit_start": "2020-12-01",
+    "fit_start_note": "v3.2: the first fit day of every fold (overrides each fold record's fit_start; contract.fold_record, ISO date, not before universe.data_start). The frozen v3.2 runs start at 2020-12-01 on the extended corpus (bars built from prints for 2020-12-01..2021-04-30, validated against the CSV; branch research/orderflow-data-ext): fold A fits 25 months, B 37, fold 0 13. Every gating fold must fit at least min_gating_fit_calendar_days (stage_a3.fold_plan_v32). The data paths are CLI arguments and every cache is keyed by its own identity (days, store manifest, code), so a new start means new caches and a new run id",
+    "walk_forward": "expanding fit windows from splits.fit_start (2020-12-01). Gating folds fit at least about two years: A (fit to 2022-12-31, tests 2023) and B (fit to 2023-12-31, tests 2024); PASS needs A then B to pass, then fold C (fit to 2024-12-31, tests 2025-01..11) on its single look after freezing (run separately, like v3's fold 3: deferred for v3.x contracts). Fold 0 (fit 2020-12-01..2021-12-31, tests 2022) is a reported, non-gating 'data-starved' diagnostic run after the gating folds. Then the final all-data run with the frozen design",
+    "min_gating_fit_calendar_days": 700,
+    "min_gating_train_sessions": 400
+  },
+  "arms": {
+    "FLOWD-history": "the candidate: flow + depth history, warm-started from stage A FLOWD (same fold, seed)",
+    "FLOW-history": "flow history without depth (stage A FLOW); reported",
+    "DEPTH_SHUF-history": "FLOWD-history with the donor session's depth (same weekday, same block, same decision minute); reported",
+    "SHUF-history": "flow and depth from the donor session; reported",
+    "PRICE-history": "g alone: Zw(t), the price side and the pressure sign; no flow, no encoder (the superiority control)",
+    "LIN-history": "linear quantile regression per target on Zw(t), the price side and the history's flow: per 10-minute bin log1p bv and sv, 60-minute delta, sign*sqrt|delta|, delta/N_slot, log1p volume and N_slot, sigma ticks, side (the non-inferiority control)",
+    "depth_swap": "FLOWD-history's trained model scored with the donor's depth (the DEPTH_SHUF batch), same rows (gating)"
+  },
+  "evaluation": {
+    "alpha_one_sided": 0.05,
+    "bootstrap_draws": 2000,
+    "bootstrap": "day-block, seeds resampled with days",
+    "collapse": {
+      "effective_rank_min": 16,
+      "std_min": 0.1,
+      "std_frac": 0.9
+    },
+    "power_min": 0.8,
+    "sesoi": {
+      "PRICE-history": 0.01,
+      "LIN-history": 0.005
+    },
+    "sesoi_note": "power is recorded at these sizes on the smoke's inner split; the pass rule's own numbers are decision.fold_pass_numbers",
+    "reported_only": "FLOW-history, SHUF-history, DEPTH_SHUF-history, every horizon of d and m, the sides' bounds, layer 2 and the calibration read-out"
+  },
+  "decision": {
+    "fold_pass": "PASS iff: FLOWD-history over PRICE-history (primary) has one-sided 5% lower bound > 0 and every seed positive (superiority: history beyond price, lead 2026-12-18); the long-pressure and the short-pressure rows each have a point skill over PRICE-history > 0 (not one-sided; lower bounds reported); FLOWD-history over LIN-history has lower bound > -0.005 (non-inferiority, as stage A); the depth swap (own vs donor depth, same model) has lower bound > 0, every seed positive and point >= 0.005; no calendar month whose 90% interval vs LIN-history is wholly below 0; LIN-history converged; no seed's z_f collapsed; every seed's native readout improved (N5). A missing or malformed metric is STOP. Fold 0 (reported) is recorded NOT_RUN when a parent encoder of fold 0 is missing (stage A's fail-fast may not have trained it)",
+    "fold_pass_numbers": {
+      "ni_margin_lin": 0.005,
+      "swap_sesoi": 0.005
+    },
+    "stage": "PASS only if gating folds A then B pass (stage A v3.2's walk-forward, stage_a3.fold_plan_v32); fold 0 is reported; fold C is the single look, run separately",
+    "runs_only_if": "stage A v3.2 passed its development folds in the same run id, and parent_stage_a.contract_sha256 is that contract's sha",
+    "smoke_gate": {
+      "enabled": true,
+      "inner_fold": "A",
+      "inner_test_trading_days": 63,
+      "rule": "pre-registered early stop on fold A's fit-internal out-of-time tail (stage A's foldA_inner), seed 0: STOP before any fold, terminal for the run id, if FLOWD-history's z_f collapsed, its depth swap point <= 0, or its skill over PRICE-history point <= 0 (a seed-0 smoke with no gain over price or no reading of the book is taken as evidence the gating folds would not pass; it does not strictly imply it: different fit window and rows); a missing or non-finite value is a STOP"
+    }
+  },
+  "pre_check": {
+    "name": "stage_c_needed",
+    "question": "does a ridge on stage A's FROZEN FLOWD embedding (fold A, seed 0, over the 60 history tokens) plus the price side predict the later |move| (m_h) better than the price side alone?",
+    "rows": "stage A's foldA_inner split: fit on its fit rows, scored on fold A's fit-internal out-of-time tail (the last 63 trading days of fold A's fit window); no test year is read",
+    "statistic": "skill_h = 1 - MSE(ridge with z_f) / MSE(ridge without), day-block bootstrap one-sided 5% lower bound, per horizon 1, 5, 15, 30",
+    "output": "stage_a_carries_forward: true iff the lower bound is > 0 at h15 AND at least one other horizon (temporal3.stage_a_carries_forward; a missing or non-finite horizon counts as not carried)",
+    "decision": "false -> run Stage C (it is needed: stage A's frozen embedding does not carry the later move beyond price). true -> skip Stage C by default, recorded with the numbers; it runs only if the owner chooses",
+    "script": "scripts/chronos/chronos2_flow_cause_stage_c_needed.py",
+    "preregistered": "2026-12-18, before any stage C or pre-check number exists",
+    "owner_override": false,
+    "enforced": "stage_c3.StageC3Hooks.before_contract (precheck_gate): run --stage C is REFUSED until stage_C/stage_c_needed.json exists for this run's stage A contract; stage_a_carries_forward true refuses unless pre_check.owner_override is true (the owner's choice, recorded in this contract before the run)",
+    "disclosure": "the pre-check's out-of-time rows (fold A's fit-internal tail, 2022-10..12) are the rows the stage A v3.2 settings sweep chose its settings on (block A), which biases it toward 'carries forward' (i.e. toward skipping Stage C); accepted and stated"
+  },
+  "reports_after_decision": "layer 2 (report_temporal3): buildup -> displacement curves (realised d_h, m_h and the predicted median m_h by quintile of the aggression trend, per side); exhaustion (realised m_h by pressure state); the trading read-out: calibration of the forward |move| quantiles by pressure state (buildup = rising aggression with the defending book consumed, exhaustion = falling aggression with rising passive refills, neutral; train-row terciles), per horizon and per side (long and short pressure separately). Report only, computed after the decision from minutes < t (the realised targets only to score)",
+  "supersedes": "chronos2_flow_cause_stage_c_v2 (12 five-minute windows of the v2 encoder; kept for v2 runs)"
+}

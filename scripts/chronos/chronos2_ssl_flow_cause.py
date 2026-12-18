@@ -14,6 +14,8 @@ Contract v3.1 (v3 plus the measured training fixes and the pre-fold smoke gate):
   run --stage A --contract-version v3_1 [--smoke-only] [--reuse-cache-dir DIR ...]
 Contract v3.2 (v3.1 plus the DEPTH_SHUF smoke gate: the smoke also trains DEPTH_SHUF seed 0 on fold_0inner):
   run --stage A --contract-version v3_2 [--smoke-only] [--reuse-cache-dir DIR ...]
+Stage C v3 (flow + depth history -> the later move; after stage A v3.2 passed in the same run id):
+  run --stage C --contract-version v3_2 --stage-c-version v3 [--smoke-only] [--reuse-cache-dir DIR ...]
 
 Exit codes: 0 PASS, 2 FAIL/STOP, 3 INCONCLUSIVE, 4 refused, 1 error.
 """
@@ -55,6 +57,9 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--contract-version", choices=("v2", "v3", "v3_1", "v3_2"), default="v2",
                    help="stage A contract version (v3: depth, 1 minute, both directions; v3_1: v3 with the measured "
                         "training fixes and the smoke gate; v3_2: v3.1 plus the DEPTH_SHUF smoke gate; run --stage A only)")
+    p.add_argument("--stage-c-version", choices=("v2", "v3"), default="v2",
+                   help="stage C contract version (v3: the 60-minute flow + depth history; run --stage C with "
+                        "--contract-version v3_2 only)")
     p.add_argument("--reuse-cache-dir", type=Path, action="append", default=[],
                    help="read-only cache root (<root>/features|price|depth/<identity>) reused when its identity "
                         "matches and its completion marker exists; never written to (repeatable)")
@@ -70,13 +75,17 @@ def main() -> int:
                           price_csv=args.price_csv, store_root=args.store_root, parent=args.parent_dir)
     paths.reuse_cache_dirs = tuple(args.reuse_cache_dir)
     version = None if args.contract_version == "v2" else args.contract_version
-    if version and not (args.command == "run" and args.stage == "A"):
+    c_version = None if args.stage_c_version == "v2" else args.stage_c_version
+    stage_c3 = bool(c_version) and args.command == "run" and args.stage == "C" and version == "v3_2"
+    if (c_version and not stage_c3) or (version and not (args.command == "run" and (args.stage == "A" or stage_c3))):
         print(json.dumps({"run_id": args.run_id, "outcome": "REFUSED",
-                          "reason": f"--contract-version {version} is stage A only (run --stage A); stage C v3, "
-                                    "run-all, fold3 and final for v3 are deferred"}))
+                          "reason": f"--contract-version {version} is stage A only (run --stage A), except stage C v3 "
+                                    "(run --stage C --contract-version v3_2 --stage-c-version v3); run-all, fold3 and "
+                                    "final for v3 are deferred"}))
         return EXIT["REFUSED"]
+    versions = ({"A": version} if version else {}) | ({"C": c_version} if c_version else {})
     runner = Runner(paths, args.run_id, device=args.device, quick=args.quick, workers=args.workers,
-                    contract_versions={"A": version} if version else None)
+                    contract_versions=versions or None)
     if args.quick and not args.run_id.startswith("quick"):
         print("--quick needs a run id starting with 'quick' so a real run never inherits its budget")
         return EXIT["REFUSED"]
@@ -90,7 +99,7 @@ def main() -> int:
         if args.command == "run":
             if not args.stage:
                 raise SystemExit("--stage is required")
-            outcome = runner.run_stage(args.stage, hooks_for(args.stage, version),
+            outcome = runner.run_stage(args.stage, hooks_for(args.stage, c_version if stage_c3 else version),
                                        smoke_only=args.smoke_only, preflight_only=args.preflight_only)
         elif args.command == "run-all":
             outcome = run_all(runner)
