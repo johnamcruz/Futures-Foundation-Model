@@ -63,9 +63,13 @@ def test_apply_moves_only_the_settings():
         sweep32.span_weights(1.0)
 
 
-def _ev(**kw):
+GATE = {"skill_vs_lin": 0.01, "worst_window_upper_vs_lin": 0.002, "swap_forward_lower": 0.004, "swap_floor": 0.005,
+        "swap_reverse_lower": 0.02, "underfit": False, "reverse_vs_rev_price": 0.3}
+
+
+def _ev(gate=None, **kw):
     base = dict(worst_window_vs_lin=-0.01, swap_forward=0.02, swap_reverse=0.1, rank=20.0, rank_min=16,
-                best_at_cap=False, oot_ratio_over_lin=1.02, max_ratio=1.06)
+                best_at_cap=False, oot_ratio_over_lin=1.02, max_ratio=1.06, gate=dict(GATE, **(gate or {})))
     return sweep32.evaluate(**{**base, **kw})
 
 
@@ -76,7 +80,25 @@ def test_objective_and_hard_constraints():
                {"swap_forward": float("nan")}, {"rank": True}, {"worst_window_vs_lin": None}):
         r = _ev(**kw)
         assert not r["feasible"] and r["value"] == float("-inf"), kw
-    assert _ev(swap_reverse=float("nan"))["feasible"]                          # an attribute, not a constraint
+    assert not _ev(swap_reverse=float("nan"))["feasible"]                      # the reverse swap is a gate item now
+
+
+@pytest.mark.parametrize("gate", [{"skill_vs_lin": -0.001}, {"worst_window_upper_vs_lin": -0.001},
+                                  {"swap_forward_lower": 0.0}, {"swap_floor": 0.03}, {"swap_reverse_lower": 0.0},
+                                  {"underfit": True}, {"underfit": None}, {"reverse_vs_rev_price": 0.0},
+                                  {"skill_vs_lin": float("nan")}, {"reverse_vs_rev_price": True}])
+def test_the_smoke_gate_items_are_constraints(gate):
+    r = _ev(gate=gate)
+    assert not r["feasible"] and r["value"] == float("-inf")
+
+
+def test_a_missing_gate_is_infeasible():
+    assert not sweep32.evaluate(worst_window_vs_lin=0.0, swap_forward=0.02, swap_reverse=0.1, rank=20.0, rank_min=16,
+                                best_at_cap=False, oot_ratio_over_lin=1.0, max_ratio=1.06)["feasible"]
+    g = dict(GATE)
+    g.pop("underfit")
+    assert not sweep32.evaluate(worst_window_vs_lin=0.0, swap_forward=0.02, swap_reverse=0.1, rank=20.0, rank_min=16,
+                                best_at_cap=False, oot_ratio_over_lin=1.0, max_ratio=1.06, gate=g)["feasible"]
 
 
 def test_top_feasible_and_the_pick():
@@ -129,3 +151,36 @@ def test_search_trials_record_the_cap_and_the_rescore_enforces_it():
     assert "max_epochs=sweep32.SEARCH_EPOCHS" in text and "enforce_cap=False" in text
     s = load_contract(V32)["settings_sweep"]
     assert "20 epochs" in s["protocol"] and "40 epochs / patience 5 (cap enforced)" in s["protocol"] and s["bias"]
+
+
+
+def test_rescore_and_confirm_with_fallback():
+    top = [{"number": 7, "value": 0.03}, {"number": 2, "value": 0.02}]
+    calls = []
+    scores = {"2": [0.02, 0.01]}                                  # resumable: 2 already re-scored
+    out = sweep32.rescore(top, lambda t: calls.append(t["number"]) or {"value": 0.05}, scores)
+    assert calls == [7] and out == {"2": [0.02, 0.01], "7": [0.03, 0.05]}
+    chosen = sweep32.pick({int(k): v for k, v in out.items()})
+    assert chosen["order"] == [7, 2]
+    res = {7: {"value": float("-inf"), "feasible": False, "infeasible_reasons": ["cap"]}, 2: {"value": 0.01, "feasible": True}}
+    conf = sweep32.confirm_with_fallback(chosen["order"], lambda n: res[n])
+    assert conf["frozen"] == 2 and [x["number"] for x in conf["tried"]] == [7, 2]
+    none = sweep32.confirm_with_fallback([7], lambda n: res[7])
+    assert none["frozen"] is None and "base design stays" in none["note"]
+
+
+def test_resume_helpers():
+    assert sweep32.sampler_seed(20261217, 0) != sweep32.sampler_seed(20261217, 3)
+    assert sweep32.needs_base_trial([])
+    assert sweep32.needs_base_trial([{"state": "RUNNING", "params": dict(sweep32.CURRENT)}])     # a crashed trial 0
+    assert not sweep32.needs_base_trial([{"state": "PRUNED", "params": dict(sweep32.CURRENT)}])
+    assert not sweep32.needs_base_trial([{"state": "WAITING", "params": dict(sweep32.CURRENT)}])
+
+
+def test_stride_offsets_differ_by_session_and_top_needs_feasible():
+    days = [f"2022-01-{d:02d}" for d in range(3, 31)]
+    rows = {"day": np.repeat(days, 4), "j": np.tile(np.arange(4), len(days)), "s": np.arange(4 * len(days))}
+    out = sweep32.iteration_stride(rows, 4)
+    assert len(out["s"]) == len(days) and len(set(out["j"].tolist())) > 1       # offsets vary across sessions
+    trials = [{"number": 0, "state": "COMPLETE", "value": 0.5, "attrs": {"feasible": False}}]
+    assert sweep32.top_feasible(trials, 5) == []

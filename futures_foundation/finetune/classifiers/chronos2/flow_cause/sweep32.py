@@ -74,10 +74,15 @@ def pruner_value(record: dict) -> float:
 
 
 def evaluate(*, worst_window_vs_lin: float, swap_forward: float, swap_reverse: float, rank: float, rank_min: float,
-             best_at_cap, oot_ratio_over_lin: float, max_ratio: float, enforce_cap: bool = True) -> dict:
+             best_at_cap, oot_ratio_over_lin: float, max_ratio: float, enforce_cap: bool = True,
+             gate: dict | None = None) -> dict:
     """The trial's objective and constraints (fail closed: a missing or non-finite value is infeasible). Search trials
     (``enforce_cap`` False: a 20-epoch cap, owner 2026-12-17) record ``hit_cap`` instead of failing on it; the seed-1
-    re-score and the confirmation run at 40 epochs and enforce it."""
+    re-score and the confirmation run at 40 epochs and enforce it. ``gate`` carries the smoke gate's own items (review
+    round 4: a pick must be able to pass the pre-fold gate and the fold's reverse items): ``skill_vs_lin`` (point >= 0),
+    ``worst_window_upper_vs_lin`` (>= 0), ``swap_forward_lower`` (> 0) and ``swap_floor`` (forward point >= it),
+    ``swap_reverse_lower`` (> 0, and the reverse point > 0), ``underfit`` (exactly False) and ``reverse_vs_rev_price``
+    (point > 0). A missing gate item is infeasible."""
     reasons = []
     vals = (worst_window_vs_lin, swap_forward, rank, oot_ratio_over_lin)
     if not all(isinstance(v, (int, float, np.floating)) and not isinstance(v, bool) and math.isfinite(float(v))
@@ -90,12 +95,47 @@ def evaluate(*, worst_window_vs_lin: float, swap_forward: float, swap_reverse: f
             reasons.append(f"the cap ended the run (best_at_cap {best_at_cap!r})")
         if oot_ratio_over_lin > max_ratio:
             reasons.append(f"out-of-time/train over LIN {oot_ratio_over_lin:.4f} > {max_ratio:g}")
+    if not reasons:
+        reasons += gate_reasons(gate, swap_forward, swap_reverse)
     feasible = not reasons
     value = float(worst_window_vs_lin) + float(swap_forward) if feasible else float("-inf")
     return {"value": value, "feasible": feasible, "infeasible_reasons": reasons,
             "worst_window_vs_lin": worst_window_vs_lin, "swap_forward": swap_forward, "swap_reverse": swap_reverse,
             "rank": rank, "best_at_cap": best_at_cap, "hit_cap": best_at_cap is not False,
             "cap_enforced": bool(enforce_cap), "oot_ratio_over_lin": oot_ratio_over_lin}
+
+
+GATE_KEYS = ("skill_vs_lin", "worst_window_upper_vs_lin", "swap_forward_lower", "swap_floor", "swap_reverse_lower",
+             "underfit", "reverse_vs_rev_price")
+
+
+def _finite(v) -> bool:
+    return isinstance(v, (int, float, np.floating)) and not isinstance(v, bool) and math.isfinite(float(v))
+
+
+def gate_reasons(gate: dict | None, swap_forward, swap_reverse) -> list:
+    """The smoke gate's items as sweep constraints (fail closed)."""
+    if not isinstance(gate, dict) or set(GATE_KEYS) - set(gate):
+        return ["gate items missing"]
+    g = gate
+    nums = ("skill_vs_lin", "worst_window_upper_vs_lin", "swap_forward_lower", "swap_floor", "swap_reverse_lower",
+            "reverse_vs_rev_price")
+    if not all(_finite(g[k]) for k in nums) or not _finite(swap_reverse):
+        return ["a gate item is missing or non-finite"]
+    out = []
+    if g["skill_vs_lin"] < 0:
+        out.append(f"skill over LIN {g['skill_vs_lin']:.4f} < 0")
+    if g["worst_window_upper_vs_lin"] < 0:
+        out.append("an out-of-time window loses to LIN (90% upper bound < 0)")
+    if not (g["swap_forward_lower"] > 0 and swap_forward >= g["swap_floor"]):
+        out.append("forward depth swap below its floor or lower bound <= 0")
+    if not (g["swap_reverse_lower"] > 0 and swap_reverse > 0):
+        out.append("reverse depth swap lower bound <= 0")
+    if g["underfit"] is not False:
+        out.append("underfit (train pinball above LIN's)")
+    if g["reverse_vs_rev_price"] <= 0:
+        out.append("reverse head not above REV_PRICE")
+    return out
 
 
 def top_feasible(trials: list[dict], k: int) -> list[dict]:
@@ -107,12 +147,50 @@ def top_feasible(trials: list[dict], k: int) -> list[dict]:
 
 def pick(rescored: dict) -> dict:
     """The final pick from the re-scored top trials: ``{number: [value_seed0, value_seed1]}`` -> the best mean among
-    trials feasible on both seeds (a -inf seed makes the trial infeasible). Ties go to the lower trial number."""
+    trials feasible on both seeds (a -inf seed makes the trial infeasible). Ties go to the lower trial number. The
+    returned ``order`` (best first) is the fallback order for the confirmation."""
     means = {n: float(np.mean(v)) for n, v in rescored.items() if len(v) == 2 and all(math.isfinite(x) for x in v)}
     if not means:
         raise RuntimeError("no trial is feasible on both seeds: nothing to freeze (fail closed)")
-    best = sorted(means.items(), key=lambda kv: (-kv[1], kv[0]))[0]
-    return {"number": best[0], "mean": best[1], "means": means}
+    order = [n for n, _ in sorted(means.items(), key=lambda kv: (-kv[1], kv[0]))]
+    return {"number": order[0], "mean": means[order[0]], "means": means, "order": order}
+
+
+def rescore(top: list[dict], run, scores: dict) -> dict:
+    """Seed-1 values of the top trials (resumable: ``scores`` holds the finished ones, keyed by str(number)); ``run``
+    is called as run(trial) -> the seed-1 result dict."""
+    for t in top:
+        key = str(t["number"])
+        if key not in scores:
+            scores[key] = [t["value"], run(t)["value"]]
+    return scores
+
+
+def confirm_with_fallback(order: list, run) -> dict:
+    """The confirmation (seed 2, stride 1, 40 epochs, cap enforced) in the pick's order: the first trial whose
+    confirmation is feasible is frozen. If none is, nothing from the sweep is frozen: the base design stays (the
+    contract's current values), stated as such. ``run(number)`` -> the confirmation result dict."""
+    tried = []
+    for number in order:
+        res = run(number)
+        tried.append({"number": number, "value": res["value"], "feasible": res["feasible"],
+                      "reasons": res.get("infeasible_reasons", [])})
+        if res["feasible"]:
+            return {"frozen": number, "tried": tried}
+    return {"frozen": None, "tried": tried, "note": "no confirmation feasible: the base design stays frozen"}
+
+
+def sampler_seed(base: int, n_existing: int) -> int:
+    """A fresh TPE seed per invocation (review: the same seed on resume re-draws the same random start-up trials)."""
+    return int(base) + int(n_existing)
+
+
+def needs_base_trial(trials: list[dict]) -> bool:
+    """Enqueue the base design unless a finished (COMPLETE or PRUNED) or queued trial already holds it."""
+    for t in trials:
+        if t.get("state") in ("COMPLETE", "PRUNED", "WAITING") and t.get("params") == CURRENT:
+            return False
+    return True
 
 
 def iteration_stride(rows: dict, k: int) -> dict:

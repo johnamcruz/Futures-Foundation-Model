@@ -271,7 +271,7 @@ def test_v32_changes_only_the_recorded_keys():
     for key in ("observation", "arms", "parent", "features", "evaluation", "objective"):
         assert v32[key] == v31[key], key
     d31, d32 = dict(v31["data"]), dict(v32["data"])
-    assert d32.pop("ofi_cache").startswith(d31.pop("ofi_cache")) and d32 == d31     # a note added, nothing changed
+    assert "1,240" in d32.pop("ofi_cache") and d31.pop("ofi_cache") and d32 == d31      # restated for the new universe
     assert v32["universe"] == v31["universe"] | {"data_start": "2020-12-01"}
     sp31, sp32 = copy.deepcopy(v31["splits"]), copy.deepcopy(v32["splits"])
     for k in ("folds", "fit_start", "fit_start_note", "walk_forward", "min_gating_fit_calendar_days",
@@ -296,7 +296,10 @@ def test_v32_changes_only_the_recorded_keys():
     assert "RELIANCE" in swap_rule["reason"] and "not claimed" in swap_rule["reason"] and "SHIFTED" in swap_rule["rule"]
     assert "DEPTH_SHUF" not in dec.pop("fold_pass").split("superiority")[1].split(";")[0]          # no longer a primary
     ff, ff31 = dec.pop("fail_fast"), v31dec.pop("fail_fast")
-    assert ff.pop("v32") and ff == ff31
+    assert ff.pop("v32") and "gating folds A and B" in ff.pop("scope") and ff31.pop("scope")
+    stops = ff.pop("stops")
+    assert not any(s.startswith("after DEPTH_SHUF") for s in stops) and "depth swap point <= 0" in stops[-1]
+    assert stops[:-1] == [s for s in ff31.pop("stops") if not s.startswith("after DEPTH_SHUF")] and ff == ff31
     v31dec.pop("fold_pass")
     assert dec == v31dec
     changed = {"max_epochs": 40, "patience": 5, "budget_hours_per_run": 8.0}

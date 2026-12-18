@@ -914,13 +914,20 @@ Settings sweep (contract `settings_sweep`; `scripts/chronos/chronos2_flow_cause_
 epochs; trial 0 the base design) over the
 learning rate (0.3x-3x), LoRA rank {4, 8, 16}, VICReg var [0.1, 1.0] / cov [0.01, 0.1], dropout [0, 0.2] on the token
 embedding, depth-module width {0.5x, 1x, 2x} and the span-1 weight [0.4, 0.8]; objective = worst half-month window's
-forward skill over LIN + the forward swap skill, infeasible below rank 16, when the cap ended the run, or above the
-overfit cap (search trials record whether they hit the 20-epoch cap rather than failing on it). The top 5 feasible
+forward skill over LIN + the forward swap skill. A run is infeasible below rank 16, above the overfit cap, or when any
+smoke-gate item fails (skill over LIN < 0, an out-of-time window wholly below 0 against LIN, the forward swap below its
+0.005 floor or its lower bound <= 0, the reverse swap's lower bound <= 0, underfit, the reverse head not above
+REV_PRICE): a pick must be able to pass the pre-fold gate and the fold's reverse items. Search trials record whether
+they hit the 20-epoch cap rather than failing on it. The top 5 feasible
 trials are re-scored with seed 1 at the real 40 epochs / patience 5 with the cap enforced (pick = best two-seed mean),
-the pick confirmed with seed 2 at stride 1 and 40 epochs (cap enforced), and written into the contract with the study
-summary here. Bias, noted: a 20-epoch search cap favours fast-learning settings (e.g. a higher learning rate); the
+the pick confirmed with seed 2 at stride 1 and 40 epochs (cap enforced; the first trial in the pick's order whose
+confirmation is feasible is frozen, and if none is, the base design stays), and written into the contract with the
+study summary here. Resume: one directory per phase per trial, a fresh TPE seed per invocation, the base design
+re-enqueued until a finished trial holds it, and the study refuses a resume with other settings or code. Bias, noted: a 20-epoch search cap favours fast-learning settings (e.g. a higher learning rate); the
 40-epoch re-score of the top 5 is the guard against settings that only looked good as fast learners or that overfit
-after 20 epochs. Pre-registered: the walk-forward runs
+after 20 epochs. The median pruner (span-1 validation pinball at equal epochs) adds to it: it prunes slow learners and
+low span-1 weights before the re-score can see them. The pick's two-seed mean mixes the 20-epoch seed-0 value
+(chosen as a winner, so biased upward) with the 40-epoch seed-1 value, as decided. Pre-registered: the walk-forward runs
 ONCE on the chosen settings; no retuning after any 2023-2025 result.
 
 ### Running v3.2

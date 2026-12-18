@@ -46,6 +46,27 @@ def parser():
     return p
 
 
+def open_study(args, n_hint: int = 0):
+    import optuna
+    storage = f"sqlite:///{args.study_dir / 'study.db'}"
+    try:
+        n = len(optuna.load_study(study_name=STUDY, storage=storage).trials)
+    except KeyError:
+        n = 0
+    return optuna.create_study(
+        study_name=STUDY, storage=storage, direction="maximize", load_if_exists=True,
+        sampler=optuna.samplers.TPESampler(seed=sweep32.sampler_seed(20261217, n)),
+        pruner=optuna.pruners.MedianPruner(n_startup_trials=4, n_warmup_steps=args.warmup))
+
+
+def trial_rows(study) -> list:
+    return [{"number": t.number, "state": t.state.name, "value": t.value,
+             "params": t.params or t.system_attrs.get("fixed_params", {}), "attrs": t.user_attrs} for t in study.trials]
+
+
+STUDY = "flow_cause_v32_settings"
+
+
 class Sweep:
     def __init__(self, args):
         import optuna
@@ -63,10 +84,15 @@ class Sweep:
         inner = inner_split_v32(self.contract, r.sessions(self.contract)["calendar"])
         self.builder, self.split, self.info, _ = self.hooks.builder(r, self.contract, inner["id"], inner)
         self.full_train = self.builder.tab.rows["train"]
-        self.study = optuna.create_study(
-            study_name="flow_cause_v32_settings", storage=f"sqlite:///{args.study_dir / 'study.db'}",
-            direction="maximize", load_if_exists=True, sampler=optuna.samplers.TPESampler(seed=20261217),
-            pruner=optuna.pruners.MedianPruner(n_startup_trials=4, n_warmup_steps=args.warmup))
+        self.study = open_study(args)
+        guard = {"stride": args.stride, "warmup": args.warmup, "search_epochs": sweep32.SEARCH_EPOCHS,
+                 "contract_sha256": self.contract["_sha256"], "code_sha256": r.code_sha()}
+        held = {k: self.study.user_attrs.get(k) for k in guard}
+        if all(v is None for v in held.values()):
+            for k, v in guard.items():
+                self.study.set_user_attr(k, v)
+        elif held != guard:              # a resume with other settings would mix incomparable trials (fail closed)
+            raise SystemExit(f"study settings {held} differ from this invocation's {guard}: use a new --study-dir")
 
     def _budget(self, contract, stride, max_epochs=None):
         tr = dict(contract["training"])
@@ -99,6 +125,9 @@ class Sweep:
         ev = contract["evaluation"]
         sc = evaluate3.scorecard(out, b, {"LIN": (("FLOWD", seed), ("LIN", 0))}, draws=ev["bootstrap_draws"])
         sw = evaluate3.swap_test(out, b, [seed], draws=ev["bootstrap_draws"], sesoi=ev["sesoi"]["forward"]["DEPTH_SHUF"])
+        days = b.tab.rows["test"]["day"]
+        rev = evaluate3.paired_skill([evaluate3.reverse_loss(out, b, "FLOWD", seed)],
+                                     [evaluate3.reverse_loss(out, b, "REV_PRICE", 0)], days, draws=ev["bootstrap_draws"])
         gen = evaluate3.generalization(out, b, "FLOWD", seed, max_epochs=budget["max_epochs"], patience=budget["patience"])
         col = ev["collapse"]
         rank = collapse_check(load_preds(out, "FLOWD", [seed])[0]["test_zf"], rank_min=col["effective_rank_min"],
@@ -108,7 +137,13 @@ class Sweep:
                                rank_min=col["effective_rank_min"], best_at_cap=gen.get("best_at_cap"),
                                oot_ratio_over_lin=gen["oot_ratio_over_lin"],
                                max_ratio=self.contract["decision"]["smoke_gate"]["max_oot_ratio_over_lin"],
-                               enforce_cap=enforce_cap)
+                               enforce_cap=enforce_cap,
+                               gate={"skill_vs_lin": sc["pairs"]["LIN"]["all"]["point"],
+                                     "worst_window_upper_vs_lin": sc["pairs"]["LIN"]["worst_window_upper"],
+                                     "swap_forward_lower": sw["forward"]["lower"],
+                                     "swap_floor": ev["sesoi"]["forward"]["DEPTH_SHUF"],
+                                     "swap_reverse_lower": sw["reverse"]["lower"], "underfit": gen["underfit"],
+                                     "reverse_vs_rev_price": rev["point"]})
         res.update(seed=seed, stride=stride, max_epochs=budget["max_epochs"], best_epoch=gen.get("best_epoch"), skill_vs_lin=sc["pairs"]["LIN"]["all"],
                    skill_vs_lin_train=gen["skill_over_lin_on_train"], train_rows=budget["train_rows"])
         (out / f"result_seed{seed}.json").write_text(json.dumps(res, indent=1, default=float))
@@ -116,7 +151,7 @@ class Sweep:
 
     def objective(self, trial):
         params = sweep32.suggest(trial)
-        out = self.args.study_dir / f"trial_{trial.number:03d}"
+        out = self.args.study_dir / f"trial_{trial.number:03d}" / "search_seed0"      # one dir per phase (review)
 
         def report(epoch, record):
             trial.report(sweep32.pruner_value(record), epoch)
@@ -129,54 +164,66 @@ class Sweep:
         return res["value"]
 
     def trials(self):
-        return [{"number": t.number, "state": t.state.name, "value": t.value, "params": t.params, "attrs": t.user_attrs}
-                for t in self.study.trials]
+        return trial_rows(self.study)
 
 
 def main() -> int:
     args = parser().parse_args()
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
     args.study_dir.mkdir(parents=True, exist_ok=True)
+    if args.mode == "summary":           # reads the study only (no Runner: the contract may already hold the pick)
+        return summary(args)
     s = Sweep(args)
     if args.mode == "search":
-        if not s.study.trials:
+        if sweep32.needs_base_trial(s.trials()):
             s.study.enqueue_trial(dict(sweep32.CURRENT))
         done = sum(t.state.name in ("COMPLETE", "PRUNED") for t in s.study.trials)
         s.study.optimize(s.objective, n_trials=max(args.n_trials - done, 0), catch=(RuntimeError,))
     elif args.mode == "rescore":
-        top = sweep32.top_feasible(s.trials(), args.top)
         path = args.study_dir / "rescore.json"
         scores = json.loads(path.read_text()) if path.is_file() else {}
-        for t in top:
-            key = str(t["number"])
-            if key not in scores:
-                res = s.run_trial(t["params"], 1, args.study_dir / f"trial_{t['number']:03d}", args.stride)
-                scores[key] = [t["value"], res["value"]]
-                path.write_text(json.dumps(scores, indent=1))
+
+        def run(t):
+            res = s.run_trial(t["params"], 1, args.study_dir / f"trial_{t['number']:03d}" / "rescore_seed1", args.stride)
+            scores[str(t["number"])] = [t["value"], res["value"]]
+            path.write_text(json.dumps(scores, indent=1))
+            return res
+        sweep32.rescore(sweep32.top_feasible(s.trials(), args.top), run, scores)
         chosen = sweep32.pick({int(k): v for k, v in scores.items()})
-        chosen["params"] = next(t["params"] for t in s.trials() if t["number"] == chosen["number"])
+        rows = {t["number"]: t for t in s.trials()}
+        chosen["params"] = {n: rows[n]["params"] for n in chosen["order"]}
         (args.study_dir / "chosen.json").write_text(json.dumps(chosen, indent=1))
-    elif args.mode == "confirm":
+    else:                                 # confirm, with the fallback order
         chosen = json.loads((args.study_dir / "chosen.json").read_text())
-        res = s.run_trial(chosen["params"], 2, args.study_dir / f"confirm_trial_{chosen['number']:03d}", 1)
-        (args.study_dir / "confirm.json").write_text(json.dumps(res, indent=1, default=float))
-    else:
-        import optuna
-        trials = s.trials()
-        summary = {"top": sweep32.top_feasible(trials, 5), "n": len(trials),
-                   "states": {st: sum(t["state"] == st for t in trials) for st in {t["state"] for t in trials}}}
-        try:
-            summary["importance"] = optuna.importance.get_param_importances(s.study)
-            from optuna.visualization.matplotlib import plot_param_importances
-            plot_param_importances(s.study).figure.savefig(args.study_dir / "importance.png", dpi=120,
-                                                            bbox_inches="tight")
-        except (RuntimeError, ValueError, ImportError) as error:
-            summary["importance_error"] = repr(error)
-        for name in ("chosen.json", "confirm.json", "rescore.json"):
-            if (args.study_dir / name).is_file():
-                summary[name] = json.loads((args.study_dir / name).read_text())
-        (args.study_dir / "summary.json").write_text(json.dumps(summary, indent=1, default=str))
-        print(json.dumps(summary, indent=1, default=str))
+        params = {int(k): v for k, v in chosen["params"].items()}
+
+        def run(number):
+            res = s.run_trial(params[number], 2, args.study_dir / f"trial_{number:03d}" / "confirm_seed2", 1)
+            return res
+        out = sweep32.confirm_with_fallback([int(n) for n in chosen["order"]], run)
+        if out["frozen"] is not None:
+            out["params"] = params[out["frozen"]]
+        (args.study_dir / "confirm.json").write_text(json.dumps(out, indent=1, default=float))
+    return 0
+
+
+def summary(args) -> int:
+    import optuna
+    study = open_study(args)
+    trials = trial_rows(study)
+    out = {"top": sweep32.top_feasible(trials, 5), "n": len(trials), "settings": dict(study.user_attrs),
+           "states": {st: sum(t["state"] == st for t in trials) for st in {t["state"] for t in trials}}}
+    try:
+        out["importance"] = optuna.importance.get_param_importances(study)
+        from optuna.visualization.matplotlib import plot_param_importances
+        plot_param_importances(study).figure.savefig(args.study_dir / "importance.png", dpi=120, bbox_inches="tight")
+    except (RuntimeError, ValueError, ImportError) as error:
+        out["importance_error"] = repr(error)
+    for name in ("chosen.json", "confirm.json", "rescore.json"):
+        if (args.study_dir / name).is_file():
+            out[name] = json.loads((args.study_dir / name).read_text())
+    (args.study_dir / "summary.json").write_text(json.dumps(out, indent=1, default=str))
+    print(json.dumps(out, indent=1, default=str))
     return 0
 
 
