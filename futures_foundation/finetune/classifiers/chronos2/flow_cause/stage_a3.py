@@ -309,7 +309,8 @@ class StageA31Hooks(StageA3Hooks):
         opts = check_model_options(contract["model"]["options"])
         dim = TOKEN_DIM + (1 if opts["token_linear_delta"] else 0)
         return lambda: FlowEncoder3(runner.backbone_factory(contract)(), use_depth=True, token_dim=dim,
-                                    touch_channels=depth_touch_channels(opts))
+                                    touch_channels=depth_touch_channels(opts), dropout=float(opts.get("dropout", 0.0)),
+                                    depth_width=float(opts.get("depth_width", 1.0)))
 
     @staticmethod
     def export_config(contract) -> dict:

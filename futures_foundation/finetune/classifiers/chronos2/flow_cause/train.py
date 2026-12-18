@@ -155,7 +155,7 @@ CURVE_ROWS = 4000          # fixed training rows scored each epoch (learning cur
 
 def train_arm(*, arm: str, seed: int, builder, out_dir: str | Path, budget: dict, weights: dict,
               device: str, backbone_factory=None, identity: str, warm_state: dict | None = None,
-              log=print, family=None) -> dict:
+              log=print, family=None, on_epoch=None) -> dict:
     family = family or StageAFamily
     out_dir = Path(out_dir)
     done = out_dir / "done.json"
@@ -242,6 +242,8 @@ def train_arm(*, arm: str, seed: int, builder, out_dir: str | Path, budget: dict
                                    "optimizer": opt.state_dict(), "history": history,
                                    "epoch": epoch + 1, "best": best, "bad": bad,
                                    "best_state": best_state, "readout_init": readout_init})
+        if on_epoch is not None:                # v3.2 sweep: report the epoch to a pruner (may raise to stop the run)
+            on_epoch(epoch, record)
         if bad >= budget["patience"]:
             break
     if best_state is None:

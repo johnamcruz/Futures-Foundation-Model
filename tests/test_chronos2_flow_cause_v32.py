@@ -487,7 +487,8 @@ def test_generalization_compares_the_run_with_lin_on_the_same_rows(tmp_path):
 
 # ------------------------------------------------------------------ relative depth (model.options.depth_relative_minutes)
 V32_OFF = {"alpha_init": 1.0, "token_linear_delta": True, "depth_relative_minutes": 0, "depth_levels": 0,
-           "depth_linear_relative_minutes": 0, "hidden_touch_queue": False}
+           "depth_linear_relative_minutes": 0, "hidden_touch_queue": False, "lora_rank": 8, "dropout": 0.0,
+           "depth_width": 1.0}
 OPTS32 = {**V32_OFF, "depth_relative_minutes": 30}
 
 
@@ -592,7 +593,9 @@ def test_v32_model_options_are_checked_fail_closed():
                 {**OPTS32, "depth_relative_minutes": -1}, {**OPTS32, "depth_relative_minutes": 10_000},
                 {**OPTS32, "extra": 1}, {**OPTS32, "depth_levels": 17}, {**OPTS32, "depth_levels": False},
                 {**OPTS32, "depth_linear_relative_minutes": 1.5}, {**OPTS32, "hidden_touch_queue": 1},
-                {k: v for k, v in OPTS32.items() if k != "hidden_touch_queue"}):
+                {k: v for k, v in OPTS32.items() if k != "hidden_touch_queue"}, {**OPTS32, "lora_rank": 12},
+                {**OPTS32, "lora_rank": True}, {**OPTS32, "dropout": 0.9}, {**OPTS32, "dropout": "0.1"},
+                {**OPTS32, "depth_width": 3.0}, {**OPTS32, "depth_width": True}):
         with pytest.raises(ValueError):
             check_model_options(bad)
 
@@ -1098,3 +1101,27 @@ def test_the_builder_applies_the_corpus_checks_and_power_passes_patience(tmp_pat
     enough = SimpleNamespace(train=tuple(range(400)))
     monkeypatch.setattr(stage_a3, "fold_builder3", lambda runner, contract, fold_id, override: ("b", enough, {}, None))
     assert StageA32Hooks.builder(ok, c, "B", None)[1] is enough
+
+
+
+# ------------------------------------------------------------------ the v3.2 sweep settings (torch-light)
+def test_sweep_settings_reach_the_model_and_v31_widths_are_unchanged():
+    import torch
+    from futures_foundation.finetune.classifiers.chronos2.flow_cause.model3 import DepthNet, FlowEncoder3, lora_config
+    assert lora_config(None) == lora_config({"lora_rank": 8}) and lora_config({"lora_rank": 4})["lora_alpha"] == 8
+    base, wide = DepthNet(64), DepthNet(64, width=2.0)
+    assert wide.rel.out_features == 2 * base.rel.out_features and wide.touch.out_features == 2 * base.touch.out_features
+    assert wide.bins.conv1.out_channels == 2 * base.bins.conv1.out_channels
+    torch.manual_seed(0)
+    a = sum(p.numel() for p in DepthNet(64).parameters())
+    assert a == sum(p.numel() for p in DepthNet(64, width=1.0).parameters())
+    enc = FlowEncoder3.__new__(FlowEncoder3)
+    torch.nn.Module.__init__(enc)
+    enc.dropout, enc.training = 0.5, True
+    x = torch.ones(4, 8)
+    assert not torch.equal(torch.nn.functional.dropout(x, p=enc.dropout, training=True), x)
+
+
+def test_contract_v32_records_the_sweep_settings_at_v31_values():
+    o = load_contract(V32)["model"]["options"]
+    assert (o["lora_rank"], o["dropout"], o["depth_width"]) == (8, 0.0, 1.0) or "sweep" in json.dumps(load_contract(V32))

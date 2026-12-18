@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""Contract v3.2 settings sweep on foldA_inner (Optuna TPE, SQLite study, median pruner; one job on the GPU).
+
+  search   --n-trials 24            seed 0, pruned on the per-epoch validation pinball (warm-up 8 epochs); trial 0 is
+                                    the frozen base design; resumable (re-run the same command)
+  rescore  --top 5                  the top feasible trials with seed 1; the pick = best mean of seeds 0 and 1
+  confirm                           the pick with seed 2 at stride 1 (every decision minute)
+  summary                           top trials, parameter importances (JSON + PNG), the pick and its confirmation
+
+Every path is an argument (as the stage runner). Nothing from 2023 on is read: foldA_inner ends 2022-12-30.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+from functools import partial
+from pathlib import Path
+import sys
+
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import numpy as np  # noqa: E402
+
+from futures_foundation.finetune.classifiers.chronos2.flow_cause import sweep32  # noqa: E402
+from futures_foundation.orchestration.flow_cause import Runner, default_paths  # noqa: E402
+
+
+def parser():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("mode", choices=("search", "rescore", "confirm", "summary"))
+    for name in ("--work-dir", "--data-dir", "--l1-parquet", "--base-snapshot", "--price-csv", "--store-root",
+                 "--parent-dir"):
+        p.add_argument(name, type=Path)
+    p.add_argument("--reuse-cache-dir", type=Path, action="append", default=[])
+    p.add_argument("--study-dir", type=Path, required=True, help="the study's SQLite file and trial outputs live here")
+    p.add_argument("--n-trials", type=int, default=24)
+    p.add_argument("--top", type=int, default=5)
+    p.add_argument("--stride", type=int, default=2)
+    p.add_argument("--warmup", type=int, default=8)
+    p.add_argument("--device", default="mps", choices=("mps", "cpu", "cuda"))
+    return p
+
+
+class Sweep:
+    def __init__(self, args):
+        import optuna
+        from futures_foundation.finetune.classifiers.chronos2.flow_cause.stage_a3 import StageA32Hooks, inner_split_v32
+        self.optuna, self.args = optuna, args
+        paths = default_paths(ROOT, args.work_dir, args.data_dir, args.l1_parquet, args.base_snapshot,
+                              price_csv=args.price_csv, store_root=args.store_root, parent=args.parent_dir)
+        paths.reuse_cache_dirs = tuple(args.reuse_cache_dir)
+        self.runner = Runner(paths, "sweep-v32", device=args.device, contract_versions={"A": "v3_2"})
+        self.hooks = StageA32Hooks()
+        r = self.runner
+        self.contract = r.contract("A")
+        r.check_code(); r.environment(); r.preflight(self.contract); r.ensure_features(self.contract)
+        r.sessions(self.contract); r.ensure_price_cache(self.contract)
+        inner = inner_split_v32(self.contract, r.sessions(self.contract)["calendar"])
+        self.builder, self.split, self.info, _ = self.hooks.builder(r, self.contract, inner["id"], inner)
+        self.full_train = self.builder.tab.rows["train"]
+        self.study = optuna.create_study(
+            study_name="flow_cause_v32_settings", storage=f"sqlite:///{args.study_dir / 'study.db'}",
+            direction="maximize", load_if_exists=True, sampler=optuna.samplers.TPESampler(seed=20261217),
+            pruner=optuna.pruners.MedianPruner(n_startup_trials=4, n_warmup_steps=args.warmup))
+
+    def _budget(self, contract, stride):
+        tr = contract["training"]
+        self.builder.tab.rows["train"] = sweep32.iteration_stride(self.full_train, stride)
+        n = len(self.builder.tab.rows["train"]["s"])
+        lo, hi = tr["steps_per_epoch_bounds"]
+        steps = int(min(max(math.ceil(n * tr["epoch_rows_fraction"] / tr["batch_size"]), lo), hi))
+        return {k: tr[k] for k in ("batch_size", "learning_rate", "weight_decay", "max_epochs", "patience", "val_rows",
+                                   "readout_rows")} | {"steps_per_epoch": steps, "span_weights": dict(tr["span_weights"]),
+                                                       "train_rows": n, "stride": stride}
+
+    def run_trial(self, params, seed, out, stride, report=None) -> dict:
+        from futures_foundation.finetune.classifiers.chronos2.flow_cause import evaluate3
+        from futures_foundation.finetune.classifiers.chronos2.flow_cause.checks import collapse_check
+        from futures_foundation.finetune.classifiers.chronos2.flow_cause.evaluate import load_preds
+        from futures_foundation.finetune.classifiers.chronos2.flow_cause.train import run_identity, train_arm
+        from futures_foundation.finetune.classifiers.chronos2.flow_cause.train3 import StageA32Family
+        contract, budget = sweep32.apply(params, self.contract, self._budget(self.contract, stride))
+        b = self.builder
+        b.tab.options = dict(contract["model"]["options"])
+        out.mkdir(parents=True, exist_ok=True)
+        ident = lambda arm: run_identity(params=params, seed=seed, arm=arm, budget=budget, code=self.runner.code_sha())
+        train = partial(train_arm, builder=b, budget=budget, weights=contract["objective"]["weights"],
+                        device=self.args.device, backbone_factory=self.runner.backbone_factory(contract),
+                        family=StageA32Family, log=self.runner.log)
+        train(arm="LIN", seed=0, out_dir=out / "LIN_seed0", identity=ident("LIN"))
+        train(arm="FLOWD", seed=seed, out_dir=out / f"FLOWD_seed{seed}", identity=ident("FLOWD"), on_epoch=report)
+        ev = contract["evaluation"]
+        sc = evaluate3.scorecard(out, b, {"LIN": (("FLOWD", seed), ("LIN", 0))}, draws=ev["bootstrap_draws"])
+        sw = evaluate3.swap_test(out, b, [seed], draws=ev["bootstrap_draws"], sesoi=ev["sesoi"]["forward"]["DEPTH_SHUF"])
+        gen = evaluate3.generalization(out, b, "FLOWD", seed, max_epochs=budget["max_epochs"], patience=budget["patience"])
+        col = ev["collapse"]
+        rank = collapse_check(load_preds(out, "FLOWD", [seed])[0]["test_zf"], rank_min=col["effective_rank_min"],
+                              std_min=col["std_min"], std_frac=col["std_frac"])["effective_rank"]
+        res = sweep32.evaluate(worst_window_vs_lin=sc["pairs"]["LIN"]["worst_window"],
+                               swap_forward=sw["forward"]["point"], swap_reverse=sw["reverse"]["point"], rank=float(rank),
+                               rank_min=col["effective_rank_min"], best_at_cap=gen.get("best_at_cap"),
+                               oot_ratio_over_lin=gen["oot_ratio_over_lin"],
+                               max_ratio=self.contract["decision"]["smoke_gate"]["max_oot_ratio_over_lin"])
+        res.update(seed=seed, stride=stride, best_epoch=gen.get("best_epoch"), skill_vs_lin=sc["pairs"]["LIN"]["all"],
+                   skill_vs_lin_train=gen["skill_over_lin_on_train"], train_rows=budget["train_rows"])
+        (out / f"result_seed{seed}.json").write_text(json.dumps(res, indent=1, default=float))
+        return res
+
+    def objective(self, trial):
+        params = sweep32.suggest(trial)
+        out = self.args.study_dir / f"trial_{trial.number:03d}"
+
+        def report(epoch, record):
+            trial.report(sweep32.pruner_value(record), epoch)
+            if trial.should_prune():
+                raise self.optuna.TrialPruned(f"pruned at epoch {epoch}")
+        res = self.run_trial(params, 0, out, self.args.stride, report)
+        for k, v in res.items():
+            trial.set_user_attr(k, v if not isinstance(v, float) or math.isfinite(v) else str(v))
+        return res["value"]
+
+    def trials(self):
+        return [{"number": t.number, "state": t.state.name, "value": t.value, "params": t.params, "attrs": t.user_attrs}
+                for t in self.study.trials]
+
+
+def main() -> int:
+    args = parser().parse_args()
+    os.environ.setdefault("HF_HUB_OFFLINE", "1")
+    args.study_dir.mkdir(parents=True, exist_ok=True)
+    s = Sweep(args)
+    if args.mode == "search":
+        if not s.study.trials:
+            s.study.enqueue_trial(dict(sweep32.CURRENT))
+        done = sum(t.state.name in ("COMPLETE", "PRUNED") for t in s.study.trials)
+        s.study.optimize(s.objective, n_trials=max(args.n_trials - done, 0), catch=(RuntimeError,))
+    elif args.mode == "rescore":
+        top = sweep32.top_feasible(s.trials(), args.top)
+        path = args.study_dir / "rescore.json"
+        scores = json.loads(path.read_text()) if path.is_file() else {}
+        for t in top:
+            key = str(t["number"])
+            if key not in scores:
+                res = s.run_trial(t["params"], 1, args.study_dir / f"trial_{t['number']:03d}", args.stride)
+                scores[key] = [t["value"], res["value"]]
+                path.write_text(json.dumps(scores, indent=1))
+        chosen = sweep32.pick({int(k): v for k, v in scores.items()})
+        chosen["params"] = next(t["params"] for t in s.trials() if t["number"] == chosen["number"])
+        (args.study_dir / "chosen.json").write_text(json.dumps(chosen, indent=1))
+    elif args.mode == "confirm":
+        chosen = json.loads((args.study_dir / "chosen.json").read_text())
+        res = s.run_trial(chosen["params"], 2, args.study_dir / f"confirm_trial_{chosen['number']:03d}", 1)
+        (args.study_dir / "confirm.json").write_text(json.dumps(res, indent=1, default=float))
+    else:
+        import optuna
+        trials = s.trials()
+        summary = {"top": sweep32.top_feasible(trials, 5), "n": len(trials),
+                   "states": {st: sum(t["state"] == st for t in trials) for st in {t["state"] for t in trials}}}
+        try:
+            summary["importance"] = optuna.importance.get_param_importances(s.study)
+            from optuna.visualization.matplotlib import plot_param_importances
+            plot_param_importances(s.study).figure.savefig(args.study_dir / "importance.png", dpi=120,
+                                                            bbox_inches="tight")
+        except (RuntimeError, ValueError, ImportError) as error:
+            summary["importance_error"] = repr(error)
+        for name in ("chosen.json", "confirm.json", "rescore.json"):
+            if (args.study_dir / name).is_file():
+                summary[name] = json.loads((args.study_dir / name).read_text())
+        (args.study_dir / "summary.json").write_text(json.dumps(summary, indent=1, default=str))
+        print(json.dumps(summary, indent=1, default=str))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

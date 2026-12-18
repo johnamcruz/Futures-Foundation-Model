@@ -63,6 +63,15 @@ def git_commit(root: Path) -> dict:
     return {"commit": run("rev-parse", "HEAD"), "dirty": bool(run("status", "--porcelain", "--untracked-files=no"))}
 
 
+def _lora_of(encoder, default: dict) -> dict:
+    """The flow LoRA config actually attached to the encoder's backbone (v3.2 may set its rank), else ``default``."""
+    try:
+        cfg = encoder.backbone.peft_config["flow"]
+        return dict(default, r=int(cfg.r), lora_alpha=int(cfg.lora_alpha))
+    except (AttributeError, KeyError, TypeError):
+        return dict(default)
+
+
 def flow_config(stage: str, encoder, normalizer) -> dict:
     from .dataset import CONTEXT, HIDDEN, PRICE_DIM, TOKEN_DIM
     from .features import GRID_MINUTES, GRID_START, LADDER_BINS, LADDER_CHANNELS, SIZE_FINE_EDGES
@@ -83,7 +92,7 @@ def flow_config(stage: str, encoder, normalizer) -> dict:
         "ladder": {"bins": LADDER_BINS, "channels": list(LADDER_CHANNELS),
                    "centre": "own vwap rounded to the tick", "scale": "log1p / normalizer.ladder_scale[channel]"},
         "size_fine_edges": list(SIZE_FINE_EDGES),
-        "lora": FLOW_LORA, "z_dim": int(encoder.z_dim),
+        "lora": _lora_of(encoder, FLOW_LORA), "z_dim": int(encoder.z_dim),
         "embedding_entry_point": "futures_foundation.finetune.classifiers.chronos2.flow_cause.inference.FlowCauseEncoder",
     }
     if stage == "A":

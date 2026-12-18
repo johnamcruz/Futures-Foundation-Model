@@ -602,14 +602,13 @@ all 1169 days is already built in the depth worktree's cache root (`cache/ofi/<i
 refuse it, and a v3 run id refuses a v2 contract on resume (contract sha).
 
 ```bash
-cd "/Volumes/CRUZ SSD/ffm-orderflow-depth"
-export HF_HOME="/Volumes/CRUZ SSD/ffm-flow-work/hf" HF_HUB_OFFLINE=1
+cd <REPO_DIR>
+export HF_HOME=<HF_HOME> HF_HUB_OFFLINE=1
 PY=.venv/bin/python
-ARGS=(--data-dir "/Volumes/CRUZ SSD/Futures-Foundation-Model/data"
-      --l1-parquet "/Volumes/CRUZ SSD/nq_orderbook/nq_l2_parquet"
-      --work-dir "/Volumes/CRUZ SSD/ffm-orderflow-depth/temp/chronos2_flow_cause_v3"
-      --reuse-cache-dir "/Volumes/CRUZ SSD/ffm-orderflow/temp/chronos2_flow_cause/cache"
-      --reuse-cache-dir "/Volumes/CRUZ SSD/ffm-orderflow-depth/temp/chronos2_flow_cause/cache"
+ARGS=(--data-dir <FFM_DATA_DIR>
+      --l1-parquet <ORDERBOOK_PARQUET_DIR>
+      --work-dir <WORK_DIR>
+      --reuse-cache-dir <CACHE_ROOT>          # optional, repeatable, read-only
       --contract-version v3)
 RUN=<new run id>
 "$PY" -I scripts/chronos/chronos2_ssl_flow_cause.py run --stage A --smoke-only --run-id $RUN "${ARGS[@]}"
@@ -617,7 +616,7 @@ RUN=<new run id>
 # span_weights) and power_A (baselines: the bar before training; noninferiority_seed0), then
 # (same run id resumes past the smoke):
 nohup "$PY" -I scripts/chronos/chronos2_ssl_flow_cause.py run --stage A --run-id $RUN "${ARGS[@]}" \
-  > "/Volumes/CRUZ SSD/ffm-orderflow-depth/temp/chronos2_flow_cause_v3/$RUN.out" 2>&1 &
+  > "<WORK_DIR>/$RUN.out" 2>&1 &
 ```
 
 The work dir is new. The v2 feature and price caches and the depth cache are only read from the two
@@ -724,18 +723,286 @@ SCALAR points: the fold's fail-fast pairs FLOWD with FLOW and SCALAR seed by see
 `power_A.collapse_FLOWD_seed0`.
 
 ```bash
-cd "/Volumes/CRUZ SSD/ffm-orderflow-depth"
-export HF_HOME="/Volumes/CRUZ SSD/ffm-flow-work/hf" HF_HUB_OFFLINE=1
-ARGS=(--data-dir "/Volumes/CRUZ SSD/Futures-Foundation-Model/data"
-      --l1-parquet "/Volumes/CRUZ SSD/nq_orderbook/nq_l2_parquet"
-      --work-dir "/Volumes/CRUZ SSD/ffm-orderflow-depth/temp/chronos2_flow_cause_v3"
-      --reuse-cache-dir "/Volumes/CRUZ SSD/ffm-orderflow/temp/chronos2_flow_cause/cache"
-      --reuse-cache-dir "/Volumes/CRUZ SSD/ffm-orderflow-depth/temp/chronos2_flow_cause/cache"
+cd <REPO_DIR>
+export HF_HOME=<HF_HOME> HF_HUB_OFFLINE=1
+ARGS=(--data-dir <FFM_DATA_DIR>
+      --l1-parquet <ORDERBOOK_PARQUET_DIR>
+      --work-dir <WORK_DIR>
+      --reuse-cache-dir <CACHE_ROOT>          # optional, repeatable, read-only
       --contract-version v3_1)
 .venv/bin/python -I scripts/chronos/chronos2_ssl_flow_cause.py run --stage A --smoke-only --run-id flow-v3b "${ARGS[@]}"
 nohup .venv/bin/python -I scripts/chronos/chronos2_ssl_flow_cause.py run --stage A --run-id flow-v3b "${ARGS[@]}" \
-  > "/Volumes/CRUZ SSD/ffm-orderflow-depth/temp/chronos2_flow_cause_v3/flow-v3b.out" 2>&1 &
+  > "<WORK_DIR>/flow-v3b.out" 2>&1 &
 ```
+
+
+## v3.2 (Stage A: walk-forward on two-year fits, the generalization gate, research applied)
+
+Contract `configs/flow_cause/chronos2_flow_cause_stage_a_v3_2.json` (v3.1 stays the record of flow-v3b). Observation,
+data, arms, every SESOI, threshold and fold pass rule are v3.1's (`test_v32_changes_only_the_recorded_keys`). What
+changes is in the contract's `v32_changes`, each with its reason.
+
+### Why v3.1 stopped (flow-v3b, fold 0) and what it means (H0-H3)
+
+flow-v3b fold 0 (train 2021, test 2022) STOPped at fail-fast: FLOWD s0 explained less than DEPTH_SHUF, -0.024
+[-0.028, -0.020], while beating LIN (+0.015), FLOW (+0.028) and SCALAR (+0.122). Diagnostics (fit data only unless
+stated; 2022 inputs only, no 2022 target, for H1):
+
+- **H0 (within 2021).** On fold_0inner (fit data only) a new DEPTH_SHUF s0 against flow-v3b's FLOWD s0: FLOWD +0.017
+  [-0.000, +0.033]. On fold 0's own validation tail (2021-12-08..12-31, the flow-v3b checkpoints): FLOWD -0.022
+  [-0.039, -0.007] against DEPTH_SHUF, as on 2022 (-0.024). The sign flips between run pairs on 2021 data, so the
+  2022 loss is not a 2022 shift: FLOWD vs DEPTH_SHUF is dominated by run-to-run (training) variance of about 0.02.
+  Paired inside one checkpoint (fold_0inner FLOWD s0, inference only), real depth beats the donor's by +0.015
+  [+0.008, +0.023], and zeroing depth costs 0.24: the depth module carries a large content-independent component
+  and a small content effect.
+- **H1 (shift; inputs only).** The 2022 book near the touch is 0.59x 2021's (book within 5 ticks; touch sizes
+  0.64x; log near-touch book -0.85 SD under the 2021-fitted scale). It is real but not the driver (H0). Relative to
+  each size's own causal 30-minute level the 2022 shift is 0.11 SD (touch 0.02) and about 1-2% of 2022 values fall
+  outside 2021's 0.5-99.5% range (lever R30). (2023-2024 input distributions were also read for H1, inputs only,
+  before the owner's 2023-2025 rule; no target of those years was read.)
+- **H2 (over/underfit).** No overfitting: on fold 0 FLOWD's train pinball was not below DEPTH_SHUF's; on
+  fold_0inner train 0.1078 vs out-of-time 0.1075 (LIN 0.1112 / 0.1088). Underfitting: FLOWD is only 3% better than
+  LIN on its own training rows, and on foldA_inner every arm's best epoch is the cap (11 of 12) with train and
+  validation pinball still falling together.
+- **H3 (presentation).** Context-minute depth carries little linear or tree signal for r0_1 at one minute
+  (fold_0inner, ridge / GBM R^2 on the inner test): LIN 0.553 / 0.619; + relative linear touch replenishment and book
+  ratios 0.554 / 0.624; + delta over relative near-touch book (impact) 0.558 / 0.630; + raw log depth of the last
+  context minute 0.554 / 0.628; LIND 0.560. Upper bound for the book's content: about 0.005-0.01 R^2. The
+  hidden-minute queue flow carries 0.09 (lever Q) but is the move's effect.
+
+### Data accounting and the walk-forward (owner decisions, 2026-12-17)
+
+- Gating folds fit on at least about two years, expanding from `splits.fit_start` (one parameter; the corpus extension
+  to 2020-12 moves it without editing the folds): **A** fits 2020-12-01..2022-12-31 (25 months) and tests 2023, **B**
+  fits to 2023-12-31 and tests 2024; each needs at least 700 calendar days and 400 training sessions, and the corpus must
+  reach `fit_start` (`stage_a3.fold_plan_v32`, `check_corpus_start`). PASS needs A then B to pass, then **C** (fit to 2024-12-31, test 2025-01..11) on its single
+  look after freezing (run separately; deferred for v3.x contracts like v3's fold 3).
+- **Fold 0** (fit 2020-12-01..2021-12-31, about 13 months, test 2022) is a reported, non-gating "data-starved" diagnostic, run after the gating folds.
+- Disclosure: the structure was selected on fold A's fit data (foldA_inner, through 2022-12-30), and 2022 was seen in
+  flow-v3a and flow-v3b, so fold 0 is less independent than A, B and C. Nothing from 2023-2025 was viewed.
+- Frozen runs (smoke, every fold, the final run) train on every decision minute (`splits.train_stride_minutes` = 1) of
+  every fit session. The iteration harness below used stride 2 (a per-session offset seeded by the session date) only
+  to keep attempts at about the old row count.
+
+### The generalization scorecard (selection metric) and the v3.2 smoke gate
+
+The smoke trains LIN, FLOWD, DEPTH_SHUF, FLOW and SCALAR seed 0 on **foldA_inner**: fold A's fit window with its last
+63 trading days (about Oct-Dec 2022; on the iteration corpus 2022-09-29..12-30) as the out-of-time block, after the inner fit's own
+validation tail (early stopping) and the 5-day purge (`stage_a3.inner_split_v32`). `power_A` logs:
+
+- the scorecard (`evaluate3.scorecard`): FLOWD s0's forward skill over LIN, DEPTH_SHUF and FLOW for the whole block,
+  per half-month window (n days, n rows, bootstrap 90% interval; a window under 5 trading days is merged) and per
+  regime slice (causal-sigma terciles cut on training rows; open hour to 10:30, midday, last hour from 15:00 ET; up and
+  down rows, report only). The selection metric is the worst window. A window whose interval spans 0 is
+  uninformative (neither pass nor fail);
+- train vs out-of-time diagnostics (`evaluate3.generalization`) for FLOWD, DEPTH_SHUF and FLOW: forward pinball on the
+  run's fixed training rows, the validation tail and the out-of-time block, LIN's on the same rows, the gap, the
+  skill over LIN on training rows (underfit when negative) and the out-of-time / train ratio over LIN's;
+- per-epoch learning curves (train and validation forward pinball at span 1 on fixed rows; `train.py` epoch
+  `curves`, report only), the best epoch, whether it is the cap, and whether validation rose while train fell after it.
+
+The gate (`stage_a3.smoke_gate_reasons_v32`, fail closed) STOPs before any fold, terminal for the run id, on v3.1's
+items (FLOWD s0 below LIN, z collapse) and on: the depth swap test failing on FLOWD s0 (next section; the trained
+DEPTH_SHUF is reported); a window whose whole 90% interval is below 0 against LIN; underfit (FLOWD's train pinball above
+LIN's on the same rows, or the cap, not patience, ended its run); out-of-time / train
+ratio over LIN's above `max_oot_ratio_over_lin` = 1.06 (every measured run sat at 1.014-1.033 with train and validation falling together; 1.06 allows about twice the largest excess).
+
+### The depth control (lead decision, reviewed)
+
+The trained DEPTH_SHUF arm no longer gates on its own; the **depth swap test** does (`decision.depth_swap`,
+`evaluate3.swap_test`): every trained FLOWD seed scored on the fold's test rows with its real depth and with the
+donor's depth (another session, same decision minute; the DEPTH_SHUF donor rule), forward and reverse; PASS needs
+the one-sided 5% lower bound > 0 and every seed positive in both directions, and the forward point >= 0.005 (the
+DEPTH_SHUF SESOI as a size floor). FLOWD must also not be confidently worse than the trained DEPTH_SHUF, and FLOWD
+over FLOW (information value) still gates. The independent review (round 3) adjudicated this as a narrower claim, not
+a more precise test of the same one: it measures reliance on which session's depth the model is fed. A model that
+ignores depth, or reads only its presence, fails it (skill exactly 0; `test_swap_test_fails_a_model_that_does_not_read_depth_content`),
+but it cannot by itself separate the minute's book from a session/regime fingerprint or from the penalty of depth
+that disagrees with the tokens, and its reverse direction is near-mechanical. Two reported diagnostics address those
+limits: the shifted swap (the same session's depth 30 minutes earlier) and FLOW against FLOWD fed the donor's depth.
+Disclosure: this replaces a pre-registered primary after flow-v3b's fold-0 loss to DEPTH_SHUF.
+
+### Budget scaled to data
+
+Frozen runs (`training`): max_epochs 40 and patience 5 on the fit data's chronologically last validation tail, the
+best-validation-epoch state kept, an epoch covering `epoch_rows_fraction` = 0.2 of the fold's training rows
+(`stage_a3.fold_budget_v32`, inside `steps_per_epoch_bounds`). A fold refuses before training if 40 x (steps x the
+smoke's seconds per step + its evaluation and learning-curve seconds) + end-of-run seconds exceeds 1.5 x
+`budget_hours_per_run` (8.0 h), so the clock never binds before the cap: fold B (about 240-260k training rows, about
+400 steps per epoch at about 1.5 s) is up to about 8 h. The smoke's underfit check STOPs when the cap, not patience,
+ended FLOWD s0's run (it used every epoch and its best epoch is within `patience` of the cap).
+
+### Attempts (foldA_inner, seed 0 unless stated; stride 2; v3.1 budget 91 steps x 12 epochs)
+
+One lever per attempt, each on top of v3.1's configuration; DEPTH_SHUF trained under the same lever (paired); FLOW
+and LIN shared (no depth module). Skill = 1 - pinball(FLOWD) / pinball(control) on r0_1, out-of-time block.
+
+| attempt | seed | FLOWD vs DS [90%] / worst window | vs LIN / worst window | vs FLOW / worst window | worst regime slice vs LIN | rank | train / OOT pinball (LIN) | skill vs LIN on train | OOT/train over LIN | best epoch (cap?) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| BASE (v3.1 presentation) | 0 | +0.001 [-0.005, +0.008] / -0.023 (loses 2022-10-b) | -0.004 [-0.016, +0.007] / -0.054 (loses 2022-10-b) | +0.004 [-0.003, +0.011] / -0.018 (loses 2022-10-b) | -0.037 | 25.07 | 0.1064 / 0.1115 (0.1084 / 0.111) | +0.019 | 1.0238 | 11 (True) |
+| Q hidden queue flow* | 0 | -0.018 [-0.027, -0.008] / -0.042 (loses 2022-11-b, 2022-12-a, 2022-12-b) | -0.024 [-0.033, -0.016] / -0.040 (loses 2022-10-a, 2022-10-b, 2022-11-b, 2022-12-a) | - | -0.039 | 19.03 | 0.1091 / 0.1137 (0.1084 / 0.111) | -0.006 | 1.0177 | 7 (False) |
+| LR5 linear relative best sizes | 0 | -0.016 [-0.026, -0.007] / -0.054 (loses 2022-10-b, 2022-11-a) | -0.000 [-0.011, +0.010] / -0.036 (loses 2022-10-b) | +0.008 [+0.001, +0.016] / -0.001 | -0.030 | 24.75 | 0.1069 / 0.111 (0.1084 / 0.111) | +0.014 | 1.0143 | 11 (True) |
+
+\* Q: hidden-minute queue flow; its DEPTH_SHUF comparison is against BASE's trained DEPTH_SHUF (unpaired: Q was stopped
+before its own); excluded by the leak rule (Research applied). Every run: foldA_inner, stride 2 (55,192 training
+rows), v3.1's budget (91 steps x 12 epochs, patience 3). Best epochs: BASE FLOWD 11, DEPTH_SHUF 11, FLOW 10; LR5 FLOWD 11,
+DEPTH_SHUF 8; Q FLOWD 7. Every run whose best epoch was 11 was stopped by the cap (underfit by the clock), so these
+comparisons are not conclusive: the owner raised the cap to 40 epochs with patience 5, the 40-epoch reruns were
+stopped by the freeze decision, and R30 / L5 were not run. Windows: half-month blocks of the out-of-time block
+(2022-10-06..12-30); a window "loses" when its whole 90% interval is below 0.
+
+
+### Research applied
+
+Each paper: what it says, the design decision it drove, the attempt and number that tested it, and the outcome.
+
+- **Cont, Kukanov & Stoikov 2014 (arXiv 1011.6402), "The price impact of order book events".** Over short intervals the
+  mid-price change is about linear in the order-flow imbalance (OFI) at the best quotes, with a slope inversely
+  proportional to the depth at the best quotes; the relation survives when only events that do not change the best
+  price are counted.
+  - Earlier versions (kept): OFI and AD are baselines and reverse targets, never inputs (`ofi.py`, cases checked by
+    hand and against an event-by-event reference); the parity baselines LIN_OFI_P / LIN_OFI_DEPTH_P read only what
+    the forward view has (OFI from end-of-minute touch sizes, delta / AD_P) while the paper's in-span OFI is a reported
+    ceiling; the "learn it, don't beat it" rule (non-inferiority to LIN_OFI_DEPTH_P at 2% of its own skill); the
+    1/depth impact-slope check (slope of the predicted median move on OFI by AD quintile tracks the realized slope);
+    the time-bin alignment checks (`test_token_minute_k_is_minute_t_minus_64_plus_k`, the OFI window tests).
+  - v3.2 lever **Q** (the exclusion test): re-admit, in hidden minutes only, the same-level queue add/remove at the
+    unchanged best quote. Rule written before measuring (temp record, quoted in the contract): the original gate
+    (standalone < 0.05, gain < 0.01), else the purpose test (invariance, path control >= 0.5, reviewer adjudication).
+    Measured on fold-0 fit data: standalone R^2 0.365, gain over [hidden delta + 5-s aggressor] 0.091 (fails the
+    gate); gain over that plus the zeroed path information 0.071 (ratio 0.78); invariance tests pass by
+    construction. The independent review adjudicated it an EFFECT: the channel exists only while the touch persists
+    (an emptied level is a death, a new one a birth), so its signed imbalance scales with the ticks moved (a synthetic
+    up-walk of 2 / 5 ticks gives +54 / +165, the down-walk -54 / -165), `rem` mixes cancels with the fills already in
+    delta, and it would break the parity of every LIN baseline and turn `ofi_from_zf` into a pass-through. Attempt
+    (foldA_inner, FLOWD s0 only, stopped before its DEPTH_SHUF): FLOWD vs LIN -0.024 [-0.033, -0.016], stopped by patience at epoch 7 (not cap-limited). **Excluded** (`check_model_options`
+    refuses it); hidden-minute depth stays all zero.
+- **The atsez/lob-order-flow-imbalance replication.** Reproduces the OFI regression and scales impact by depth measured
+  relative to normal: OFI over a causal trailing 300-second mean of best-level depth.
+  - v3.2 lever **R30**: every depth size over its own causal trailing 30-minute level (per session, channel and bin;
+    `dataset3.relative_denominators`), log scale. Input shift first (inputs only): with the 2021-fitted v3.1 scale the
+    near-touch book (log book_rel) sat 0.79 SD below 2021 in 2022 (touch 0.28 SD); relative to its trailing level it
+    is 0.11 SD (touch 0.02), and the share of values outside 2021's 0.5-99.5% range drops to about 1-2%. Attempt:
+    not run to completion (its 12-epoch FLOWD finished; its DEPTH_SHUF and the 40-epoch rerun were stopped by the freeze). **Not pursued:** H0 found no 2021->2022 shift behind the fold-0 loss (training variance), which removes the reason for it.
+  - v3.2 lever **LR5** (with Gould & Bonart): the best bid and ask sizes over their causal trailing 5-minute level,
+    LINEAR (two extra touch-series channels, capped at 20x), beside the log channels. Attempt: FLOWD vs its trained DEPTH_SHUF -0.016 [-0.026, -0.007], vs LIN -0.000 [-0.011, +0.010], vs FLOW +0.008 [+0.001, +0.016] (12 epochs, FLOWD at the cap). **Not kept.**
+- **Gould & Bonart 2016 (arXiv 1512.03492), "Queue imbalance as a one-tick-ahead price predictor".** The imbalance of
+  the best queues predicts the next mid move, with the power concentrated at extreme imbalance. Decision: the
+  imbalance itself is a hand feature and is not added; the span-start best-level sizes reach the model linearly
+  (lever LR5) so the network can form it. Tested by LR5 above.
+- **Multi-level OFI (Xu, Gould & Howison).** Levels beyond the first add explanatory power with sharply diminishing
+  returns; most is in the first few levels. v3.2 lever **L5**: depth restricted to the first 5 levels per side from
+  the touch (book and persisting-level flux) plus the touch series; the +-64-bin vwap-frame block is zeroed (fewer
+  effective inputs: the overfitting lever). Attempt: not run (the owner froze one design before its attempt).. **Not pursued.**
+
+
+### Data-scaling check (information only)
+
+Skipped for now (owner); it can run later as information only (25 / 50 / 100% of foldA_inner's fit sessions, nested, seed 20261217, stride 1; FLOWD and DEPTH_SHUF seed 0).
+
+### Chosen configuration
+
+One design, with depth, fully trained (owner, 2026-12-17): v3.1's C4 configuration (alpha init 1.0, the linear delta
+channel, VICReg var 0.3 / cov 0.03), the depth module as is (every presentation lever off), max_epochs 40 / patience 5,
+the rows-scaled budget, the walk-forward from 2020-12-01 on the extended corpus. Why: the swap test showed the base
+design reads depth content out of time (+0.015 [+0.008, +0.023]); H0 found no 2021->2022 shift (training variance),
+removing the main reason for R30; every base attempt was cut at the 12-epoch cap, so its tie with LIN is
+inconclusive.
+
+Settings sweep (contract `settings_sweep`; `scripts/chronos/chronos2_flow_cause_sweep.py`, `flow_cause/sweep32.py`):
+24 Optuna TPE trials on foldA_inner (seed 0, stride 2, median pruner after 8 epochs; trial 0 the base design) over the
+learning rate (0.3x-3x), LoRA rank {4, 8, 16}, VICReg var [0.1, 1.0] / cov [0.01, 0.1], dropout [0, 0.2] on the token
+embedding, depth-module width {0.5x, 1x, 2x} and the span-1 weight [0.4, 0.8]; objective = worst half-month window's
+forward skill over LIN + the forward swap skill, infeasible below rank 16, when the cap ended the run, or above the
+overfit cap. The top 5 feasible trials are re-scored with seed 1 (pick = best two-seed mean), the pick confirmed with
+seed 2 at stride 1, and written into the contract with the study summary here. Pre-registered: the walk-forward runs
+ONCE on the chosen settings; no retuning after any 2023-2025 result.
+
+### Running v3.2
+
+Same arguments as v3.1 plus the extended data dir and caches, `--contract-version v3_2` and a new run id. The builder
+refuses a corpus that does not reach `splits.fit_start` (2020-12-01) or a gating fold with fewer than 400 training
+sessions, so the pre-extension data dir is refused.
+
+```bash
+cd <REPO_DIR>
+export HF_HOME=<HF_HOME> HF_HUB_OFFLINE=1
+COMMON=(--data-dir <EXTENDED_DATA_DIR> --l1-parquet <ORDERBOOK_PARQUET_DIR> --reuse-cache-dir <EXTENDED_CACHE_ROOT>)
+# 1. the settings sweep (foldA_inner only), then the re-score, the confirmation and the summary; resumable
+.venv/bin/python -I scripts/chronos/chronos2_flow_cause_sweep.py search --n-trials 24 --study-dir <STUDY_DIR> --work-dir <WORK_DIR> "${COMMON[@]}"
+.venv/bin/python -I scripts/chronos/chronos2_flow_cause_sweep.py rescore --top 5 --study-dir <STUDY_DIR> --work-dir <WORK_DIR> "${COMMON[@]}"
+.venv/bin/python -I scripts/chronos/chronos2_flow_cause_sweep.py confirm --study-dir <STUDY_DIR> --work-dir <WORK_DIR> "${COMMON[@]}"
+.venv/bin/python -I scripts/chronos/chronos2_flow_cause_sweep.py summary --study-dir <STUDY_DIR> --work-dir <WORK_DIR> "${COMMON[@]}"
+# 2. after the pick is written into the contract: the smoke (foldA_inner gate), then the walk-forward, once
+ARGS=(--work-dir <WORK_DIR> "${COMMON[@]}" --contract-version v3_2)
+.venv/bin/python -I scripts/chronos/chronos2_ssl_flow_cause.py run --stage A --smoke-only --run-id <RUN_ID> "${ARGS[@]}"
+nohup .venv/bin/python -I scripts/chronos/chronos2_ssl_flow_cause.py run --stage A --run-id <RUN_ID> "${ARGS[@]}" \
+  > "<WORK_DIR>/<RUN_ID>.out" 2>&1 &
+```
+
+After the smoke read `power_A`: `depth_swap` (forward and reverse), `scorecard.pairs.LIN` (worst window and its
+interval), `generalization_FLOWD_seed0` (train vs out of time, best epoch, cap) and `collapse_FLOWD_seed0`.
+
+### Bring your own data
+
+No market data is in the repository. `configs/flow_cause/` holds contracts, the retention reference (the embedding
+of a synthetic fixture, `price_cache.retention_fixture()`) and `depth_check_reference.json` (per-day aggregate match
+rates of the book reconstruction check: counts and fractions only). The tests use synthetic fixtures only
+(`tests/flow_cause_synthetic.py`). Caches, checkpoints and run outputs are written under `--work-dir` and never
+committed.
+
+Every location is an argument or an environment variable (fallbacks in brackets, relative to `--data-dir` or the repo):
+
+| What | CLI | Env | Fallback |
+|---|---|---|---|
+| data dir | `--data-dir` | `FFM_FLOW_DATA_DIR` | `<repo>/data` |
+| 1-minute bars CSV | `--price-csv` | `FFM_FLOW_PRICE_CSV` | `<data-dir>/NQ_1min.csv` (+ `.manifest.json` beside it) |
+| per-day flow store | `--store-root` | `FFM_FLOW_STORE_ROOT` | `<data-dir>/derived/NQ` |
+| order-book parquet root | `--l1-parquet` | `FFM_FLOW_L1_PARQUET` | `<data-dir>/nq_l2_parquet` |
+| work dir (caches, runs) | `--work-dir` | `FFM_FLOW_WORK_DIR` | `<repo>/temp/chronos2_flow_cause` |
+| read-only cache roots | `--reuse-cache-dir` (repeatable) | - | none |
+| Chronos-2 Small snapshot | `--base-snapshot` | `FFM_FLOW_BASE_SNAPSHOT` | `$HF_HOME/hub/models--autogluon--chronos-2-small/snapshots/<rev>` |
+| Mask parent checkpoint | `--parent-dir` | `FFM_FLOW_PARENT` | `<repo>/checkpoints/chronos2_mask_full` |
+
+`test_cli_reads_only_the_paths_it_is_given` runs the CLI on a synthetic tree in a temp dir with every path passed and
+asserts that every file it opens is under those paths (or the repo's contracts and source).
+
+Input schema:
+
+- **1-minute bars CSV:** columns `datetime,open,high,low,close,volume`; `datetime` is the bar OPEN in UTC
+  (`2021-04-25 22:00:00+00:00`), strictly increasing, back-adjusted continuous contract; a manifest JSON beside it
+  (`<csv>.manifest.json`) whose `output_sha256` is the CSV's sha256 (checked at preflight).
+- **Flow store** (`--store-root`, format 5): `manifest.json` (`flow.days`, per-day `contract`, `gaps.l1`/`gaps.l2`),
+  `flow/<day>.json.gz` with per-minute `t, bv, sv, volume, trades, vwap, high, low, maxPrint, sizes, vap, sideless,
+  auction, l1Events` (`store.py`), and `days/<day>.json.gz` naming each day's L1/L2 parquet file and row group.
+- **Order-book parquet** (`--l1-parquet`): `l1/` and `l2/` monthly files, one row group per ET day. L1 columns
+  `ts, type, price, vol` (type 0 bid quote, 1 ask quote, 2 trade); L2 columns `ts, side, price, vol, depth, act`; `ts` in UTC
+  microseconds.
+
+Instrument assumptions. Parameters: every path above, the contract's `universe` dates, `splits.fit_start`, the fold
+dates, spans, decision window and every training and evaluation number. NQ-specific constants in code (not cheap to
+lift; change them in one place for another instrument): `store.TICK = 0.25`, the ET clock (`store.ET`,
+America/New_York), the 08:00-16:00 ET minute grid and RTH decisions 09:35-16:00 (`features.py`: `GRID_START`,
+`GRID_MINUTES`, `RTH_START_INDEX`, `FIRST_DECISION`, `LAST_DECISION`), the CSV contract-code rule
+(`store.csv_contract_code`, `NQ` + month + year digit), the CSV load boundary (`Runner.bars`, 2025-12-01) and the
+default file names (`NQ_1min.csv`, `derived/NQ`, `nq_l2_parquet`).
+
+Check the book reconstruction on your own data first (positive control; writes aggregate match rates only):
+
+```bash
+.venv/bin/python -I scripts/chronos/chronos2_flow_cause_depth_check.py --parquet <ORDERBOOK_PARQUET_DIR> \
+  --days 2021-03-11 2021-06-15 --out <WORK_DIR>/depth_check.json
+```
+
+Extending the corpus backward from your own order-book parquet (`scripts/chronos/chronos2_flow_cause_data_ext.py`,
+`futures_foundation/flow_data_ext/`; every path an argument): `bars` groups prints into open-labelled 1-minute bars
+over Globex hours, back-adjusts them by offset(old) = offset(new) + spread at each roll, validates them against the
+existing CSV on an overlap window and refuses to write if the pre-registered agreement gate fails; `store` merges the
+replay stores; `datadir` lays out `<dir>/NQ_1min.csv` (+ manifest) and `derived/NQ`; `caches` and `price` build the
+feature, depth, OFI and price caches for the new universe (new identities, so nothing is silently reused).
+
+Compare its rank and hand-off match rates with `configs/flow_cause/depth_check_reference.json` (rank match about
+0.999 at every depth for a sound book).
 
 
 ## Order-book reconstruction (v3)

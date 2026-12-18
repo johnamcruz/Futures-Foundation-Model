@@ -387,8 +387,13 @@ class Runner:
     def backbone_factory(self, contract: dict):
         from futures_foundation.finetune.classifiers.chronos2.flow_cause.model import load_flow_backbone
         parent = contract["parent"]
+        options = contract.get("model", {}).get("options") or {}
+        lora = None
+        if "lora_rank" in options:                     # contract v3.2: the flow LoRA rank is a frozen setting
+            from futures_foundation.finetune.classifiers.chronos2.flow_cause.model3 import lora_config
+            lora = lora_config(options)
         return lambda: load_flow_backbone(self.paths.parent, self.device, parent["base_revision"],
-                                          self.paths.base_snapshot)
+                                          self.paths.base_snapshot, lora=lora)
 
     def train_unit(self, contract, stage_dir: Path, fold_id: str, arm: str, seed: int, builder,
                    budget: dict, info: dict, warm=None, trainer=None):

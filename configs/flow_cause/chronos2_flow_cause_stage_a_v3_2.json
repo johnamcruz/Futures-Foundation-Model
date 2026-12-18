@@ -130,7 +130,10 @@
       "depth_relative_minutes": 0,
       "depth_levels": 0,
       "depth_linear_relative_minutes": 0,
-      "hidden_touch_queue": false
+      "hidden_touch_queue": false,
+      "lora_rank": 8,
+      "dropout": 0.0,
+      "depth_width": 1.0
     }
   },
   "training": {
@@ -468,5 +471,38 @@
       "tested": "not run (queue stopped by the owner's freeze decision before its attempt)",
       "kept": "not pursued; the frozen design keeps the depth module as is"
     }
-  ]
+  ],
+  "settings_sweep": {
+    "protocol": "Optuna TPE (seed 20261217) on foldA_inner only (fold A's fit data, 2020-12-01..2022-12-30; its last 63 trading days out of time); nothing from 2023 on. scripts/chronos/chronos2_flow_cause_sweep.py, logic in flow_cause/sweep32.py. 24 trials with seed 0 at stride 2 (iteration only), trial 0 the base design; median pruner on the per-epoch validation pinball after 8 epochs; max_epochs 40 / patience 5; one job on the GPU. Then the top 5 feasible trials re-scored with seed 1; the pick is the best mean of seeds 0 and 1 among trials feasible on both; then the pick confirmed with seed 2 at stride 1",
+    "space": {
+      "learning_rate": "log [9e-5, 9e-4] (0.3x-3x of 3e-4)",
+      "lora_rank": [
+        4,
+        8,
+        16
+      ],
+      "vicreg_var": [
+        0.1,
+        1.0
+      ],
+      "vicreg_cov": [
+        0.01,
+        0.1
+      ],
+      "dropout": [
+        0.0,
+        0.2
+      ],
+      "depth_width": [
+        0.5,
+        1.0,
+        2.0
+      ],
+      "span1_weight": "[0.4, 0.8], spans 2, 3, 5 share the rest equally"
+    },
+    "objective": "maximise the worst half-month window's forward skill of FLOWD over LIN on the out-of-time block plus the forward depth swap skill; the reverse swap skill is an attribute",
+    "hard_constraints": "effective rank of z_f >= 16; the cap did not end the run (patience-aware); out-of-time/train pinball ratio over LIN's <= max_oot_ratio_over_lin; otherwise the trial is infeasible (value -inf)",
+    "status": "model.options (lora_rank, dropout, depth_width), training.learning_rate / span_weights and objective.weights vicreg_var / vicreg_cov hold the base design (v3.1 C4) until the sweep's confirmed pick is written here, with the study summary in docs/chronos2_flow_cause_ssl.md (v3.2); that edit changes the contract sha and needs a new run id",
+    "preregistration": "the walk-forward (smoke, folds A and B, fold 0 reported, then fold C's single look and the final run) runs ONCE on the chosen settings; no retuning after any 2023, 2024 or 2025 result is seen"
+  }
 }
