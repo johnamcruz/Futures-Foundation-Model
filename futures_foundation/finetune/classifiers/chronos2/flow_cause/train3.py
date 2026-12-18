@@ -174,6 +174,7 @@ class StageA32Family(StageA3Family):
     runs keep StageA3Family unchanged."""
     save_fit_q = True
     SWAP_OF = {"FLOWD": "DEPTH_SHUF", "DEPTH_SHUF": "FLOWD"}
+    SHIFT_MINUTES = 30        # the shifted swap: own session, 30 minutes earlier (causal; t - 64 - 30 >= 0 from 09:35)
 
     @staticmethod
     def predict_and_save(model, builder, out_dir, arm, device, fit_idx, family):
@@ -185,6 +186,13 @@ class StageA32Family(StageA3Family):
             with np.load(path) as data:
                 arrays = {k: data[k] for k in data.files}
             arrays["test_q_swap"], arrays["test_rev_swap"] = out["q"], out["rev"]
+            if arm == "FLOWD":       # the shifted swap (reported): the same session's depth SHIFT_MINUTES earlier
+                builder.depth_shift = StageA32Family.SHIFT_MINUTES
+                try:
+                    shifted = infer3(model, builder, "test", idx, "FLOWD", device, span=1)
+                finally:
+                    builder.depth_shift = 0
+                arrays["test_q_shift"], arrays["test_rev_shift"] = shifted["q"], shifted["rev"]
             _atomic_npz(path, **arrays)
 
     @staticmethod

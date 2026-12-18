@@ -446,6 +446,8 @@ class Builder3:
         block is zero in hidden minutes (``HIDDEN_DEPTH_KEPT`` is empty: the pre-registered gate)."""
         d = self.d
         minutes = (t - WINDOW)[:, None] + np.arange(WINDOW)[None, :]
+        # v3.2 diagnostic only (the shifted swap): the same session's depth from ``depth_shift`` minutes earlier
+        minutes = np.maximum(minutes - int(getattr(self, "depth_shift", 0)), 0)
         take = lambda key: d[key][src[:, None], minutes].astype(np.float64)
         den = (lambda key: None) if self.rel_den is None else (lambda key: self.rel_den[key][src[:, None], minutes])
         log = lambda key: depth_log(key, take(key), den(key))

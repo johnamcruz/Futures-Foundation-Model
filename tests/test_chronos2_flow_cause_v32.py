@@ -112,14 +112,14 @@ def test_v32_power_records_flowd_over_depth_shuf(monkeypatch):
     losses = {"FLOWD": np.full(40, 0.9), "DEPTH_SHUF": np.full(40, 1.0)}
     monkeypatch.setattr(stage_a3, "forward_loss", lambda fold_dir, builder, arm, seed: losses[arm])
     seen = {}
-    monkeypatch.setattr(evaluate3, "swap_test", lambda fold_dir, builder, seeds, draws, arm="FLOWD":
+    monkeypatch.setattr(evaluate3, "swap_test", lambda fold_dir, builder, seeds, draws, arm="FLOWD", sesoi=0.0:
                         seen.setdefault("swap", []).append((arm, list(seeds))) or
                         {"forward": {"point": 0.01, "lower": 0.001}, "reverse": {"point": 0.02, "lower": 0.01}})
     monkeypatch.setattr(evaluate3, "scorecard", lambda fold_dir, builder, pairs, draws: seen.setdefault("pairs", pairs)
                         and {"pairs": {k: {"worst_window_upper": 0.01} for k in pairs}})
     monkeypatch.setattr(evaluate3, "generalization", lambda fold_dir, builder, arm, seed, max_epochs, patience:
                         {"arm": arm, "underfit": False, "oot_ratio_over_lin": 1.0, "best_at_cap": False,
-                         "max_epochs": max_epochs})
+                         "max_epochs": max_epochs, "patience": patience})
 
     class _B:
         class tab:
@@ -133,6 +133,7 @@ def test_v32_power_records_flowd_over_depth_shuf(monkeypatch):
     assert seen["swap"] == [("FLOWD", [0]), ("DEPTH_SHUF", [0])] and out["tests"]["DEPTH_SHUF"]["gating"] is False
     assert {out[f"generalization_{a}_seed0"]["arm"] for a in ("FLOWD", "DEPTH_SHUF", "FLOW")} == {"FLOWD", "DEPTH_SHUF", "FLOW"}
     assert out["generalization_FLOWD_seed0"]["max_epochs"] == contract["training"]["max_epochs"]
+    assert out["generalization_FLOWD_seed0"]["patience"] == contract["training"]["patience"]
     assert smoke_gate_reasons_v32(contract, out) == []
 
 
@@ -273,7 +274,8 @@ def test_v32_changes_only_the_recorded_keys():
     assert d32.pop("ofi_cache").startswith(d31.pop("ofi_cache")) and d32 == d31     # a note added, nothing changed
     assert v32["universe"] == v31["universe"] | {"data_start": "2020-12-01"}
     sp31, sp32 = copy.deepcopy(v31["splits"]), copy.deepcopy(v32["splits"])
-    for k in ("folds", "fit_start", "fit_start_note", "walk_forward", "min_gating_fit_calendar_days"):
+    for k in ("folds", "fit_start", "fit_start_note", "walk_forward", "min_gating_fit_calendar_days",
+              "min_gating_train_sessions"):
         sp32.pop(k)
     sp31.pop("folds")
     assert sp32 == sp31
@@ -291,9 +293,18 @@ def test_v32_changes_only_the_recorded_keys():
     assert "foldA_inner" in dec.pop("smoke_power") and v31dec.pop("smoke_power")       # restated: recorded only
     swap_rule = dec.pop("depth_swap")
     assert "lower bound > 0 AND every FLOWD seed" in swap_rule["rule"] and "-0.022" in swap_rule["reason"]
+    assert "RELIANCE" in swap_rule["reason"] and "not claimed" in swap_rule["reason"] and "SHIFTED" in swap_rule["rule"]
+    assert "DEPTH_SHUF" not in dec.pop("fold_pass").split("superiority")[1].split(";")[0]          # no longer a primary
+    ff, ff31 = dec.pop("fail_fast"), v31dec.pop("fail_fast")
+    assert ff.pop("v32") and ff == ff31
+    v31dec.pop("fold_pass")
     assert dec == v31dec
     changed = {"max_epochs": 40, "patience": 5, "budget_hours_per_run": 8.0}
     for key in v31["training"]:
+        if key == "fail_fast":
+            a, b = dict(v32["training"][key]), dict(v31["training"][key])
+            assert "patience 5" in a.pop("early_stopping") and b.pop("early_stopping") and a == b
+            continue
         assert v32["training"][key] == changed.get(key, v31["training"][key]), key
     assert set(v32["training"]) - set(v31["training"]) == {"epoch_rows_fraction", "budget_note"}
     assert v32["splits"]["train_stride_minutes"] == 1 and "train_stride_minutes" not in v32["training"]  # all minutes
@@ -326,7 +337,8 @@ def _v32_metrics(fwd=None, rev=None, ds_upper=(0.01, 0.01)):
     m, reports = _passing_metrics()
     m["contract_version"], m["learned_it"]["gating"] = "v3.2", list(evaluate3.LEARNED_V31)
     f, r = fwd or _swap(), rev or _swap(0.05, 0.02)
-    m["depth_swap"] = {"forward": f, "reverse": r, "outcome": "PASS" if f["outcome"] == r["outcome"] == "PASS" else "FAIL"}
+    m["depth_swap"] = {"forward": f, "reverse": r, "outcome": "PASS" if f["outcome"] == r["outcome"] == "PASS" else "FAIL",
+                       "sesoi_forward": 0.005}
     m["depth_shuf_trained"] = {d: {"upper": u, "confidently_worse": u < 0} for d, u in zip(("forward", "reverse"), ds_upper)}
     return m, reports
 
@@ -963,3 +975,126 @@ def test_gating_folds_must_be_ordered_walk_forward_windows():
         mutate(c["splits"]["folds"])
         with pytest.raises(RuntimeError):
             fold_plan_v32(c)
+
+
+
+# ------------------------------------------------------------------ review round 3: swap wiring and diagnostics
+def test_swap_predictions_use_the_donor_batch_and_the_shifted_window(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from futures_foundation.finetune.classifiers.chronos2.flow_cause import train3
+    assert train3.StageA32Family.SWAP_OF == {"FLOWD": "DEPTH_SHUF", "DEPTH_SHUF": "FLOWD"}
+    assert train3.StageA32Family.SHIFT_MINUTES == 30
+    calls = []
+
+    def fake_infer(model, builder, block, idx, arm, device, span=1, **k):
+        calls.append((arm, getattr(builder, "depth_shift", 0)))
+        return {"q": np.zeros((len(idx), 13)), "rev": np.zeros((len(idx), 10))}
+    monkeypatch.setattr(train3, "infer3", fake_infer)
+    monkeypatch.setattr(train3.StageA3Family, "predict_and_save", staticmethod(
+        lambda model, builder, out_dir, arm, device, fit_idx, family: np.savez(Path(out_dir) / "pred.npz", x=np.ones(1))))
+    builder = SimpleNamespace(tab=SimpleNamespace(rows={"test": {"s": np.zeros(5)}}), depth_shift=0)
+    train3.StageA32Family.predict_and_save(None, builder, tmp_path, "FLOWD", "cpu", None, train3.StageA32Family)
+    assert calls == [("DEPTH_SHUF", 0), ("FLOWD", 30)] and builder.depth_shift == 0
+    with np.load(tmp_path / "pred.npz") as d:
+        assert {"test_q_swap", "test_rev_swap", "test_q_shift", "test_rev_shift", "x"} == set(d.files)
+    calls.clear()
+    train3.StageA32Family.predict_and_save(None, builder, tmp_path, "DEPTH_SHUF", "cpu", None, train3.StageA32Family)
+    assert calls == [("FLOWD", 0)]
+
+
+def test_the_shifted_window_reads_the_same_session_earlier(built32):
+    import copy as cp
+    from futures_foundation.finetune.classifiers.chronos2 import flow_cause  # noqa: F401
+    _, _, on, off, _, _ = built32
+    b = off
+    idx = np.asarray([len(b.tab.rows["test"]["s"]) // 2])
+    rows = b.tab.rows["test"]
+    real = b.batch("test", idx, "FLOWD", spans=1)
+    b.depth_shift = 30
+    try:
+        shifted = b.batch("test", idx, "FLOWD", spans=1)
+    finally:
+        b.depth_shift = 0
+    from test_chronos2_flow_cause_v3_data import _rebuild  # noqa: F401
+    assert not np.array_equal(real["drel"], shifted["drel"]) and not shifted["drel"][:, 63].any()
+    d2 = {k: v.copy() for k, v in b.d.items()}
+    later = rows["t"][idx][:, None] - 30 + np.arange(0, 1)[None, :]       # minutes after the shifted window
+    for i, (s, t0) in enumerate(zip(rows["s"][idx], rows["t"][idx])):
+        d2["book_rel_end"][s, t0 - 31 + 1:] += 9.0                     # everything after the shifted window's end
+    b2 = type(b)(b.c, d2, b.tab)
+    b2.depth_shift = 30
+    np.testing.assert_array_equal(b2.batch("test", idx, "FLOWD", spans=1)["drel"][:, :, :2],
+                                  shifted["drel"][:, :, :2])
+
+
+def test_swap_test_needs_every_seed_lower_bound_and_size_floor(tmp_path):
+    from flow_cause_synthetic import make_builder3, make_corpus, make_depth
+    corpus = make_corpus()
+    b, _ = make_builder3(corpus, make_depth(corpus), options=dict(V32_OFF))
+    rows = b.tab.rows["test"]
+    y, n = rows["r0_sp"][:, 0], len(rows["s"])
+    truth = evaluate3.reverse_truth(b)
+    rng = np.random.default_rng(1)
+    q = lambda sd: np.sort(y[:, None] + rng.normal(0, sd, (n, 13)), 1)
+    r = lambda sd: truth + rng.normal(0, sd, truth.shape)
+    base_q, base_r = q(1.0), r(1.0)
+    good = [(q(0.5), r(0.5)), (q(0.5), r(0.5)), (q(1.02), r(0.5))]      # seed 2 slightly WORSE with real depth
+    for s, (gq, gr) in enumerate(good):
+        (tmp_path / f"FLOWD_seed{s}").mkdir()
+        np.savez(tmp_path / f"FLOWD_seed{s}" / "pred.npz", test_q=gq, test_q_swap=base_q, test_rev=gr, test_rev_swap=base_r)
+    out = evaluate3.swap_test(tmp_path, b, [0, 1, 2], draws=300)
+    assert out["forward"]["lower"] > 0 and not out["forward"]["all_seeds_positive"] and out["forward"]["outcome"] == "FAIL"
+    two = evaluate3.swap_test(tmp_path, b, [0, 1], draws=300)
+    assert two["outcome"] == "PASS"
+    floored = evaluate3.swap_test(tmp_path, b, [0, 1], draws=300, sesoi=10.0)
+    assert floored["forward"]["outcome"] == "FAIL" and floored["reverse"]["outcome"] == "PASS"
+    m, reports = _v32_metrics(fwd=_swap(point=0.004, lower=0.001))
+    m["depth_swap"]["sesoi_forward"] = 0.005
+    assert decision3.stage_a3_fold(m, reports)["outcome"] == "FAIL"                # below the size floor
+
+
+def test_trained_depth_shuf_fails_only_when_confidently_worse():
+    ok = evaluate3.trained_depth_shuf({"forward": {"point": -0.02, "lower": -0.04, "upper": 0.001},
+                                       "reverse": {"point": 0.1, "lower": 0.05, "upper": 0.2}})
+    assert ok["outcome"] == "PASS" and ok["forward"]["confidently_worse"] is False
+    bad = evaluate3.trained_depth_shuf({"forward": {"point": -0.02, "lower": -0.04, "upper": -0.001},
+                                        "reverse": {"point": 0.1, "lower": 0.05, "upper": 0.2}})
+    assert bad["outcome"] == "FAIL" and bad["forward"]["confidently_worse"] is True
+    nan = evaluate3.trained_depth_shuf({"forward": {"point": 0.0, "lower": 0.0, "upper": float("nan")},
+                                        "reverse": {"point": 0.1, "lower": 0.05, "upper": 0.2}})
+    assert nan["outcome"] == "FAIL"
+
+
+def test_swap_diagnostics_report_the_shift_and_the_mismatch(tmp_path):
+    from flow_cause_synthetic import make_builder3, make_corpus, make_depth
+    corpus = make_corpus()
+    b, _ = make_builder3(corpus, make_depth(corpus), options=dict(V32_OFF))
+    y = b.tab.rows["test"]["r0_sp"][:, 0]
+    n = len(y)
+    rng = np.random.default_rng(2)
+    q = lambda sd: np.sort(y[:, None] + rng.normal(0, sd, (n, 13)), 1)
+    real, donor, shift, flow = q(0.5), q(1.5), q(0.5), q(1.0)
+    for arm, arrays in (("FLOWD", {"test_q": real, "test_q_swap": donor, "test_q_shift": shift}), ("FLOW", {"test_q": flow})):
+        (tmp_path / f"{arm}_seed0").mkdir()
+        np.savez(tmp_path / f"{arm}_seed0" / "pred.npz", **arrays)
+    out = evaluate3.swap_diagnostics(tmp_path, b, [0], draws=100)
+    assert abs(out["shifted_swap_forward"]["point"]) < 0.05                       # same content: a fingerprint-free swap
+    assert out["flow_over_flowd_with_donor_depth"]["point"] > 0                   # wrong depth worse than none: mismatch
+
+
+def test_the_builder_applies_the_corpus_checks_and_power_passes_patience(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from futures_foundation.finetune.classifiers.chronos2.flow_cause import stage_a3
+    c = load_contract(V32)
+    late = SimpleNamespace(sessions=lambda contract: {"usable": ["2021-05-03"]})
+    with pytest.raises(RuntimeError, match="corpus starts"):
+        StageA32Hooks.builder(late, c, "A", None)
+    ok = SimpleNamespace(sessions=lambda contract: {"usable": ["2020-12-01"]})
+    short = SimpleNamespace(train=tuple(range(399)))
+    monkeypatch.setattr(stage_a3, "fold_builder3", lambda runner, contract, fold_id, override: ("b", short, {}, None))
+    with pytest.raises(RuntimeError, match="training sessions"):
+        StageA32Hooks.builder(ok, c, "A", None)
+    assert StageA32Hooks.builder(ok, c, "Ainner", {"id": "Ainner"})[1] is short    # the inner smoke split is exempt
+    enough = SimpleNamespace(train=tuple(range(400)))
+    monkeypatch.setattr(stage_a3, "fold_builder3", lambda runner, contract, fold_id, override: ("b", enough, {}, None))
+    assert StageA32Hooks.builder(ok, c, "B", None)[1] is enough

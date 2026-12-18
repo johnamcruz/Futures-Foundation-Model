@@ -73,7 +73,9 @@ def _decide(metrics: dict, run_reports: dict) -> dict:
         swap = metrics["depth_swap"]
         for direction in ("forward", "reverse"):
             t = swap[direction]
-            if not (t["outcome"] == "PASS" and t["lower"] > 0 and t["all_seeds_positive"] is True):
+            floor = swap["sesoi_forward"] if direction == "forward" else 0.0
+            if not (t["outcome"] == "PASS" and t["lower"] > 0 and t["all_seeds_positive"] is True
+                    and t["point"] >= floor):
                 reasons.append(f"depth swap {direction} (real vs donor depth, same model): LB {t['lower']:.4f}, "
                                f"per seed {t['per_seed']}: FAIL")
         ds = metrics["depth_shuf_trained"]

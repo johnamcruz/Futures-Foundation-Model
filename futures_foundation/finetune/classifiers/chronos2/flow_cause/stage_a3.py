@@ -362,6 +362,7 @@ def smoke_gate_reasons_v32(contract: dict, power: dict) -> list[str]:
             raise TypeError("collapse ok flag must be a bool")
         swap = {d: (_number(power["depth_swap"][d]["point"]), _number(power["depth_swap"][d]["lower"]))
                 for d in ("forward", "reverse")}
+        floor = _number(contract["evaluation"]["sesoi"]["forward"]["DEPTH_SHUF"])
         worst = {"LIN": _number(power["scorecard"]["pairs"]["LIN"]["worst_window_upper"])}
         gen = power["generalization_FLOWD_seed0"]
         underfit, at_cap, ratio = gen["underfit"], gen["best_at_cap"], _number(gen["oot_ratio_over_lin"])
@@ -370,7 +371,7 @@ def smoke_gate_reasons_v32(contract: dict, power: dict) -> list[str]:
     except (KeyError, TypeError, ValueError, AttributeError) as error:
         return reasons + [f"smoke gate: a v3.2 value is missing or malformed ({error!r}): fail closed"]
     for d, (point, lower) in swap.items():
-        if not (point > 0 and lower > 0):
+        if not (point > 0 and lower > 0 and (d == "reverse" or point >= floor)):
             reasons.append(f"smoke gate: depth swap {d} on foldA_inner: FLOWD seed 0 with the donor's depth explains no "
                            f"less (skill {point:.4f}, lower bound {lower:.4f}): the book's content is not read")
     for c, w in worst.items():
@@ -535,9 +536,16 @@ class StageA32Hooks(StageA31Hooks):
         gate = contract.get("decision", {}).get("smoke_gate", {})
         if "options" not in contract["model"] or gate.get("depth_shuf") is not True:
             raise RuntimeError("contract v3.2 needs model.options and decision.smoke_gate.depth_shuf = true (fail closed)")
-        fold_plan_v32(contract)                 # refuses a fold structure or fit window outside the contract's rule
+        gating, _ = fold_plan_v32(contract)     # refuses a fold structure or fit window outside the contract's rule
         check_corpus_start(contract, runner.sessions(contract)["usable"])
-        return fold_builder3(runner, contract, fold_id, override)
+        built = fold_builder3(runner, contract, fold_id, override)
+        floor = contract["splits"]["min_gating_train_sessions"]
+        if isinstance(floor, bool) or not isinstance(floor, int) or floor < 300:
+            raise RuntimeError(f"splits.min_gating_train_sessions {floor!r} must be an int >= 300 (fail closed)")
+        if override is None and fold_id in gating and len(built[1].train) < floor:
+            raise RuntimeError(f"gating fold {fold_id} has {len(built[1].train)} training sessions < {floor}: the corpus "
+                               "has holes inside the fit window (fail closed)")
+        return built
 
     @staticmethod
     def power(fold_dir: Path, builder, contract) -> dict:
@@ -550,7 +558,8 @@ class StageA32Hooks(StageA31Hooks):
         out["tests"]["DEPTH_SHUF"] = {"point": t["point"], "lower": t["lower"], "se": t["se"], "sesoi": sesoi,
                                       "power": power_at(sesoi, t["se"]), "n_days": t["n_days"], "gating": False}
         from .evaluate3 import swap_test
-        out["depth_swap"] = swap_test(fold_dir, builder, [0], draws=ev["bootstrap_draws"])
+        out["depth_swap"] = swap_test(fold_dir, builder, [0], draws=ev["bootstrap_draws"],
+                                      sesoi=ev["sesoi"]["forward"]["DEPTH_SHUF"])
         out["depth_shuf_fed_real_depth"] = swap_test(fold_dir, builder, [0], draws=ev["bootstrap_draws"], arm="DEPTH_SHUF")
         out["scorecard"] = scorecard(fold_dir, builder, {c: (("FLOWD", 0), (c, 0)) for c in ("LIN", "DEPTH_SHUF", "FLOW")},
                                      draws=ev["bootstrap_draws"])
