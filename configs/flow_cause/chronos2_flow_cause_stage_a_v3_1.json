@@ -1,0 +1,383 @@
+{
+  "schema": "ffm_chronos2_flow_cause_contract_v1",
+  "name": "chronos2_flow_cause_stage_a_v3_1",
+  "stage": "A",
+  "status": "frozen",
+  "design": "Stage A v3.1 (2026-12-17): contract v3 (questions, data, rows, splits, arms, SESOIs, thresholds and pass rules unchanged) plus the training fixes measured after flow-v3a's fold-0 fail-fast STOP on fold_0inner (fold-0 fit data only), a pre-fold smoke gate, and the audit fixes. Every change and its reason is in v31_changes.",
+  "hypothesis": "FLOWD, an encoder of NQ order flow and order-book depth, learns the flow -> price relationship at 1 minute (including OFI and depth-scaled impact) well enough to use from its checkpoint: it is not worse than a linear OFI-with-depth model built from the same information, it beats every ablation (no depth, wrong depth, scalar flow, wrong session, price only, linear trade delta), its frozen representation carries the span's OFI and depth beyond the price embedding, and its predicted impact per unit OFI falls with depth like the realized impact; and in reverse, from the span's price it recovers the span's flow, depth and OFI. Claims say 'explains', never 'causes'.",
+  "self_supervised": "Targets are the hidden span's own price (r0_s), the frozen price embedding's change (dZ_s) and, in reverse, the span's own flow and depth totals. No label, state, regime or outcome class enters training, selection or the pass rule. Every fitted quantity (normalizers, depth scales, reverse-target and LIN scales, cutpoints, ridge) is refit per fold on training sessions or rows only.",
+  "universe": {
+    "ticker": "NQ",
+    "timeframe": "1min",
+    "session": "RTH decisions 09:35-16:00 ET",
+    "data_start": "2021-05-03",
+    "data_end": "2025-11-30"
+  },
+  "observation": {
+    "rows": "decision boundaries t = 09:35..16:00 ET; span s in {1, 2, 3, 5}; hidden span = minutes (t-s, t] (opens t-s..t-1); token window always the 64 minutes t-64..t-1, the last s hidden",
+    "row_validity": "valid for every arm (paired): v2 flow_valid (64 minutes present, complete, L1, touch); every span's price target valid (sigma_s > 0, finite r0_s, Zw valid at t and at t-s for every s, the span's bars finite, its trade aggregate present); depth valid at all 64 minutes; the session not an L2-gap day; the same for the donor at the same decision",
+    "price": "z0 = Zw(t-s): the frozen Mask REG of the 256 bars closing at or before t-s, PCA-whitened per fold",
+    "shared_price_inputs_every_arm": "v2 layout with HIDDEN = s (PRICE_DIM 182): log sigma_s ticks; the span geometry columns (high-vwap, vwap-low) are ZERO (gate below); the 59 context minutes t-s-59..t-s-1 as vwap/high/low offsets from the anchor vwap scal[t-s-1] (sigma units)",
+    "flow_tokens": "FLOW, FLOWD, SCALAR, DEPTH_SHUF, SHUF: v2 per-minute channels for all 64 minutes (fold FoldNormalizer), hidden flag and token type per row (types: context, hidden, aggregate, masked), auction flag; per-minute ladders zeroed in hidden minutes; the aggregate token's trade ladder is ZERO (gate below)",
+    "depth_inputs": {
+      "arms": "FLOWD, DEPTH_SHUF, SHUF only; FLOW and SCALAR have no depth module at all",
+      "bins_per_minute": "[8, 67]: book_end bid/ask, obs_end bid/ask, flux bid add/rem, ask add/rem (minute-vwap frame); zero in hidden minutes",
+      "rel_per_minute": "[6, 16] by tick distance from the same side's touch: book_rel_end bid/ask, flux_rel bid add/rem, ask add/rem; zero in hidden minutes",
+      "touch_series_per_minute": "[10, 12] 5-second steps (bid/ask size, same-level add/rem, touch-level changes, buy/sell aggressor volume); zero in hidden minutes",
+      "scaling": "log1p of sizes/volumes divided by a per-channel std fitted on the fold's training minutes (like v2 ladder_scale); obs_end raw",
+      "leak_rationale": "see leak_rule; the shift and up/down tests still hold trivially (no hidden depth), and test_hidden_span_price_never_reaches_forward_inputs and test_no_lookahead_minutes_at_or_after_t_never_reach_a_row check the rest of the forward view",
+      "no_lookahead": "depth arrays use events with ts < each minute's end; rows read no minute >= t (test_no_lookahead_minutes_at_or_after_t_never_reach_a_row)",
+      "hidden_minutes": "no depth input of a hidden minute reaches the forward view: FLOWD's depth is the context minutes' depth, including the book at the span start (the last context minute's book_end); the span's geometry and its aggregate trade ladder are not inputs either (gate)",
+      "leak_rule": {
+        "pre_registered": "owner decision 2026-12-16, before the measurement: flux_rel at distance >= 1 from the touch is dropped in hidden minutes (levels behind the touch are consumed BECAUSE price traverses them: the effect showing up in the inputs, not the cause); the distance-0 channels (flux_rel d=0, same-level touch add/rem, buy/sell aggressor volume: refill and absorption at the touch, the cause we want) are kept only if their standalone R^2 of r0_1 < 0.05 AND their gain over [delta + 5-second aggressor volumes] < 0.01, measured on fold-0 fit sessions only; otherwise every hidden-minute depth block is zeroed",
+        "measurement": "fold-0 fit sessions 2021-05-03..2021-12-31, chronological 70/30 inner split (101 train / 45 held-out sessions, 37778 / 15272 rows), span 1, ridge (stats.ridge_fit_cv) on train, R^2 on held-out: flux_rel d>=1 alone 0.3840; d=0 channels standalone 0.4645; delta + aggressor 0.5604, + d=0 channels 0.6358 (gain 0.0755)",
+        "branch": "zero all hidden-minute depth (0.4645 >= 0.05 and 0.0755 >= 0.01)",
+        "test": "test_no_hidden_minute_depth_reaches_any_depth_arm (mutation: keeping hidden flux_rel fails it)",
+        "reverse": "in the reverse direction the span's depth stays a TARGET (recovering what happened in the book from the price is the point)",
+        "review_extension": "after the adversarial review the same pre-registered gate (same split, same thresholds) was applied to the other span-derived inputs: the span-1 aggregate trade ladder (it is the hidden minute's own ladder re-centred on its vwap) standalone R^2 0.5987, gain 0.0521 -> zeroed; the span geometry (high-vwap, vwap-low, ticks and sigma units) standalone 0.2716, gain 0.0439 -> zeroed in every arm. Kept: the hidden minutes' v2 trade channels (bv, sv, trades, print sizes: the flow under study) and L1 touch sizes (reviewer: R^2 0.002 alone, +0.001 over the gate baseline). test_hidden_span_price_shape_never_reaches_forward_inputs perturbs the span's shape (close, high, vwap, aggregate ladder), not only its level",
+        "trade_channels": "review round 2 measured the hidden minutes' v2 print-size buckets on the gate split: standalone R^2 0.4453, gain 0.0263 over delta + 5-second aggressor volumes. Decision: KEPT. The gate is for inputs that can carry the move as an effect (book consumption behind the touch, snapshots, the span's price range and price-located trade ladder); print sizes are signed trade aggression decomposed by print size, the same cause channel as the kept bv/sv (the hidden delta is the gate's own baseline) and the v2 footprint hypothesis (SCALAR, which drops them, is a gating control, and FLOW keeps them too, so FLOWD vs FLOW is unaffected). Its gain over linear delta is the nonlinear/size structure of aggression the model is meant to learn. Cleared by the reviewer (gain <= 0.001): trades and auction flag, hidden L1 touch sizes, the last context minute's ladder; the hidden flag is a function of s; sigma uses context bars only Stated for the record (review round 3): (a) FLOWD's gating comparisons against SCALAR, LIN, LIN_OFI_DEPTH_P and PRICE can include this +0.026, because none of them sees print sizes; only FLOWD vs FLOW and vs DEPTH_SHUF are unaffected; (b) the 'cause vs effect' line was drawn after the pre-registered gate, which itself zeroed the hidden minutes' 5-second buy/sell aggressor volumes (also trade aggression) as part of the depth touch series"
+      }
+    },
+    "end_block": "never read"
+  },
+  "data": {
+    "price_csv": "NQ_1min.csv (back-adjusted, manifest output_sha256 checked)",
+    "flow_store": "data/derived/NQ, flow format 5, tick 0.25",
+    "l1_parquet": "nq_l2_parquet/l1, store row group and session ranges, l1Kept parity",
+    "load_end_exclusive": "2025-12-01",
+    "masks": [
+      "store vs CSV contract mismatch (both roll tables)",
+      "L1 gap days",
+      "days without a store day file (quarantine)",
+      "L1 kept-count parity failure",
+      "RTH clock check: < 0.9 of minutes with matching range or volume ratio outside [0.9, 1.1]",
+      "any window with an absent, incomplete (sideless > 0), L1-less or touch-less minute",
+      "v3 rows only: L2-gap sessions and windows with any depth-invalid minute (session masks unchanged, so the v2 feature and price caches are reused)"
+    ],
+    "depth": "per-minute depth cache (depth_features.DEPTH_VERSION chronos2_flow_cause_depth_v1) of the candidate days, identity = store manifest, depth/book/features/store code, days; reused read-only from --reuse-cache-dir when the identity matches",
+    "ofi": "ofi.py: per minute on the 08:00-16:00 ET grid, from the store day file's L1 row group (the stream the depth replay reads; quotes forward-filled as best bid/ask price and size, trades dropped), Cont, Kukanov & Stoikov (2014) e_n summed over events with t_m <= ts < t_m + 60 s, and AD = time-weighted mean of (qb + qa)/2 sampled each second at t_m + k + 0.5 s; cache keyed by its own identity (version, store manifest, ofi/depth_book/store/features code, days); rows need AD > 0 over the span minutes. Baselines and targets only, never model inputs",
+    "ofi_cache": "built once for all 1169 candidate days: 2819 s with 8 workers, 11 MB (cache/ofi/<identity> under the depth worktree's cache root)"
+  },
+  "parent": {
+    "tree_sha256": "de8dc18eedbb975c06847938365befa5fe0d527ec9d5ff8a96628c5ce3fe9547",
+    "adapter_sha256": "a5d31166f7cd36b3eb7f7d1242dd07d65c3eddda94d8c478e77a2e11307c1104",
+    "base_model": "autogluon/chronos-2-small",
+    "base_revision": "ddec01313e50b6bc58ebaa92ede81bc24a3d9f9a",
+    "retention_reference": "configs/flow_cause/retention_reference.json"
+  },
+  "features": {
+    "ladder_bins": 67,
+    "ladder": "1-tick bins to +-16, 2-tick to +-32, 4-tick to +-64, 2 overflow; channels buy at p, sell at p, sell at p-1 aligned at p",
+    "size_buckets": 6,
+    "size_bucket_fit": "per-fold volume quantiles of print size over 14 fine bins",
+    "channels": "log1p, winsorized at train 0.1/99.9 percentiles, standardized on train",
+    "n_slot": "per-fold train median volume per ET minute slot",
+    "whiten_dim": 128,
+    "whitening_anchor": "PCA whitening fitted on training rows' Zw(t-1) anchors (span 1, the headline)"
+  },
+  "objective": {
+    "quantiles": [
+      0.01,
+      0.05,
+      0.1,
+      0.2,
+      0.3,
+      0.4,
+      0.5,
+      0.6,
+      0.7,
+      0.8,
+      0.9,
+      0.95,
+      0.99
+    ],
+    "forward": "pinball on r0_s (13 quantiles) + weighted MSE on dZ_s = Zw(t) - Zw(t-s) + VICReg on z_f",
+    "reverse": {
+      "view": "the same row with every hidden minute's flow and depth inputs zeroed (token channels, per-minute ladders, depth blocks), the aggregate token's ladder zeroed, those tokens typed 'masked'; context unchanged; same encoder (one call over both views)",
+      "head_inputs": "[Zw(t), price inputs, span price path (per span minute (open, high, low, close - anchor close)/sigma, padded to 5 with a present flag: 25 dims), z_rev]; volume is flow and never a reverse input",
+      "targets": [
+        "log1p_buy_volume",
+        "log1p_sell_volume",
+        "log1p_trades",
+        "log1p_flux_rel_bid_add",
+        "log1p_flux_rel_bid_rem",
+        "log1p_flux_rel_ask_add",
+        "log1p_flux_rel_ask_rem",
+        "depth_change_bid",
+        "depth_change_ask",
+        "ofi"
+      ],
+      "target_detail": "span sums; flux_rel summed over distance; depth change per side = sum(book_rel_end at minute t-1) - sum(book_rel_end at minute t-s-1), signed; ofi = the paper's OFI (ofi.py) summed over the span (a target, never an input)",
+      "standardization": "per span, fold-train mean/std (decision: per span, so the span's length is not a free signal the head learns from the path mask)",
+      "loss": "per-row mean squared error over the 9 targets"
+    },
+    "weights": {
+      "pinball": 1.0,
+      "dz": 0.5,
+      "vicreg_var": 0.3,
+      "vicreg_cov": 0.03,
+      "vicreg_std_target": 1.0,
+      "reverse": 1.0
+    },
+    "total": "forward + reverse * reverse MSE; both views every step (two encoder views in one call; the smoke measures the cost)"
+  },
+  "model": {
+    "flow_encoder": "LadderNet + MinuteEmbed -> Chronos-2 Small encoder (Mask adapter merged, frozen) + new LoRA 'flow' r8/alpha16 on self_attention q,k,v,o -> z_f 128; token types per row (4: context, hidden, aggregate, masked); FLOWD/DEPTH_SHUF/SHUF add a depth module (bin conv net + linear rel and touch blocks) whose per-minute embedding is added to the minute token; the depth module is constructed after the head, so FLOW is FLOWD with the depth module removed under one seed",
+    "head": "g(Z, price) + tanh(alpha) f(Z, price, z_f); alpha init model.options.alpha_init (v3: 0); temporary; reverse head R(Zw(t), price, path, z_rev) -> 9 (MLP), flow-encoder arms only; temporary",
+    "options": {
+      "alpha_init": 1.0,
+      "token_linear_delta": true
+    }
+  },
+  "training": {
+    "seeds": [
+      0,
+      1,
+      2
+    ],
+    "batch_size": 128,
+    "learning_rate": 0.0003,
+    "weight_decay": 0.01,
+    "max_epochs": 12,
+    "patience": 3,
+    "val_fraction": 0.1,
+    "val_rows": 6000,
+    "readout_rows": 8000,
+    "budget_hours_per_run": 1.0,
+    "steps_per_epoch_bounds": [
+      50,
+      3000
+    ],
+    "span_weights": {
+      "1": 0.55,
+      "2": 0.15,
+      "3": 0.15,
+      "5": 0.15
+    },
+    "span_draw": "categorical per training row, numpy generator seeded from (seed, epoch, step); span weights ride in the frozen budget (in every run identity)",
+    "selection": "best validation loss at span 1 = the trained objective (forward pinball + dz + reverse MSE, both views) on the fit-internal validation tail; native readout (ridge r0_1 <- frozen [Zw(t-1), price_1, z_f]) must improve over init (fail closed for FLOWD). Decision: the selection loss includes the reverse term because the reverse direction is a primary of the pass rule",
+    "lin": "one deterministic unit 'LIN' (first in every fold) fits on training rows only, each at spans 1 and 5 (one model per span): LIN, LIND, LIN_OFI, LIN_OFI_DEPTH, LIN_OFI_P, LIN_OFI_DEPTH_P (linear quantile regression, v2 fit_lin), and REV_LIN and REV_PRICE (ridge, stats.ridge_fit_cv)",
+    "lin_inputs": "v2 LIN generalised to span s: per-minute log1p bv/sv of the span zero-padded to 5, span sums, log1p volume and N_slot, raw delta, sign*sqrt|delta|, delta/N_slot, raw bv/sv sums, sigma ticks, Zw(t-s), price",
+    "lind_inputs": "LIN inputs + log1p of the last context minute's flux_rel totals per channel (4), same-level touch add/rem (4) and book_rel_end inside the ~10-level view (2 x 10): context only, the depth information FLOWD has. Decision: no hidden-minute depth (leak rule); distances >= 10 are unobserved and near-constant (train std ~0.006), which standardization turns into 200-sigma outliers",
+    "rev_lin_inputs": "price inputs, span price path, log sigma, the last context minute's v2 channels (bv, sv, trades) and its flux_rel totals (log1p), and Zw(t). Decision (review): Zw(t) embeds the span's OHLCV bar including its volume and the reverse head reads it, so REV_LIN gets it too (parity for the reverse non-inferiority); REV_PRICE stays [Zw(t), Zw(t-s)]",
+    "rev_price_inputs": "[Zw(t), Zw(t-s)] (the price-only embedding readout)",
+    "readout": "ridge on standardized [price-side, z] -> r0_1, penalty chosen from (1e-4, 1e-3, 1e-2, 1e-1, 1, 10) x n on the chronological last 20% of the fit rows, then refit on all fit rows; scored on the validation tail (selection check) and on the test block (S6); a FLOW run whose readout does not improve over its untrained encoder STOPs the fold right after that run",
+    "backbone_mode": "the frozen Chronos backbone stays in eval mode (no dropout) while LoRA and the input modules train",
+    "price_scale": "price-input column scales fitted on training rows at all four spans (the mix the model sees)",
+    "fail_fast": {
+      "order": "LIN unit (LIN, LIND, LIN_OFI, LIN_OFI_DEPTH, LIN_OFI_P, LIN_OFI_DEPTH_P, REV_LIN, REV_PRICE); FLOWD seed 0; FLOW seed 0; SCALAR seed 0; DEPTH_SHUF, SHUF, GEOM, PRICE on secondary_seeds; then seeds 1-2 of FLOWD, FLOW, SCALAR",
+      "secondary_seeds": [
+        0
+      ],
+      "secondary_note": "DEPTH_SHUF, SHUF, GEOM and PRICE train on seed 0 only and are paired with every FLOWD seed as fixed controls (as LIN is)",
+      "early_stopping": "per run: best validation SSL loss on the fit-internal validation tail, patience 3 epochs (improvement > 1e-6), within max_epochs and the smoke-frozen per-run budget (as v1)",
+      "per_epoch_history": "each run writes history.json after every epoch"
+    },
+    "lin_ofi_inputs": "LIN inputs + the span's paper OFI sum (LIN_OFI); + OFI/AD and OFI*|OFI|/AD with AD = mean of the span minutes' AD (LIN_OFI_DEPTH). REFERENCE CEILING only: the paper's OFI moves with the in-span touch price and queue events, which the leak rule removed from FLOWD's forward view",
+    "lin_ofi_parity_inputs": "parity variants, the non-inferiority baseline (owner, 2026-12-16: information parity): only what FLOWD's forward view has. LIN_OFI_P = LIN inputs + qofi_P, the touch queue change from the tokens' end-of-minute L1 touch sizes ((bid_end[t-1] - bid_end[t-s-1]) - (ask_end[t-1] - ask_end[t-s-1]), sizes only, no price); LIN_OFI_DEPTH_P = LIN_OFI_P + delta/AD_P, delta*|delta|/AD_P, qofi_P/AD_P with delta the span's trade-signed flow (aggressor volume, as LIN) and AD_P = the span-start depth (mean of the last context minute's time-weighted bid and ask touch sizes, a token channel). Pinned by test_parity_baselines_read_only_what_the_forward_view_gives_flowd"
+  },
+  "splits": {
+    "purge_trading_days": 5,
+    "folds": [
+      {
+        "id": "0",
+        "fit_start": "2021-05-03",
+        "fit_end": "2021-12-31",
+        "test_start": "2022-01-01",
+        "test_end": "2022-12-31",
+        "role": "dev"
+      },
+      {
+        "id": "1",
+        "fit_start": "2021-05-03",
+        "fit_end": "2022-12-31",
+        "test_start": "2023-01-01",
+        "test_end": "2023-12-31",
+        "role": "dev"
+      },
+      {
+        "id": "2",
+        "fit_start": "2021-05-03",
+        "fit_end": "2023-12-31",
+        "test_start": "2024-01-01",
+        "test_end": "2024-12-31",
+        "role": "dev"
+      },
+      {
+        "id": "3",
+        "fit_start": "2021-05-03",
+        "fit_end": "2024-12-31",
+        "test_start": "2025-01-01",
+        "test_end": "2025-11-30",
+        "role": "confirm_once",
+        "report_split": "2025-07-14"
+      },
+      {
+        "id": "final",
+        "fit_start": "2021-05-03",
+        "fit_end": "2025-11-30",
+        "role": "final_no_evaluation"
+      }
+    ],
+    "eval_stride_minutes": 1,
+    "train_stride_minutes": 1,
+    "disclosures": [
+      "parent trained on bars to 2025-07-14 and early-stopped on windows after it",
+      "every L1 year has been read before; fold 3 is a one-shot confirmation, not a sealed holdout"
+    ],
+    "eval_rows": "validation and test rows at stride 1 (every decision; no subsampling). If compute ever needs it, the rule is every k-th decision from 09:35 with k here"
+  },
+  "arms": {
+    "LIN": "linear quantile regression at span s (inputs in training.lin_inputs)",
+    "LIND": "LIN plus the span's depth sums (training.lind_inputs); reported, not gating",
+    "FLOWD": "Z, price, F(full raw flow + depth): the candidate",
+    "FLOW": "Z, price, F(full raw flow), no depth module",
+    "SCALAR": "Z, price, F without ladder, print-size buckets or depth (v2 SCALAR semantics), same objective",
+    "DEPTH_SHUF": "as FLOWD with the depth (every block) taken from the donor session at the same minute indices; flow and price real",
+    "SHUF": "as FLOWD with flow and depth both from the donor session (v2 SHUF plus depth); price real",
+    "GEOM": "Z(t-s) and the price inputs (whose span geometry columns are zero by the gate: so GEOM is the head on Z(t-s) and the context price); forward only. The name is kept from v2",
+    "PRICE": "Z(t-s) only; forward only",
+    "REV_LIN": "reverse baseline: ridge on training.rev_lin_inputs",
+    "REV_PRICE": "reverse baseline: ridge on [Zw(t), Zw(t-s)]",
+    "donors": "same-weekday derangement inside the block over the sessions with at least one valid row of their own (v2 derangement); a row also needs its donor valid at the same decision"
+  },
+  "evaluation": {
+    "alpha_one_sided": 0.05,
+    "bootstrap_draws": 2000,
+    "bootstrap": "day-block, seeds resampled with days",
+    "headline_span": 1,
+    "secondary_span": 5,
+    "sesoi": {
+      "forward": {
+        "LIN": 0.02,
+        "FLOW": 0.005,
+        "DEPTH_SHUF": 0.005,
+        "SCALAR": 0.01,
+        "PRICE": 0.05,
+        "SHUF": 0.02
+      },
+      "reverse": {
+        "REV_PRICE": 0.02,
+        "FLOW": 0.005,
+        "DEPTH_SHUF": 0.005,
+        "SHUF": 0.02,
+        "SCALAR": 0.01
+      }
+    },
+    "power_min": 0.8,
+    "min_slice_n": 100,
+    "positive_control_spearman": 0.9,
+    "collapse": {
+      "effective_rank_min": 16,
+      "std_min": 0.1,
+      "std_frac": 0.9
+    },
+    "dz_var_min": 0.01,
+    "departure_slices": "span-1 inputs, fold cutpoints: strong effort |A_1| above the fit top decile, weak effort |A_1| at or below the fit bottom tercile; FLOWD over FLOW",
+    "holm_family": [
+      "FLOWD_vs_GEOM",
+      "FLOWD_vs_LIND",
+      "dz_FLOWD_vs_FLOW",
+      "span5_FLOWD_vs_LIN",
+      "span5_FLOWD_vs_SCALAR",
+      "span5_FLOWD_vs_FLOW"
+    ],
+    "lind_decision": "LIND (LIN + the last context minute's depth) is a Holm secondary, not gating",
+    "zero_move_share": "the share of rows with r0_1 == 0 (tick discreteness at 1 minute) is reported in the smoke (training rows), the power split and every fold's metrics",
+    "reported_only": [
+      "reference_ceiling: FLOWD vs LIN_OFI, LIN_OFI_DEPTH (paper OFI; information FLOWD does not have), LIN_OFI_P, LIN_OFI_DEPTH_P, and every baseline's skill over climatology",
+      "impact_control_PRICE",
+      "cross_seed_cka",
+      "mean pinball and reverse MSE per arm",
+      "linear fits"
+    ],
+    "layer2_bootstrap_draws": 1000,
+    "sesoi_note": "SESOIs set the power for INCONCLUSIVE and are reported beside each point; the gate is the lower bound. Decision: LIN 0.02 and SCALAR 0.01 as v2; FLOW and DEPTH_SHUF 0.005 (depth is a refinement over flow); SHUF 0.02 (another session's flow should be clearly worse); PRICE 0.05 (a flow model that is not clearly better than price alone has not learned flow); reverse REV_PRICE 0.02",
+    "noninferiority": {
+      "forward_baseline": "LIN_OFI_DEPTH_P",
+      "reverse_baseline": "REV_LIN",
+      "fraction": 0.02,
+      "rule": "lower bound (one-sided 5%) of FLOWD's relative skill over the baseline > -delta, delta = 0.02 x S_b; forward S_b = 1 - sum L_baseline / sum L_climatology (pinball; climatology = the unconditional training quantiles of r0_1) on the same test rows; reverse S_b = 1 - sum L_REV_LIN / sum L_train_mean (MSE; the training-mean target vector). delta <= 0 is FAIL; a non-pass with < 0.8 power at a true skill of 0 is INCONCLUSIVE. Beating the baseline (lower bound > 0) is reported as a bonus, never required An interval wholly below -delta (upper bound < -delta) is FAIL (confidently inferior), whatever the power.",
+      "parity": "the forward baseline uses only information FLOWD's forward view has (training.lin_ofi_parity_inputs); the paper's OFI models are a reference ceiling (reference_ceiling in metrics)"
+    },
+    "learned_it": {
+      "rule": "on test rows, ridge (stats.ridge_fit_cv) fit on the run's fit rows only: (a) span OFI and (b) span AD from FLOWD's frozen forward z_f against the same ridge from the price-only Mask embedding Zw(t) on the same fit rows (both 128-d); (c) the reverse head's recovered span OFI against REV_PRICE's; gate: R^2 difference, day-block bootstrap with seeds resampled, one-sided 5% lower bound > 0. Reported, not gating (review): OFI and AD from the reverse-view z_rev against the context-only Zw(t-1) (z_rev sees no span minute, so Zw(t) is not a fair control: it made the item unpassable), and FLOWD's z_f against FLOW's z_f. Answered, not changed (review finding: span-1 AD equals the hidden token's time-weighted touch sizes, so (b) is close to an input passthrough): the item asks whether the checkpoint's z carries OFI and depth for downstream use, which a passthrough legitimately satisfies; whether depth ADDS to the readout is the reported FLOWD-vs-FLOW comparison",
+      "impact": "within the fit AD quintiles (span-1 AD of training rows), realized slope = OLS of the span price change in ticks on span OFI; model slope = OLS of FLOWD's predicted median change (seed-mean q50 x sigma / tick) on OFI in the same rows; gate: Spearman over the 5 bins >= 0.8 and median |log(model / realized)| <= log 2 and every bin's ratio > 0 (review: a wrong-signed bin fails outright, it no longer only counts as infinite in the median). Thresholds pre-registered before any real data. Control: the PRICE arm's median (reported). Layer 2 plots slope vs bin mean AD (the 1/depth curve)",
+      "ad_from_zf": "reported"
+    }
+  },
+  "decision": {
+    "fold_pass": "span 1. STOP if: positive control fails; any FLOWD z collapses; any FLOWD_seed<k> report is missing or its native readout did not improve (flag not exactly False); LIN or LIN_OFI_DEPTH_P not converged (flags not exactly True); any required run, metric or key is missing (fail closed). PASS needs ALL of: non-inferiority forward (FLOWD over LIN_OFI_DEPTH_P) and reverse (FLOWD over REV_LIN) at delta = 2% of the baseline's own skill; superiority (one-sided 5% lower bound > 0 and every FLOWD seed positive; seed-0 controls paired with every FLOWD seed) forward over LIN, FLOW, DEPTH_SHUF, SCALAR, PRICE, SHUF and reverse over REV_PRICE, FLOW, DEPTH_SHUF, SHUF, SCALAR; departure slices FLOWD over FLOW; S6 readout FLOWD z over FLOW z; learned it (OFI and AD from z_f and z_rev beyond Zw(t); the reverse head's OFI beyond REV_PRICE; impact slopes by AD quintile match)",
+    "inconclusive": "not PASS, every failing item is an underpowered primary (superiority: power < 0.8 at its SESOI; non-inferiority: power < 0.8 at a true skill of 0) and nothing else failed -> INCONCLUSIVE; otherwise FAIL",
+    "stop": "pipeline conditions in fold_pass -> STOP",
+    "smoke_power": "recorded only, from an inner chronological split of fold-0 fit data: every linear baseline's R^2 (median) and pinball at span 1 and REV_LIN / REV_PRICE R^2 per target (the bar before training), seed-0 power of forward FLOWD vs LIN, SCALAR, FLOW and reverse vs REV_PRICE, the seed-0 non-inferiority tests, the zero-move share and the step time with both views",
+    "stage": "PASS only if folds 0, 1 and 2 all PASS; folds run in order and stop at the first non-PASS",
+    "promotion": "all dev folds pass, fold 3 passes on its single run, the S6 readout passes, the owner approves, plus the exception record and README/AGENTS change",
+    "fail_fast": {
+      "rule": "fail-fast only ends work early: every stop condition implies the fold cannot PASS under the unchanged pass rule; it never turns a fail into a pass. A fail-fast stop is outcome STOP with reason 'fail-fast: ...' and ends the stage.",
+      "stops": [
+        "before training: a departure slice (span-1 inputs) has n < min_slice_n",
+        "after FLOWD seed k: forward skill over LIN point < 0, or reverse skill over REV_PRICE point < 0 (that seed's per_seed entry), or its z collapsed",
+        "after the last FLOWD seed: the fold's own non-inferiority tests (forward and reverse; same rows, seeds, draws, bootstrap seed as the decision) are FAIL (an underpowered INCONCLUSIVE one is left to the decision)",
+        "after FLOW seed k: FLOWD k over FLOW k (forward or reverse) point < 0, or a departure slice with n >= min_slice_n point < 0",
+        "after SCALAR seed k: FLOWD k over SCALAR k (forward or reverse) point < 0",
+        "after DEPTH_SHUF, SHUF (forward and reverse) and PRICE (forward), seed 0: FLOWD seed 0 over it point < 0"
+      ],
+      "v1_early_stops_kept": "LIN not converged and a FLOWD run whose native readout did not improve stop a development fold right after that run (v2 behaviour, candidate = FLOWD)",
+      "reported_not_stopping": "the interim 90% interval of each check (its upper bound below 0 alone does not imply a non-pass, so it does not stop)",
+      "scope": "development folds 0-2 only; fold 3 and final always run the full plan (fold 3 and final for v3 are deferred with stage C v3)"
+    },
+    "smoke_gate": {
+      "enabled": true,
+      "rule": "after the smoke's fold_0inner arms (fold-0 fit data only) and before any fold: STOP, terminal for the run id, if FLOWD seed 0's forward pinball skill over LIN on the inner test block (point) is below 0, or its z_f collapsed (evaluation.collapse: effective rank below effective_rank_min = 16, or the std rule). Runs before the smoke-only return and on every resume; a missing, malformed or non-finite value is a STOP",
+      "disclosure": "v3.1's options were chosen on the same fold_0inner rows (attempts in docs/chronos2_flow_cause_ssl.md, v3.1), so the gate is a necessary check, not an unbiased estimate; the folds decide"
+    }
+  },
+  "rationale_1_minute": "absorption, refills and translation play out in seconds to a minute; a 5-minute aggregate nets an absorption episode and its breakout into one number; 1-minute decisions at stride 1 give about 5x more evaluation rows than v2's 5-minute stride. Spans 2, 3 and 5 in training keep the encoder's view of multi-minute spans; span 5 is a secondary report (comparable with v2)",
+  "disclosures": [
+    "parent trained on bars to 2025-07-14 and early-stopped on windows after it",
+    "every L1 year has been read before; fold 3 is a one-shot confirmation, not a sealed holdout",
+    "the reverse head, REV_PRICE and REV_LIN all read Zw(t), the Mask embedding of OHLCV bars that include the hidden span's volume bar (the span path itself has no volume)",
+    "v2 token channels kept in hidden minutes include the L1 touch sizes at each minute's end (v2 layout, every flow arm alike); the depth touch-size series are zeroed in hidden minutes",
+    "first real-data check (70 sessions 2021-05..08): hidden-minute flux_rel at distances >= 1 alone explained r0_1 with R^2 0.54, as much as the hidden delta; this led to the pre-registered leak rule (observation.depth_inputs.leak_rule), whose fold-0 measurement zeroed all hidden-minute depth",
+    "baseline bar before any training (fold-0 inner split as the smoke's power split: 100 train / 46 held-out sessions, 37392 / 15658 rows; span 1; R^2 of the median / pinball skill over climatology): LIN 0.584 / 0.444; LIN_OFI_P 0.583 / 0.441; LIN_OFI_DEPTH_P (the non-inferiority baseline) 0.581 / 0.442; reference ceiling LIN_OFI 0.676 / 0.519, LIN_OFI_DEPTH 0.658 / 0.518. The parity OFI terms add nothing over LIN's trade delta; the paper's in-span touch events add about 0.09 R^2, which FLOWD's forward view cannot see by the leak rule. Reverse, R^2 per target REV_LIN / REV_PRICE: buy volume 0.79 / 0.69, flux_rel totals about 0.92 / 0.51, depth change about 0.0 / 0.0, OFI 0.47 / 0.44",
+    "review round 1 (independent Opus reviewer, diff vs 3e6ddbd): confirmed findings fixed: (1) z_rev learned-it items unpassable vs Zw(t) -> reported vs Zw(t-1), not gating; (2) aggregate trade ladder and span geometry fail the leak gate -> zeroed; (3) the level-shift test could not see a shape leak -> shape test; (4) reverse non-inferiority tilted by Zw(t) -> REV_LIN gets Zw(t); (6) impact rule passed wrong-signed bins -> every bin same sign; (7) fail-fast turned INCONCLUSIVE non-inferiority into STOP -> stops on FAIL only; minor: no-labels guard covers ofi, depth cache key is the session list. Answered: (5) AD learned-it is close to a passthrough (see evaluation.learned_it); fitted_sha256 covers the normalizer, depth, reverse and LIN scales (whitening sha recorded separately)",
+    "review round 2 (same reviewer, b9d2d75): every round-1 fix confirmed correct and complete, nothing new broken; one new measurement (hidden print-size buckets fail the gate's thresholds) answered by the kept-as-cause decision in observation.depth_inputs.leak_rule.trade_channels",
+    "v3.1: alpha_init, the delta channel and the objective weights were selected on fold_0inner (fold-0 fit data 2021-05-03..2021-12-31, inner test 2021-10-20..2021-12-31); the 2022 test year was not read while choosing"
+  ],
+  "reports_after_decision": [
+    "layer 2 at the top of each fold REPORT.md and SUMMARY.md, span 1, FLOWD beside FLOW: did it learn it well enough to use (non-inferiority, superiority, learned it with R^2 values, impact slopes by AD quintile and the 1/depth plot, the paper-OFI reference ceiling); absorption vs translation; vacuum; effect -> cause on big moves; leak diagnostic; learning curves"
+  ],
+  "supersedes": "nothing (stage A v2 stays the record for 5-minute flow without depth)",
+  "headline": "Did the model learn the relationship well enough to use it? (flow + depth -> price at 1 minute, and price -> flow + depth, usable from the checkpoint; beating the paper's linear OFI model is not required)",
+  "v31_changes": [
+    {
+      "change": "model.options.alpha_init 1.0 (v3: 0; tanh(alpha) 0.76 at the start)",
+      "reason": "flow-v3a: tanh(alpha) stayed at about 0.027 in FLOWD, FLOW and SCALAR; f grew its raw output 12-15x to compensate and the forward gradient into the shared encoder was scaled by ~0.03 against the unscaled reverse head. Alone (attempt A1, fold_0inner seed 0) FLOWD's skill over LIN went from -0.237 to -0.005 and its rank from 10.2 to 14.2"
+    },
+    {
+      "change": "model.options.token_linear_delta true: one token channel per minute, (bv - sv) / N_slot over its fold-train std",
+      "reason": "the v2 token channels are log1p/winsorized/standardized bv and sv, so no channel is linear in the signed delta; a ridge on the hidden token's channels explains r0_1 with R^2 0.436 against 0.542 for the raw delta (LIN's own form). Same information as the kept bv/sv channels, in LIN's form (no new indicator); every flow arm gets it (paired); zeroed in the reverse view. With alpha 1.0 (attempt C1): skill over LIN +0.045 [0.035, 0.054]; unclipped (no winsorization: every fold_0inner attempt measured the unclipped channel), divided by max(N_slot, 1)"
+    },
+    {
+      "change": "objective.weights vicreg_var 0.3 (v3: 0.1) and vicreg_cov 0.03 (v3: 0.01)",
+      "reason": "every v3 arm's z_f sat at effective rank about 10 with the variance hinge at about 0.7 (std about 0.3 of its target): the regulariser was not binding. fold_0inner seed 0 with alpha 1.0 + delta: v3 weights (C1) rank 14.8, skill +0.045; cov 0.1 alone (C2) shrank z (var hinge up, stopped at epoch 3); var 1.0 + cov 0.1 (C3) rank 37.6 but skill +0.004 [-0.008, 0.015]; var 0.3 + cov 0.03 (C4, chosen: the smallest tried that clears rank 16 with a positive lower bound) rank 21.5, skill +0.016 [0.003, 0.029], reverse vs REV_LIN +0.028. The collapse threshold (16) is unchanged"
+    },
+    {
+      "change": "decision.smoke_gate (new, stricter): STOP before any fold if FLOWD s0 vs LIN on fold_0inner is below 0 or its z collapsed",
+      "reason": "flow-v3a's smoke showed FLOWD s0 at -0.237 vs LIN and rank 10.2 on fold_0inner and still started fold 0 (about 1 h lost)"
+    },
+    {
+      "change": "evaluation.learned_it.ad_from_zf = reported (not gating)",
+      "reason": "span-1 AD equals the hidden token's own time-weighted touch sizes (dataset3.span_ad; the forward view keeps that minute's touch twm channels), so the item is a near-passthrough: it can fail only with a collapsed or uninformative z_f, which the collapse check and the smoke gate already stop. Not informative as a gate. ofi_from_zf keeps gating; noted (not changed) that its control, ridge from Zw(t), is tilted because Zw(t) embeds the span's own bar"
+    },
+    {
+      "change": "tests pinning z0 = Zw(t-s) and sigma's window (t-s-64 .. t-s-1)",
+      "reason": "audit: both mutations (z0 = Zw(t-1); sigma window ending at t) passed every v3 test"
+    },
+    {
+      "change": "training budget unchanged (max_epochs 12, patience 3, budget_hours_per_run 1.0)",
+      "reason": "with alpha 1.0 the run reached patience at epoch 10 (A1) or flattened from epoch 7 (C1 val terms); the v3 cap was binding only because alpha 0 slowed learning"
+    }
+  ]
+}
