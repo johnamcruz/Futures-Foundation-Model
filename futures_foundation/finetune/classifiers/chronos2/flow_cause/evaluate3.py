@@ -50,6 +50,14 @@ LEARNED_V31 = ("ofi_from_zf", "reverse_head_ofi")
 LEARNED_ALLOWED = (LEARNED, LEARNED_V31)
 
 
+def contract_label(contract: dict) -> str:
+    """The metrics' contract version: v3 (no model options), v3.1, or v3.2 (named by the contract; v3.2's
+    evaluation is v3.1's)."""
+    if "options" not in contract.get("model", {}):
+        return "v3"
+    return "v3.2" if contract.get("name", "").endswith("_v3_2") else "v3.1"
+
+
 def learned_gating(contract: dict) -> tuple:
     """The gating learned-it items: v3 all three; v3.1 without the vacuous ad_from_zf (anything else refused)."""
     # absent (contract v3): gating, the stricter reading
@@ -360,7 +368,7 @@ def fold_metrics3(run_dir: Path, builder, contract: dict) -> dict:
     lin_report = json.loads((Path(run_dir) / "LIN_seed0" / "report.json").read_text())
     price_median = np.mean([p["test_q"][:, 6] for p in preds["PRICE"]], 0)
     return {
-        "contract_version": "v3.1" if "options" in contract.get("model", {}) else "v3", "seeds": seeds,
+        "contract_version": contract_label(contract), "seeds": seeds,
         "n_test_rows": int(len(y1)), "n_test_days": int(len(np.unique(days))),
         "zero_move_share_test": float(np.mean(y1 == 0)),
         "lin_converged": lin_report.get("converged"),
@@ -379,3 +387,121 @@ def fold_metrics3(run_dir: Path, builder, contract: dict) -> dict:
         "mean_reverse_mse": {arm: float(np.mean([x.mean() for x in v])) for arm, v in rloss.items()},
         "r0_r2_median": {arm: float(np.mean([r2(y1, p["test_q"][:, 6]) for p in v])) for arm, v in preds.items()},
     }
+
+
+def curve_flags(history: list, max_epochs: int, patience: int = 1) -> dict:
+    """Learning-curve flags from a run's per-epoch ``curves`` (forward pinball at span 1): ``best_at_cap`` (the cap,
+    not patience, ended the run: it used every epoch and its best epoch is within ``patience`` of the cap, so patience
+    was never exhausted; possibly underfit) and ``val_up_train_down`` (after the selected epoch, validation rose while
+    training kept falling: the pattern early stopping selects against; reported). Missing curves give None."""
+    best = [h["epoch"] for h in history if h.get("best")]
+    curves = [(h["epoch"], h.get("curves")) for h in history]
+    if not best or any(c is None for _, c in curves):
+        return {"best_epoch": best[-1] if best else None, "best_at_cap": None, "val_up_train_down": None}
+    b = best[-1]
+    at = {e: c for e, c in curves}
+    after = [e for e, _ in curves if e > b]
+    up_down = bool(after) and at[after[-1]]["validation_pinball_s1"] > at[b]["validation_pinball_s1"] \
+        and at[after[-1]]["train_pinball_s1"] < at[b]["train_pinball_s1"]
+    capped = len(history) >= max_epochs and b > max_epochs - 1 - patience
+    return {"best_epoch": b, "best_at_cap": bool(capped), "val_up_train_down": bool(up_down)}
+
+
+def generalization(run_dir, builder, arm: str, seed: int, max_epochs: int | None = None, patience: int = 1) -> dict:
+    """Train vs out-of-time forward pinball of r0_1 at span 1 for one run, beside LIN's on the same rows (report and
+    the v3.2 smoke gate). Rows: the run's fixed fit rows (``fit_index``, training block), the validation block (the
+    fit data's chronologically last days, after the purge) and the test block (later still). ``underfit``: the run's
+    train pinball is above LIN's on the same training rows. ``oot_ratio_over_lin``: (test / train pinball of the run)
+    over (test / train pinball of LIN): the run's generalization gap beyond the linear model's (period effects such
+    as a calmer test block move both ratios alike)."""
+    run_dir = Path(run_dir)
+    pred = np.load(run_dir / f"{arm}_seed{seed}" / "pred.npz")
+    rows = builder.tab.rows
+    fit_index = pred["fit_index"]
+    y_tr = rows["train"]["r0_sp"][fit_index, 0]
+    lin_params = dict(np.load(run_dir / "LIN_seed0" / "lin_params.npz"))
+    from .lin import predict_lin
+    lin_tr = predict_lin(lin_params, np.asarray(builder.chunks("train", fit_index, "LIN", spans=1)))
+    lin = lin_unit(run_dir)
+    out = {"arm": arm, "seed": seed, "n_train_rows": int(len(fit_index))}
+    for name, q_tr, q_val, q_te in (("run", pred["fit_q"], pred["validation_q"], pred["test_q"]),
+                                    ("LIN", lin_tr, lin["validation_q"], lin["test_q"])):
+        out[name] = {"train": float(pinball_rows(q_tr, y_tr).mean()),
+                     "validation": float(pinball_rows(q_val, rows["validation"]["r0_sp"][:, 0]).mean()),
+                     "test": float(pinball_rows(q_te, rows["test"]["r0_sp"][:, 0]).mean())}
+        out[name]["gap_test_minus_train"] = out[name]["test"] - out[name]["train"]
+        out[name]["ratio_test_over_train"] = out[name]["test"] / out[name]["train"]
+    out["skill_over_lin_on_train"] = 1.0 - out["run"]["train"] / out["LIN"]["train"]
+    out["underfit"] = bool(out["run"]["train"] > out["LIN"]["train"])
+    out["oot_ratio_over_lin"] = out["run"]["ratio_test_over_train"] / out["LIN"]["ratio_test_over_train"]
+    report = run_dir / f"{arm}_seed{seed}" / "report.json"
+    if max_epochs is not None and report.is_file():
+        history = json.loads(report.read_text()).get("history", [])
+        out["curves"] = [{"epoch": h["epoch"], **(h.get("curves") or {})} for h in history]
+        out.update(curve_flags(history, max_epochs, patience))
+    return out
+
+
+SCORECARD_MIN_WINDOW_DAYS = 5
+OPEN_END, LAST_START = 150, 420             # decision minute index on the 08:00 ET grid: 10:30 and 15:00 ET
+
+
+def oot_windows(days: np.ndarray, min_days: int = SCORECARD_MIN_WINDOW_DAYS) -> list:
+    """Out-of-time windows of a test block: calendar half-months (1-15, 16-end); a window with fewer than
+    ``min_days`` trading days is merged into the previous one (the first into the next)."""
+    uniq = sorted(set(str(d) for d in days))
+    keys = []
+    for d in uniq:
+        k = f"{d[:7]}-{'a' if int(d[8:10]) <= 15 else 'b'}"
+        if not keys or keys[-1][0] != k:
+            keys.append([k, []])
+        keys[-1][1].append(d)
+    merged = []
+    for k, ds in keys:
+        if merged and len(ds) < min_days:
+            merged[-1][1].extend(ds)
+            merged[-1][0] = f"{merged[-1][0].split('..')[0]}..{k}"
+        else:
+            merged.append([k, list(ds)])
+    if len(merged) > 1 and len(merged[0][1]) < min_days:
+        first = merged.pop(0)
+        merged[0] = [f"{first[0]}..{merged[0][0]}", first[1] + merged[0][1]]
+    return [(k, set(ds)) for k, ds in merged]
+
+
+def scorecard(run_dir, builder, pairs: dict, *, draws: int = 1000) -> dict:
+    """The generalization scorecard on the test block (out of time): the paired forward skill (pinball, r0_1) of each
+    candidate run over each control run, per half-month window (the selection metric is the worst window) and per
+    regime slice: causal-sigma terciles (cutpoints from the training rows), time of day (open hour to 10:30, midday,
+    last hour from 15:00 ET) and up vs down rows (sign of r0_1; report only). ``pairs``: name -> ((arm, seed), (arm,
+    seed)); LIN is ("LIN", 0)."""
+    rows = builder.tab.rows["test"]
+    days = np.asarray([str(d) for d in rows["day"]])
+    sigma, t, y = rows["sigma_sp"][:, 0], rows["t"], rows["r0_sp"][:, 0]
+    cuts = np.quantile(builder.tab.rows["train"]["sigma_sp"][:, 0], [1 / 3, 2 / 3])
+    slices = {"vol_low": sigma <= cuts[0], "vol_mid": (sigma > cuts[0]) & (sigma <= cuts[1]), "vol_high": sigma > cuts[1],
+              "open_hour": t < OPEN_END, "midday": (t >= OPEN_END) & (t < LAST_START), "last_hour": t >= LAST_START,
+              "up": y > 0, "down": y < 0}
+    windows = oot_windows(days)
+    out = {"windows": [k for k, _ in windows], "slice_rows": {k: int(v.sum()) for k, v in slices.items()}, "pairs": {}}
+    for name, ((ca, cs), (ka, ks)) in pairs.items():
+        lc, lk = forward_loss(run_dir, builder, ca, cs), forward_loss(run_dir, builder, ka, ks)
+        whole = paired_skill([lc], [lk], days, draws=draws)
+        per_w, ci_w = {}, {}
+        for k, ds in windows:
+            m = np.isin(days, list(ds))
+            per_w[k] = float(1 - lc[m].sum() / lk[m].sum())
+            w = paired_skill([lc[m]], [lk[m]], days[m], draws=draws)
+            # informative: the 90% interval excludes 0 (an interval wider than the effect is neither pass nor fail)
+            ci_w[k] = {"point": per_w[k], "lower": w["lower"], "upper": w["upper"], "n_days": w["n_days"],
+                       "n_rows": int(m.sum()), "informative": bool(w["lower"] > 0 or w["upper"] < 0)}
+        per_s = {k: float(1 - lc[m].sum() / lk[m].sum()) for k, m in slices.items() if m.any()}
+        regime = {k: v for k, v in per_s.items() if k not in ("up", "down")}
+        out["pairs"][name] = {"all": {k: whole[k] for k in ("point", "lower", "upper")}, "windows": per_w,
+                              "window_ci": ci_w, "worst_window": min(per_w.values()),
+                              # a NaN interval propagates (min() would drop it): the gate then fails closed
+                              "worst_window_upper": float(np.min([v["upper"] for v in ci_w.values()])),
+                              "losing_windows": sorted(k for k, v in ci_w.items() if v["upper"] < 0),
+                              "slices": per_s,
+                              "worst_regime_slice": min(regime.values())}
+    return out

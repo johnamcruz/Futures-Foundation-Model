@@ -48,6 +48,15 @@ class Paths:
     work_dir: Path
     contracts_dir: Path
     reuse_cache_dirs: tuple = ()      # read-only cache roots (<root>/<kind>/<identity>); never built into
+    price_csv: Path | None = None     # the 1-minute bar CSV (None: <data_dir>/NQ_1min.csv); its manifest sits beside it
+
+    @property
+    def bars_csv(self) -> Path:
+        return Path(self.price_csv) if self.price_csv is not None else self.data_dir / "NQ_1min.csv"
+
+    @property
+    def bars_manifest(self) -> Path:
+        return self.bars_csv.with_name(self.bars_csv.name + ".manifest.json")
 
 
 class Refused(RuntimeError):
@@ -169,8 +178,8 @@ class Runner:
         checks["retention"] = pc.retention_check(self.paths.parent, parent["base_revision"], snap, reference)
         if not checks["retention"]["ok"]:
             raise GateStop("STOP", [f"retention check failed: {checks['retention']}"])
-        csv = self.paths.data_dir / "NQ_1min.csv"
-        manifest = json.loads((self.paths.data_dir / "NQ_1min.csv.manifest.json").read_text())
+        csv = self.paths.bars_csv
+        manifest = json.loads((self.paths.bars_manifest).read_text())
         checks["csv_sha256"] = fc_store.sha256_file(csv)
         if checks["csv_sha256"] != manifest["output_sha256"]:
             raise GateStop("STOP", ["NQ_1min.csv sha256 does not match its manifest"])
@@ -191,7 +200,7 @@ class Runner:
     @property
     def bars(self) -> dict:
         if self._bars is None:
-            self._bars = fx.load_csv_bars(self.paths.data_dir / "NQ_1min.csv", "2025-12-01")
+            self._bars = fx.load_csv_bars(self.paths.bars_csv, "2025-12-01")
         return self._bars
 
     def candidate_days(self, contract: dict) -> list[str]:
@@ -221,7 +230,7 @@ class Runner:
         store = fc_store.StoreIndex.open(self.paths.store_root)
         ident = fx.feature_identity(
             store_manifest_sha=store.manifest_sha256,
-            csv_sha=fc_store.sha256_file(self.paths.data_dir / "NQ_1min.csv"),
+            csv_sha=fc_store.sha256_file(self.paths.bars_csv),
             code_sha=fx.code_identity([LIB / "features.py", LIB / "touch.py", LIB / "store.py"]),
             days=days)
         found = self.reuse("features", ident, "metas.json")
@@ -246,7 +255,7 @@ class Runner:
         metas = json.loads((cache / "metas.json").read_text())
         store = fc_store.StoreIndex.open(self.paths.store_root)
         candidates, calendar = self.candidate_days(contract)
-        manifest = json.loads((self.paths.data_dir / "NQ_1min.csv.manifest.json").read_text())
+        manifest = json.loads((self.paths.bars_manifest).read_text())
         roll = fc_store.roll_mismatch_days(store, manifest["roll_adjustments"], candidates)
         l1_gaps = store.l1_gaps()
         reasons = {}
@@ -480,17 +489,24 @@ class Runner:
         unit = f"power_{contract['stage']}"
         if self.done(unit):
             return self.done(unit)
-        record = dict(fc_contract.fold_record(contract, "0"))
         sess = self.sessions(contract)
-        fit_days = [d for d in sess["calendar"] if record["fit_start"] <= d <= record["fit_end"]]
-        cut = fit_days[int(len(fit_days) * 0.7)]
-        inner = {"id": "0inner", "fit_start": record["fit_start"], "fit_end": cut,
-                 "test_start": fc_store.add_days(cut, 1), "test_end": record["fit_end"]}
-        builder, split, info, _ = hooks.builder(self, contract, "0inner", inner)
+        if hasattr(hooks, "inner_split"):          # contract v3.2: the contract names the inner fold and its tail
+            inner = hooks.inner_split(contract, sess["calendar"])
+            record = dict(fc_contract.fold_record(contract, inner["outer_fold"]))
+        else:                                      # v2 / v3 / v3.1: fold 0, chronological 70/30 (unchanged)
+            record = dict(fc_contract.fold_record(contract, "0"))
+            fit_days = [d for d in sess["calendar"] if record["fit_start"] <= d <= record["fit_end"]]
+            cut = fit_days[int(len(fit_days) * 0.7)]
+            inner = {"id": "0inner", "fit_start": record["fit_start"], "fit_end": cut,
+                     "test_start": fc_store.add_days(cut, 1), "test_end": record["fit_end"]}
+        fid = inner["id"]
+        builder, split, info, _ = hooks.builder(self, contract, fid, inner)
+        if hasattr(hooks, "fold_budget"):           # v3.2: the epoch scales with the fold's training rows
+            budget = hooks.fold_budget(budget, builder, contract)
         for arm in hooks.power_arms:
-            self.train_unit(contract, stage_dir, "0inner", arm, 0, builder, budget, info,
-                            warm=hooks.warm(self, contract, "0inner", arm, 0), trainer=hooks.trainer)
-        result = hooks.power(stage_dir / "fold_0inner", builder, contract)
+            self.train_unit(contract, stage_dir, fid, arm, 0, builder, budget, info,
+                            warm=hooks.warm(self, contract, fid, arm, 0), trainer=hooks.trainer)
+        result = hooks.power(stage_dir / f"fold_{fid}", builder, contract)
         fold0 = [d for d in sess["usable"] if record["test_start"] <= d <= record["test_end"]]
         ratio = np.sqrt(len(split.test) / max(len(fold0) - contract["splits"]["purge_trading_days"], 1))
         from futures_foundation.finetune.classifiers.chronos2.flow_cause.stats import power_at
@@ -535,7 +551,8 @@ class Runner:
         pre = self.done(f"{stage}/pre_fold_stop")
         if pre is not None:
             return pre["outcome"]
-        outcomes = [(self.done(f"{stage}/{k}/decision") or {}).get("outcome") for k in ("0", "1", "2")]
+        gating = (self.state.get("gating_folds") or {}).get(stage, ["0", "1", "2"])    # v3.2: the contract's
+        outcomes = [(self.done(f"{stage}/{k}/decision") or {}).get("outcome") for k in gating]
         for o in outcomes:
             if o in ("FAIL", "STOP", "INCONCLUSIVE"):
                 return o
@@ -585,15 +602,27 @@ class Runner:
                          f"{power['underpowered']}: recorded only (v2.2 N2); folds decide on their own SE")
             folds = {}
             self._in_folds = True
-            for fold_id in dev_folds:           # fold 0, then 1, then 2; the first non-PASS ends the stage
+            if hasattr(hooks, "fold_plan"):     # contract v3.2: gating and reported folds come from the contract
+                gating, reported = hooks.fold_plan(contract)
+            else:
+                gating, reported = tuple(dev_folds), ()
+            self.state.setdefault("gating_folds", {})[stage] = list(gating)
+            _atomic_json(self.state_path, self.state)
+            every = tuple(gating) + tuple(reported)
+            for fold_id in gating:              # in order; the first non-PASS of a gating fold ends the stage
                 folds[fold_id] = self.run_fold(contract, stage_dir, fold_id, budget, hooks)
                 if folds[fold_id]["outcome"] != "PASS":
                     raise GateStop(folds[fold_id]["outcome"],
                                    [f"fold {fold_id}: {r}" for r in folds[fold_id]["reasons"]],
-                                   extra={"folds": folds} | self.compute_account(contract, hooks, dev_folds))
+                                   extra={"folds": folds} | self.compute_account(contract, hooks, every))
+            for fold_id in reported:            # v3.2 diagnostics after every gating fold passed: never gate
+                folds[fold_id] = dict(self.run_fold(contract, stage_dir, fold_id, budget, hooks), gating=False)
             self.retention_after(contract)
-            return self._finish(stage_dir, stage, "PASS", ["folds 0-2 passed"],
-                                {"folds": folds} | self.compute_account(contract, hooks, dev_folds))
+            notes = [f"fold {k} {folds[k]['outcome']}" for k in reported]
+            passed = "folds 0-2 passed" if not reported and tuple(gating) == ("0", "1", "2") else (
+                f"gating folds {', '.join(gating)} passed" + (f"; reported, not gating: {', '.join(notes)}" if notes else ""))
+            return self._finish(stage_dir, stage, "PASS", [passed],
+                                {"folds": folds} | self.compute_account(contract, hooks, every))
         except GateStop as stop:
             if stop.terminal_before_folds and not getattr(self, "_in_folds", False):
                 # the measured smoke budget gate: terminal for this stage in this run id
@@ -622,6 +651,8 @@ class Runner:
                 self._write_report(stage, fold_id, fold_dir, contract, hooks, None)    # crashed before the report
             return self.done(unit)
         builder, split, info, norm = hooks.builder(self, contract, fold_id, None)
+        if hasattr(hooks, "fold_budget"):           # v3.2: the epoch scales with the fold's training rows
+            budget = hooks.fold_budget(budget, builder, contract)
         fold_dir = stage_dir / f"fold_{fold_id}"
         _atomic_json(fold_dir / "fold_info.json", info)
         (fold_dir / "normalizer.json").write_text(norm.to_json())
@@ -902,20 +933,26 @@ def _state_sha(state: dict) -> str:
 
 
 def default_paths(root: Path, work_dir: Path | None = None, data_dir: Path | None = None,
-                  parquet_root: Path | None = None, base_snapshot: Path | None = None) -> Paths:
+                  parquet_root: Path | None = None, base_snapshot: Path | None = None, *,
+                  price_csv: Path | None = None, store_root: Path | None = None,
+                  parent: Path | None = None) -> Paths:
+    """Every data location from an argument or an environment variable; the fallbacks are relative to the data dir
+    or the repo (documented in docs/chronos2_flow_cause_ssl.md, "Bring your own data")."""
     data_dir = Path(data_dir or os.environ.get("FFM_FLOW_DATA_DIR", root / "data"))
+    price_csv = price_csv or os.environ.get("FFM_FLOW_PRICE_CSV")
     hf_home = Path(os.environ.get("HF_HOME", Path.home() / ".cache/huggingface"))
     snapshot = Path(base_snapshot or os.environ.get(
         "FFM_FLOW_BASE_SNAPSHOT",
         hf_home / "hub/models--autogluon--chronos-2-small/snapshots/ddec01313e50b6bc58ebaa92ede81bc24a3d9f9a"))
     return Paths(
         data_dir=data_dir,
-        store_root=data_dir / "derived" / "NQ",
+        store_root=Path(store_root or os.environ.get("FFM_FLOW_STORE_ROOT", data_dir / "derived" / "NQ")),
         parquet_root=Path(parquet_root or os.environ.get("FFM_FLOW_L1_PARQUET", data_dir / "nq_l2_parquet")),
-        parent=root / "checkpoints" / "chronos2_mask_full",
+        parent=Path(parent or os.environ.get("FFM_FLOW_PARENT", root / "checkpoints" / "chronos2_mask_full")),
         base_snapshot=snapshot,
         work_dir=Path(work_dir or os.environ.get("FFM_FLOW_WORK_DIR", root / "temp" / "chronos2_flow_cause")),
         contracts_dir=root / "configs" / "flow_cause",
+        price_csv=Path(price_csv) if price_csv else None,
     )
 
 

@@ -76,7 +76,7 @@ def _decide(metrics: dict, run_reports: dict) -> dict:
     if gating not in LEARNED_ALLOWED:
         return _stop(f"learned-it gating items {list(gating)} are not a contract's set: fail closed")
     version = metrics.get("contract_version", "v3")       # the gating set must be its own contract's (review)
-    if {"v3": LEARNED, "v3.1": LEARNED_V31}.get(version) != gating:
+    if {"v3": LEARNED, "v3.1": LEARNED_V31, "v3.2": LEARNED_V31}.get(version) != gating:
         return _stop(f"learned-it gating items {list(gating)} do not match contract {version!r}: fail closed")
     for name in gating:
         t = metrics["learned_it"][name]

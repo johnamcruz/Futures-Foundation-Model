@@ -12,6 +12,8 @@ Contract v3 (stage A only: flow + depth <-> price at 1 minute, both directions):
   (stage C v3 is deferred: run-all, fold3, final and stage C refuse --contract-version v3)
 Contract v3.1 (v3 plus the measured training fixes and the pre-fold smoke gate):
   run --stage A --contract-version v3_1 [--smoke-only] [--reuse-cache-dir DIR ...]
+Contract v3.2 (v3.1 plus the DEPTH_SHUF smoke gate: the smoke also trains DEPTH_SHUF seed 0 on fold_0inner):
+  run --stage A --contract-version v3_2 [--smoke-only] [--reuse-cache-dir DIR ...]
 
 Exit codes: 0 PASS, 2 FAIL/STOP, 3 INCONCLUSIVE, 4 refused, 1 error.
 """
@@ -41,14 +43,18 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--work-dir", type=Path)
     p.add_argument("--data-dir", type=Path, help="FFM data dir (NQ_1min.csv, derived/NQ)")
     p.add_argument("--l1-parquet", type=Path, help="raw L1/L2 parquet root (nq_l2_parquet)")
-    p.add_argument("--base-snapshot", type=Path)
+    p.add_argument("--base-snapshot", type=Path, help="Chronos-2 Small snapshot dir (default: $HF_HOME/hub/...)")
+    p.add_argument("--price-csv", type=Path, help="1-minute bar CSV (default <data-dir>/NQ_1min.csv; env FFM_FLOW_PRICE_CSV)")
+    p.add_argument("--store-root", type=Path, help="per-day flow store (default <data-dir>/derived/NQ; env FFM_FLOW_STORE_ROOT)")
+    p.add_argument("--parent-dir", type=Path, help="Mask parent checkpoint (default checkpoints/chronos2_mask_full; "
+                                                   "env FFM_FLOW_PARENT)")
     p.add_argument("--device", default="mps", choices=("mps", "cpu", "cuda"))
     p.add_argument("--workers", type=int, default=6)
     p.add_argument("--preflight-only", action="store_true")
     p.add_argument("--smoke-only", action="store_true")
-    p.add_argument("--contract-version", choices=("v2", "v3", "v3_1"), default="v2",
+    p.add_argument("--contract-version", choices=("v2", "v3", "v3_1", "v3_2"), default="v2",
                    help="stage A contract version (v3: depth, 1 minute, both directions; v3_1: v3 with the measured "
-                        "training fixes and the smoke gate; run --stage A only)")
+                        "training fixes and the smoke gate; v3_2: v3.1 plus the DEPTH_SHUF smoke gate; run --stage A only)")
     p.add_argument("--reuse-cache-dir", type=Path, action="append", default=[],
                    help="read-only cache root (<root>/features|price|depth/<identity>) reused when its identity "
                         "matches and its completion marker exists; never written to (repeatable)")
@@ -60,7 +66,8 @@ def parser() -> argparse.ArgumentParser:
 def main() -> int:
     args = parser().parse_args()
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
-    paths = default_paths(ROOT, args.work_dir, args.data_dir, args.l1_parquet, args.base_snapshot)
+    paths = default_paths(ROOT, args.work_dir, args.data_dir, args.l1_parquet, args.base_snapshot,
+                          price_csv=args.price_csv, store_root=args.store_root, parent=args.parent_dir)
     paths.reuse_cache_dirs = tuple(args.reuse_cache_dir)
     version = None if args.contract_version == "v2" else args.contract_version
     if version and not (args.command == "run" and args.stage == "A"):

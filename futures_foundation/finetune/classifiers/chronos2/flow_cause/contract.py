@@ -37,7 +37,20 @@ def require_frozen(contract: dict) -> None:
 
 
 def fold_record(contract: dict, fold_id: str) -> dict:
+    """The fold's record. Contract v3.2 may state one ``splits.fit_start`` (the first fit day of every fold, a
+    parameter so the corpus can start earlier without touching the folds); it must not precede
+    ``universe.data_start`` (fail closed). Contracts without it use each fold's own ``fit_start`` (unchanged)."""
     for record in contract["splits"]["folds"]:
         if record["id"] == fold_id:
-            return record
+            start = contract["splits"].get("fit_start")
+            if start is None:
+                return record
+            from datetime import date
+            try:
+                ok = isinstance(start, str) and date.fromisoformat(start).isoformat() == start
+            except ValueError:
+                ok = False
+            if not ok or start < contract["universe"]["data_start"]:
+                raise ValueError(f"splits.fit_start {start!r} must be a date on or after universe.data_start")
+            return {**record, "fit_start": start}
     raise KeyError(fold_id)

@@ -17,6 +17,9 @@ def hooks_for(stage: str, version: str | None = None):
         if stage == "A" and version == "v3_1":
             from futures_foundation.finetune.classifiers.chronos2.flow_cause.stage_a3 import StageA31Hooks
             return StageA31Hooks()
+        if stage == "A" and version == "v3_2":
+            from futures_foundation.finetune.classifiers.chronos2.flow_cause.stage_a3 import StageA32Hooks
+            return StageA32Hooks()
         raise ValueError(f"no contract {version} for stage {stage} (stage C v3 is deferred)")
     if stage == "A":
         from futures_foundation.finetune.classifiers.chronos2.flow_cause.stage_a import StageAHooks

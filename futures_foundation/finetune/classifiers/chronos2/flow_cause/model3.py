@@ -38,11 +38,11 @@ class BinNet(LadderNet):
 class DepthNet(nn.Module):
     """Per-minute depth embedding from the bin block, the distance-from-touch block and the touch series."""
 
-    def __init__(self, d_model: int, rel_dim: int = 64, touch_dim: int = 64):
+    def __init__(self, d_model: int, rel_dim: int = 64, touch_dim: int = 64, touch_channels: int | None = None):
         super().__init__()
         self.bins = BinNet(len(BIN_CHANNELS))
         self.rel = nn.Linear(len(REL_CHANNELS) * REL, rel_dim)
-        self.touch = nn.Linear(len(TOUCH_CHANNELS) * STEPS, touch_dim)
+        self.touch = nn.Linear((touch_channels or len(TOUCH_CHANNELS)) * STEPS, touch_dim)
         self.out = nn.Sequential(nn.Linear(self.bins.out_dim + rel_dim + touch_dim, d_model), nn.GELU(),
                                  nn.Linear(d_model, d_model))
 
@@ -60,8 +60,9 @@ class FlowEncoder3(nn.Module):
 
     def __init__(self, backbone, *, z_dim: int = 128, use_ladder: bool = True, use_sizes: bool = True,
                  use_depth: bool = False, d_model: int = 512, defer_depth: bool = False,
-                 token_dim: int | None = None):
+                 token_dim: int | None = None, touch_channels: int | None = None):
         super().__init__()
+        self.touch_channels = touch_channels
         from .dataset3 import TOKEN_DIM
         token_dim = TOKEN_DIM if token_dim is None else int(token_dim)   # v3.1 linear delta: TOKEN_DIM + 1
         self.token_dim = token_dim
@@ -78,7 +79,7 @@ class FlowEncoder3(nn.Module):
 
     def attach_depth(self) -> None:
         if self.use_depth and not hasattr(self, "depth_net"):
-            self.depth_net = DepthNet(self.d_model)
+            self.depth_net = DepthNet(self.d_model, touch_channels=self.touch_channels)
 
     def module_names(self) -> tuple:
         return self.BASE_MODULES + (("depth_net",) if self.use_depth else ())
@@ -109,7 +110,7 @@ class FlowEncoder3(nn.Module):
             if dbin is None:
                 dbin = tok.new_zeros(batch, minutes, len(BIN_CHANNELS), LADDER_BINS)
                 drel = tok.new_zeros(batch, minutes, len(REL_CHANNELS), REL)
-                dtouch = tok.new_zeros(batch, minutes, len(TOUCH_CHANNELS), STEPS)
+                dtouch = tok.new_zeros(batch, minutes, self.touch_channels or len(TOUCH_CHANNELS), STEPS)
             dep = self.depth_net(dbin, drel, dtouch)
             emb = emb + torch.cat([dep, dep.new_zeros(batch, 1, dep.shape[-1])], 1)
         return emb
@@ -227,18 +228,39 @@ def loss_terms3(q, dz_pred, zf, rev, batch, weights: dict, *, train: bool) -> di
 
 
 MODEL_OPTIONS = ("alpha_init", "token_linear_delta")      # contract v3.1 model.options, every key required
+# contract v3.2: v3.1's keys plus the depth presentation levers (research applied; 0 / False = v3.1's presentation)
+MODEL_OPTIONS_V32 = MODEL_OPTIONS + ("depth_relative_minutes", "depth_levels", "depth_linear_relative_minutes",
+                                     "hidden_touch_queue")
 
 
 def check_model_options(options: dict) -> dict:
-    """Contract v3.1 ``model.options``: exactly the known keys, typed (fail closed on anything else)."""
-    if set(options) != set(MODEL_OPTIONS):
-        raise ValueError(f"model options {sorted(options)} must be exactly {sorted(MODEL_OPTIONS)}")
+    """Contract v3.1 / v3.2 ``model.options``: exactly one version's known keys, typed (fail closed on anything else).
+    ``depth_relative_minutes`` (v3.2): 0 = v3.1's depth scale; W > 0 = each depth size over its own causal trailing
+    W-minute mean level (dataset3.relative_denominators)."""
+    if set(options) not in (set(MODEL_OPTIONS), set(MODEL_OPTIONS_V32)):
+        raise ValueError(f"model options {sorted(options)} must be exactly {sorted(MODEL_OPTIONS)} or "
+                         f"{sorted(MODEL_OPTIONS_V32)}")
     if not isinstance(options["token_linear_delta"], bool):
         raise ValueError("model.options.token_linear_delta must be a bool")
     alpha = options["alpha_init"]
     if isinstance(alpha, bool) or not isinstance(alpha, (int, float)) or not np.isfinite(alpha):
         raise ValueError("model.options.alpha_init must be a finite number")
+    for key, hi in (("depth_relative_minutes", 240), ("depth_linear_relative_minutes", 240), ("depth_levels", REL)):
+        if key in options:
+            w = options[key]
+            if isinstance(w, bool) or not isinstance(w, int) or not 0 <= w <= hi:
+                raise ValueError(f"model.options.{key} must be an int in [0, {hi}]")
+    if "hidden_touch_queue" in options and options["hidden_touch_queue"] is not False:
+        # lever Q was measured and adjudicated out (docs, v3.2 "Research applied"): the hidden-minute same-level queue
+        # flow is path-conditioned and carries the move's sign; the leak rule keeps every hidden-minute depth zero
+        raise ValueError("model.options.hidden_touch_queue must be exactly false (lever Q excluded by the leak rule)")
     return dict(options)
+
+
+def depth_touch_channels(options: dict | None) -> int:
+    """Touch-series channels of the depth module: v3's 10, plus the linear relative best-level bid and ask sizes when
+    ``depth_linear_relative_minutes`` > 0 (contract v3.2)."""
+    return len(TOUCH_CHANNELS) + (2 if (options or {}).get("depth_linear_relative_minutes", 0) else 0)
 
 
 def build_model3(arm: str, backbone_factory, device: str, options: dict | None = None) -> ArmModel3:
@@ -250,11 +272,12 @@ def build_model3(arm: str, backbone_factory, device: str, options: dict | None =
     if arm in F_ARMS3:
         scalar = arm == "SCALAR"
         encoder = FlowEncoder3(backbone_factory(), use_ladder=not scalar, use_sizes=not scalar,
-                               use_depth=arm in DEPTH_ARMS, defer_depth=True, token_dim=token_dim)
+                               use_depth=arm in DEPTH_ARMS, defer_depth=True, token_dim=token_dim,
+                               touch_channels=depth_touch_channels(opts))
     model = ArmModel3(arm, encoder, alpha_init=float(opts["alpha_init"])).to(device)
     assert_only_flow_trainable(model)
     return model
 
 
-__all__ = ["ArmModel3", "DepthNet", "FlowEncoder3", "Head3", "MODEL_OPTIONS", "build_model3", "check_model_options",
+__all__ = ["ArmModel3", "DepthNet", "FlowEncoder3", "Head3", "MODEL_OPTIONS", "MODEL_OPTIONS_V32", "depth_touch_channels", "build_model3", "check_model_options",
            "loss_terms3", "reverse_mse_rows", "WINDOW"]

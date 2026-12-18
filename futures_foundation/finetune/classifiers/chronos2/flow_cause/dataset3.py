@@ -290,9 +290,47 @@ def _std_log(x: np.ndarray, axes) -> np.ndarray:
     return np.maximum(np.log1p(np.maximum(np.nan_to_num(x.astype(np.float64)), 0)).std(axis=axes), 1e-6)
 
 
-def fit_depth_scale(depth: dict, train_idx: np.ndarray, *, max_minutes: int = 100_000, seed: int = 0) -> dict:
+REL_KEYS = {"book_end": -1, "flux": -1, "book_rel_end": -1, "flux_rel": -1, "touch": -2}   # key -> bin / step axis
+REL_FLOOR, REL_CAP = 1e-3, 1e3
+LIN_REL_CAP = 20.0                    # linear relative best-level size: capped at 20x its trailing level
+TS_IDX = dfx.TS
+
+
+def relative_denominators(depth: dict, minutes: int) -> dict:
+    """Contract v3.2 ``depth_relative_minutes`` = W: per session, minute and channel, the causal trailing mean (over
+    the valid minutes in [m - W + 1, m]) of the channel's mean level across its bins (touch: across its 5-second
+    steps). Minute m's denominator reads no minute after m, and nothing from another session, so it fits nothing
+    and needs no training data; hidden minutes are zeroed after scaling as before."""
+    valid = depth["valid"].astype(np.float64)                                 # [S, M]
+    cnt = np.concatenate([np.zeros((len(valid), 1)), np.cumsum(valid, 1)], 1)
+    m = np.arange(valid.shape[1])
+    lo = np.maximum(m - minutes + 1, 0)
+    n = np.maximum(cnt[:, m + 1] - cnt[:, lo], 1.0)
+    out = {}
+    for key, axis in REL_KEYS.items():
+        x = np.maximum(np.nan_to_num(depth[key].astype(np.float64)), 0)
+        level = x.mean(axis) * valid[..., None]                               # [S, M, C]
+        cs = np.concatenate([np.zeros((len(valid), 1, level.shape[-1])), np.cumsum(level, 1)], 1)
+        out[key] = ((cs[:, m + 1] - cs[:, lo]) / n[..., None]).astype(np.float32)
+    return out
+
+
+def depth_log(key: str, x: np.ndarray, den: np.ndarray | None) -> np.ndarray:
+    """log1p of a depth size block, absolute (v3 / v3.1) or over its causal trailing level (v3.2 relative): ``den``
+    has the block's leading shape plus its channel axis (broadcast over the bins / steps)."""
+    x = np.maximum(np.nan_to_num(x.astype(np.float64)), 0)
+    if den is not None:
+        d = np.maximum(den.astype(np.float64), REL_FLOOR)
+        d = d[..., None] if REL_KEYS[key] == -1 else d[..., None, :]
+        x = np.minimum(x / d, REL_CAP)
+    return np.log1p(x)
+
+
+def fit_depth_scale(depth: dict, train_idx: np.ndarray, *, max_minutes: int = 100_000, seed: int = 0,
+                    rel_den: dict | None = None) -> dict:
     """Per-channel std of log1p(size) over valid minutes of the fold's training sessions only
-    (like v2 ``ladder_scale``); the observed mask is raw (scale 1)."""
+    (like v2 ``ladder_scale``); the observed mask is raw (scale 1). v3.2 relative depth: the std of the relative
+    values (``rel_den``)."""
     s_idx, m_idx = np.nonzero(depth["valid"][train_idx])
     if len(s_idx) == 0:
         raise RuntimeError("no valid depth minute in the training sessions")
@@ -300,6 +338,12 @@ def fit_depth_scale(depth: dict, train_idx: np.ndarray, *, max_minutes: int = 10
         pick = np.sort(np.random.default_rng(seed).choice(len(s_idx), max_minutes, replace=False))
         s_idx, m_idx = s_idx[pick], m_idx[pick]
     s_idx = train_idx[s_idx]
+    if rel_den is not None:
+        sd = lambda key, axes: np.maximum(depth_log(key, depth[key][s_idx, m_idx], rel_den[key][s_idx, m_idx])
+                                          .std(axis=axes), 1e-6)
+        return {"bin": np.concatenate([sd("book_end", (0, 2)), [1.0, 1.0], sd("flux", (0, 2))]).tolist(),
+                "rel": np.concatenate([sd("book_rel_end", (0, 2)), sd("flux_rel", (0, 2))]).tolist(),
+                "touch": sd("touch", (0, 1)).tolist(), "relative_minutes": True}
     book = _std_log(depth["book_end"][s_idx, m_idx], (0, 2))
     flux = _std_log(depth["flux"][s_idx, m_idx], (0, 2))
     rel_book = _std_log(depth["book_rel_end"][s_idx, m_idx], (0, 2))
@@ -319,6 +363,14 @@ class Builder3:
         self.price_mean = np.asarray(norm.price_scale["mean"])
         self.price_std = np.asarray(norm.price_scale["std"])
         self.ladder_scale = np.asarray(norm.ladder_scale)[None, None, :, None]
+        w = int((tables.options or {}).get("depth_relative_minutes", 0))
+        self.rel_den = relative_denominators(depth, w) if w > 0 else None     # v3.2 relative depth (causal)
+        opts = tables.options or {}
+        self.depth_levels = int(opts.get("depth_levels", 0))                  # v3.2: 0 = every bin and distance
+        wl = int(opts.get("depth_linear_relative_minutes", 0))
+        self.lin_den = relative_denominators(depth, wl)["touch"] if wl > 0 else None   # v3.2 linear best-level sizes
+        if opts.get("hidden_touch_queue", False) is not False:    # lever Q: measured, adjudicated out (fail closed)
+            raise ValueError("hidden_touch_queue must be false: every hidden-minute depth input stays zero")
         if tables.depth_scale is not None:
             sc = tables.depth_scale
             self.bin_scale = np.asarray(sc["bin"])[None, None, :, None]
@@ -395,11 +447,20 @@ class Builder3:
         d = self.d
         minutes = (t - WINDOW)[:, None] + np.arange(WINDOW)[None, :]
         take = lambda key: d[key][src[:, None], minutes].astype(np.float64)
-        log = lambda x: np.log1p(np.maximum(np.nan_to_num(x), 0))
-        dbin = np.concatenate([log(take("book_end")), np.nan_to_num(take("obs_end")), log(take("flux"))], 2)
+        den = (lambda key: None) if self.rel_den is None else (lambda key: self.rel_den[key][src[:, None], minutes])
+        log = lambda key: depth_log(key, take(key), den(key))
+        dbin = np.concatenate([log("book_end"), np.nan_to_num(take("obs_end")), log("flux")], 2)
         dbin = dbin / self.bin_scale
-        drel = np.concatenate([log(take("book_rel_end")), log(take("flux_rel"))], 2) / self.rel_scale
-        dtouch = log(take("touch")).transpose(0, 1, 3, 2) / self.touch_scale
+        drel = np.concatenate([log("book_rel_end"), log("flux_rel")], 2) / self.rel_scale
+        dtouch = log("touch").transpose(0, 1, 3, 2) / self.touch_scale
+        if self.lin_den is not None:     # v3.2: best-level bid and ask sizes over their causal trailing level, linear
+            sizes = np.maximum(np.nan_to_num(take("touch")[..., [TS_IDX["bid_size"], TS_IDX["ask_size"]]]), 0)
+            den = np.maximum(self.lin_den[src[:, None], minutes][..., [TS_IDX["bid_size"], TS_IDX["ask_size"]]], REL_FLOOR)
+            lin = np.minimum(sizes / den[:, :, None, :], LIN_REL_CAP).transpose(0, 1, 3, 2)
+            dtouch = np.concatenate([dtouch, lin], 2)
+        if self.depth_levels:            # v3.2: the first K levels per side from the touch, and the touch series only
+            dbin = np.zeros_like(dbin)
+            drel[:, :, :, self.depth_levels:] = 0.0
         hidden = hidden_mask(spans)[:, :, None, None]
         dbin, drel, dtouch = (np.where(hidden, 0.0, x) for x in (dbin, drel, dtouch))
         return dbin.astype(np.float32), drel.astype(np.float32), dtouch.astype(np.float32)
@@ -607,7 +668,7 @@ def fit_fold3(corpus, depth, rows: dict, donors: dict, train_idx: np.ndarray, fo
     norm = fit_normalizer(corpus, str(fold), train_idx,
                           {"A": tr["A"], "volume": tr["V"], "price": rows_price_raw_all_spans(corpus, depth, tr)})
     tables = FoldTables3(norm=norm, zw=zw, rows=rows, donors=donors,
-                         depth_scale=fit_depth_scale(depth, train_idx),
+                         depth_scale=fit_depth_scale(depth, train_idx, rel_den=_rel_den(depth, options)),
                          options=None if options is None else dict(options))
     builder = Builder3(corpus, depth, tables)
     if builder.linear_delta:
@@ -615,6 +676,11 @@ def fit_fold3(corpus, depth, rows: dict, donors: dict, train_idx: np.ndarray, fo
     tables.rev_stats = builder.fit_rev_stats()
     tables.lin_stats = builder.fit_lin_stats()
     return builder
+
+
+def _rel_den(depth: dict, options: dict | None) -> dict | None:
+    w = int((options or {}).get("depth_relative_minutes", 0))
+    return relative_denominators(depth, w) if w > 0 else None
 
 
 def fit_delta_scale(builder: Builder3, train_rows: dict, max_rows: int = 20_000, seed: int = 0) -> float:

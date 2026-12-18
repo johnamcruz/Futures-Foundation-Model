@@ -105,6 +105,8 @@ class StageA3Family:
         if model.encoder is not None:
             fit = infer3(model, builder, "train", fit_idx, arm, device, want_rev=True)
             arrays["fit_zf"], arrays["fit_index"] = fit["zf"], fit_idx
+            if getattr(family, "save_fit_q", False):     # v3.2: span-1 quantiles on the fit rows (train vs out of time)
+                arrays["fit_q"] = fit["q"]
             if "zr" in fit:
                 arrays["fit_zr"] = fit["zr"]
         _atomic_npz(Path(out_dir) / "pred.npz", **arrays)
@@ -162,6 +164,24 @@ def fit_lin_unit(builder, out_dir: Path, seed: int, budget: dict, identity: str)
     _atomic_json(out_dir / "report.json", summary)
     _atomic_json(out_dir / "done.json", summary)
     return summary
+
+
+class StageA32Family(StageA3Family):
+    """Contract v3.2: v3.1's family plus the generalization diagnostics (report only, never selection): per-epoch
+    learning curves and the fit rows' span-1 quantiles in pred.npz. v3 and v3.1 runs keep StageA3Family unchanged."""
+    save_fit_q = True
+
+    @staticmethod
+    @torch.no_grad()
+    def epoch_curves(model, builder, arm, device, train_idx, val_idx) -> dict:
+        """Learning curves: mean forward pinball of r0_1 at span 1, eval mode, on a fixed subset of training rows
+        and on the validation rows (the fit data's chronologically last block)."""
+        from .stats import pinball_rows
+        out = {}
+        for block, idx in (("train", train_idx), ("validation", val_idx)):
+            q = infer3(model, builder, block, idx, arm, device, want_rev=False)["q"]
+            out[f"{block}_pinball_s1"] = float(pinball_rows(q, builder.tab.rows[block]["r0_sp"][idx, 0]).mean())
+        return out
 
 
 def is_flow_arm(arm: str) -> bool:

@@ -150,6 +150,9 @@ class StageAFamily:
         return _train_lin(builder, out_dir, seed, budget, identity)
 
 
+CURVE_ROWS = 4000          # fixed training rows scored each epoch (learning curves; report only, never selection)
+
+
 def train_arm(*, arm: str, seed: int, builder, out_dir: str | Path, budget: dict, weights: dict,
               device: str, backbone_factory=None, identity: str, warm_state: dict | None = None,
               log=print, family=None) -> dict:
@@ -174,6 +177,7 @@ def train_arm(*, arm: str, seed: int, builder, out_dir: str | Path, budget: dict
     n_train = len(rows["train"]["s"])
     val_idx = subset(len(rows["validation"]["s"]), budget["val_rows"], seed=7)
     fit_idx = subset(n_train, budget["readout_rows"], seed=11)
+    curve_idx = subset(n_train, budget.get("curve_rows", CURVE_ROWS), seed=17)   # fixed train rows: per-epoch curves
     state_path = out_dir / "trainer.pt"
     history, start, best, bad, best_state = [], 0, math.inf, 0, None
     readout_init = None
@@ -219,6 +223,8 @@ def train_arm(*, arm: str, seed: int, builder, out_dir: str | Path, budget: dict
                   "seconds": time.time() - t0, "alpha": _alpha(model)}
         if has_flow:
             record["readout_val_mse"] = readout_mse(builder, model, arm, device, fit_idx, val_idx, family)
+        if hasattr(family, "epoch_curves"):     # report only: forward pinball at span 1, fixed train rows vs val
+            record["curves"] = family.epoch_curves(model, builder, arm, device, curve_idx, val_idx)
         improved = val < best - 1e-6
         if improved:
             best, bad, best_state = val, 0, _trainable_state(model)
