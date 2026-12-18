@@ -116,3 +116,16 @@ def test_the_contract_preregisters_one_walk_forward_on_the_chosen_settings():
     s = load_contract(V32)["settings_sweep"]
     assert "ONCE" in s["preregistration"] and "no retuning" in s["preregistration"]
     assert "nothing from 2023 on" in s["protocol"] and "seed 2 at stride 1" in s["protocol"]
+
+
+
+def test_search_trials_record_the_cap_and_the_rescore_enforces_it():
+    assert (sweep32.SEARCH_EPOCHS, sweep32.SEARCH_WARMUP) == (20, 6)
+    r = _ev(best_at_cap=True, enforce_cap=False)
+    assert r["feasible"] and r["hit_cap"] is True and r["cap_enforced"] is False
+    assert not _ev(best_at_cap=True, enforce_cap=True)["feasible"]
+    assert not _ev(rank=10.0, enforce_cap=False)["feasible"] and not _ev(oot_ratio_over_lin=1.2, enforce_cap=False)["feasible"]
+    text = (Path(__file__).resolve().parents[1] / "scripts/chronos/chronos2_flow_cause_sweep.py").read_text()
+    assert "max_epochs=sweep32.SEARCH_EPOCHS" in text and "enforce_cap=False" in text
+    s = load_contract(V32)["settings_sweep"]
+    assert "20 epochs" in s["protocol"] and "40 epochs / patience 5 (cap enforced)" in s["protocol"] and s["bias"]

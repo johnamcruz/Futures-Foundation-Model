@@ -2,6 +2,10 @@
 and the budget, the objective and its hard constraints, and the summary. The design, inputs and leak rules are fixed;
 only settings move. Data: foldA_inner (fold A's fit window; its last 63 trading days out of time); nothing from 2023+.
 
+Epochs: search trials cap at ``SEARCH_EPOCHS`` (20; pruner warm-up 6) without the cap constraint (``hit_cap`` is an
+attribute); the seed-1 re-score of the top 5 and the seed-2 confirmation run at the contract's 40 epochs with it. A
+20-epoch cap favours fast learners (e.g. a higher learning rate); the 40-epoch re-score is the guard.
+
 Objective (maximise): the worst half-month window's forward skill of FLOWD over LIN on the out-of-time block plus the
 forward depth swap skill (real vs donor depth, same model). Hard constraints (else infeasible, value -inf): the
 effective rank of z_f >= the contract's collapse threshold; the best epoch not ended by the cap (patience-aware); the
@@ -22,6 +26,7 @@ SPACE = {
     "depth_width": ("cat", (0.5, 1.0, 2.0)),
     "span1_weight": ("float", 0.4, 0.8),
 }
+SEARCH_EPOCHS, SEARCH_WARMUP = 20, 6
 CURRENT = {"learning_rate": 3e-4, "lora_rank": 8, "vicreg_var": 0.3, "vicreg_cov": 0.03, "dropout": 0.0,
            "depth_width": 1.0, "span1_weight": 0.55}       # the frozen base design (v3.1 C4), enqueued as trial 0
 
@@ -69,8 +74,10 @@ def pruner_value(record: dict) -> float:
 
 
 def evaluate(*, worst_window_vs_lin: float, swap_forward: float, swap_reverse: float, rank: float, rank_min: float,
-             best_at_cap, oot_ratio_over_lin: float, max_ratio: float) -> dict:
-    """The trial's objective and constraints (fail closed: a missing or non-finite value is infeasible)."""
+             best_at_cap, oot_ratio_over_lin: float, max_ratio: float, enforce_cap: bool = True) -> dict:
+    """The trial's objective and constraints (fail closed: a missing or non-finite value is infeasible). Search trials
+    (``enforce_cap`` False: a 20-epoch cap, owner 2026-12-17) record ``hit_cap`` instead of failing on it; the seed-1
+    re-score and the confirmation run at 40 epochs and enforce it."""
     reasons = []
     vals = (worst_window_vs_lin, swap_forward, rank, oot_ratio_over_lin)
     if not all(isinstance(v, (int, float, np.floating)) and not isinstance(v, bool) and math.isfinite(float(v))
@@ -79,7 +86,7 @@ def evaluate(*, worst_window_vs_lin: float, swap_forward: float, swap_reverse: f
     else:
         if rank < rank_min:
             reasons.append(f"rank {rank:.1f} < {rank_min:g}")
-        if best_at_cap is not False:
+        if enforce_cap and best_at_cap is not False:
             reasons.append(f"the cap ended the run (best_at_cap {best_at_cap!r})")
         if oot_ratio_over_lin > max_ratio:
             reasons.append(f"out-of-time/train over LIN {oot_ratio_over_lin:.4f} > {max_ratio:g}")
@@ -87,7 +94,8 @@ def evaluate(*, worst_window_vs_lin: float, swap_forward: float, swap_reverse: f
     value = float(worst_window_vs_lin) + float(swap_forward) if feasible else float("-inf")
     return {"value": value, "feasible": feasible, "infeasible_reasons": reasons,
             "worst_window_vs_lin": worst_window_vs_lin, "swap_forward": swap_forward, "swap_reverse": swap_reverse,
-            "rank": rank, "best_at_cap": best_at_cap, "oot_ratio_over_lin": oot_ratio_over_lin}
+            "rank": rank, "best_at_cap": best_at_cap, "hit_cap": best_at_cap is not False,
+            "cap_enforced": bool(enforce_cap), "oot_ratio_over_lin": oot_ratio_over_lin}
 
 
 def top_feasible(trials: list[dict], k: int) -> list[dict]:

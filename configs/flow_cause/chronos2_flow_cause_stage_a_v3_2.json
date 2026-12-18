@@ -473,7 +473,7 @@
     }
   ],
   "settings_sweep": {
-    "protocol": "Optuna TPE (seed 20261217) on foldA_inner only (fold A's fit data, 2020-12-01..2022-12-30; its last 63 trading days out of time); nothing from 2023 on. scripts/chronos/chronos2_flow_cause_sweep.py, logic in flow_cause/sweep32.py. 24 trials with seed 0 at stride 2 (iteration only), trial 0 the base design; median pruner on the per-epoch validation pinball after 8 epochs; max_epochs 40 / patience 5; one job on the GPU. Then the top 5 feasible trials re-scored with seed 1; the pick is the best mean of seeds 0 and 1 among trials feasible on both; then the pick confirmed with seed 2 at stride 1",
+    "protocol": "Optuna TPE (seed 20261217) on foldA_inner only (fold A's fit data, 2020-12-01..2022-12-30; its last 63 trading days out of time); nothing from 2023 on. scripts/chronos/chronos2_flow_cause_sweep.py, logic in flow_cause/sweep32.py. 24 trials with seed 0 at stride 2 (iteration only), trial 0 the base design; search trials capped at 20 epochs (patience 5; owner 2026-12-17: the cap is recorded as hit_cap, not a constraint) and pruned by a median pruner on the per-epoch validation pinball after 6 epochs; one job on the GPU. Then the top 5 feasible trials re-scored with seed 1 at the contract's 40 epochs / patience 5 (cap enforced); the pick is the best mean of seeds 0 and 1 among trials feasible on both; then the pick confirmed with seed 2 at stride 1 and 40 epochs (cap enforced)",
     "space": {
       "learning_rate": "log [9e-5, 9e-4] (0.3x-3x of 3e-4)",
       "lora_rank": [
@@ -501,8 +501,9 @@
       "span1_weight": "[0.4, 0.8], spans 2, 3, 5 share the rest equally"
     },
     "objective": "maximise the worst half-month window's forward skill of FLOWD over LIN on the out-of-time block plus the forward depth swap skill; the reverse swap skill is an attribute",
-    "hard_constraints": "effective rank of z_f >= 16; the cap did not end the run (patience-aware); out-of-time/train pinball ratio over LIN's <= max_oot_ratio_over_lin; otherwise the trial is infeasible (value -inf)",
+    "hard_constraints": "effective rank of z_f >= 16 and out-of-time/train pinball ratio over LIN's <= max_oot_ratio_over_lin in every run; the cap must not have ended the run (patience-aware) in the 40-epoch re-score and confirmation (search trials record hit_cap only); otherwise the run is infeasible (value -inf)",
     "status": "model.options (lora_rank, dropout, depth_width), training.learning_rate / span_weights and objective.weights vicreg_var / vicreg_cov hold the base design (v3.1 C4) until the sweep's confirmed pick is written here, with the study summary in docs/chronos2_flow_cause_ssl.md (v3.2); that edit changes the contract sha and needs a new run id",
-    "preregistration": "the walk-forward (smoke, folds A and B, fold 0 reported, then fold C's single look and the final run) runs ONCE on the chosen settings; no retuning after any 2023, 2024 or 2025 result is seen"
+    "preregistration": "the walk-forward (smoke, folds A and B, fold 0 reported, then fold C's single look and the final run) runs ONCE on the chosen settings; no retuning after any 2023, 2024 or 2025 result is seen",
+    "bias": "a 20-epoch search cap favours faster-learning settings (e.g. a higher learning rate); the 40-epoch seed-1 re-score of the top 5 catches settings that only looked good as fast learners at 20 or that overfit after 20; the pick's two-seed mean mixes the 20-epoch seed-0 value with the 40-epoch seed-1 value (as decided)"
   }
 }

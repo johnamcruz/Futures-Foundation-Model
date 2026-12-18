@@ -910,12 +910,17 @@ removing the main reason for R30; every base attempt was cut at the 12-epoch cap
 inconclusive.
 
 Settings sweep (contract `settings_sweep`; `scripts/chronos/chronos2_flow_cause_sweep.py`, `flow_cause/sweep32.py`):
-24 Optuna TPE trials on foldA_inner (seed 0, stride 2, median pruner after 8 epochs; trial 0 the base design) over the
+24 Optuna TPE trials on foldA_inner (seed 0, stride 2, capped at 20 epochs with patience 5, median pruner after 6
+epochs; trial 0 the base design) over the
 learning rate (0.3x-3x), LoRA rank {4, 8, 16}, VICReg var [0.1, 1.0] / cov [0.01, 0.1], dropout [0, 0.2] on the token
 embedding, depth-module width {0.5x, 1x, 2x} and the span-1 weight [0.4, 0.8]; objective = worst half-month window's
 forward skill over LIN + the forward swap skill, infeasible below rank 16, when the cap ended the run, or above the
-overfit cap. The top 5 feasible trials are re-scored with seed 1 (pick = best two-seed mean), the pick confirmed with
-seed 2 at stride 1, and written into the contract with the study summary here. Pre-registered: the walk-forward runs
+overfit cap (search trials record whether they hit the 20-epoch cap rather than failing on it). The top 5 feasible
+trials are re-scored with seed 1 at the real 40 epochs / patience 5 with the cap enforced (pick = best two-seed mean),
+the pick confirmed with seed 2 at stride 1 and 40 epochs (cap enforced), and written into the contract with the study
+summary here. Bias, noted: a 20-epoch search cap favours fast-learning settings (e.g. a higher learning rate); the
+40-epoch re-score of the top 5 is the guard against settings that only looked good as fast learners or that overfit
+after 20 epochs. Pre-registered: the walk-forward runs
 ONCE on the chosen settings; no retuning after any 2023-2025 result.
 
 ### Running v3.2

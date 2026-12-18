@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Contract v3.2 settings sweep on foldA_inner (Optuna TPE, SQLite study, median pruner; one job on the GPU).
 
-  search   --n-trials 24            seed 0, pruned on the per-epoch validation pinball (warm-up 8 epochs); trial 0 is
-                                    the frozen base design; resumable (re-run the same command)
-  rescore  --top 5                  the top feasible trials with seed 1; the pick = best mean of seeds 0 and 1
-  confirm                           the pick with seed 2 at stride 1 (every decision minute)
+  search   --n-trials 24            seed 0, 20 epochs (the cap recorded, not a constraint), pruned on the per-epoch
+                                    validation pinball (warm-up 6); trial 0 the frozen base design; resumable
+  rescore  --top 5                  the top feasible trials with seed 1 at the contract's 40 epochs (cap enforced);
+                                    the pick = best mean of seeds 0 and 1
+  confirm                           the pick with seed 2 at stride 1 and 40 epochs (cap enforced)
   summary                           top trials, parameter importances (JSON + PNG), the pick and its confirmation
 
 Every path is an argument (as the stage runner). Nothing from 2023 on is read: foldA_inner ends 2022-12-30.
@@ -40,7 +41,7 @@ def parser():
     p.add_argument("--n-trials", type=int, default=24)
     p.add_argument("--top", type=int, default=5)
     p.add_argument("--stride", type=int, default=2)
-    p.add_argument("--warmup", type=int, default=8)
+    p.add_argument("--warmup", type=int, default=sweep32.SEARCH_WARMUP)
     p.add_argument("--device", default="mps", choices=("mps", "cpu", "cuda"))
     return p
 
@@ -67,8 +68,10 @@ class Sweep:
             direction="maximize", load_if_exists=True, sampler=optuna.samplers.TPESampler(seed=20261217),
             pruner=optuna.pruners.MedianPruner(n_startup_trials=4, n_warmup_steps=args.warmup))
 
-    def _budget(self, contract, stride):
-        tr = contract["training"]
+    def _budget(self, contract, stride, max_epochs=None):
+        tr = dict(contract["training"])
+        if max_epochs is not None:
+            tr["max_epochs"] = int(max_epochs)
         self.builder.tab.rows["train"] = sweep32.iteration_stride(self.full_train, stride)
         n = len(self.builder.tab.rows["train"]["s"])
         lo, hi = tr["steps_per_epoch_bounds"]
@@ -77,13 +80,13 @@ class Sweep:
                                    "readout_rows")} | {"steps_per_epoch": steps, "span_weights": dict(tr["span_weights"]),
                                                        "train_rows": n, "stride": stride}
 
-    def run_trial(self, params, seed, out, stride, report=None) -> dict:
+    def run_trial(self, params, seed, out, stride, report=None, max_epochs=None, enforce_cap=True) -> dict:
         from futures_foundation.finetune.classifiers.chronos2.flow_cause import evaluate3
         from futures_foundation.finetune.classifiers.chronos2.flow_cause.checks import collapse_check
         from futures_foundation.finetune.classifiers.chronos2.flow_cause.evaluate import load_preds
         from futures_foundation.finetune.classifiers.chronos2.flow_cause.train import run_identity, train_arm
         from futures_foundation.finetune.classifiers.chronos2.flow_cause.train3 import StageA32Family
-        contract, budget = sweep32.apply(params, self.contract, self._budget(self.contract, stride))
+        contract, budget = sweep32.apply(params, self.contract, self._budget(self.contract, stride, max_epochs))
         b = self.builder
         b.tab.options = dict(contract["model"]["options"])
         out.mkdir(parents=True, exist_ok=True)
@@ -104,8 +107,9 @@ class Sweep:
                                swap_forward=sw["forward"]["point"], swap_reverse=sw["reverse"]["point"], rank=float(rank),
                                rank_min=col["effective_rank_min"], best_at_cap=gen.get("best_at_cap"),
                                oot_ratio_over_lin=gen["oot_ratio_over_lin"],
-                               max_ratio=self.contract["decision"]["smoke_gate"]["max_oot_ratio_over_lin"])
-        res.update(seed=seed, stride=stride, best_epoch=gen.get("best_epoch"), skill_vs_lin=sc["pairs"]["LIN"]["all"],
+                               max_ratio=self.contract["decision"]["smoke_gate"]["max_oot_ratio_over_lin"],
+                               enforce_cap=enforce_cap)
+        res.update(seed=seed, stride=stride, max_epochs=budget["max_epochs"], best_epoch=gen.get("best_epoch"), skill_vs_lin=sc["pairs"]["LIN"]["all"],
                    skill_vs_lin_train=gen["skill_over_lin_on_train"], train_rows=budget["train_rows"])
         (out / f"result_seed{seed}.json").write_text(json.dumps(res, indent=1, default=float))
         return res
@@ -118,7 +122,8 @@ class Sweep:
             trial.report(sweep32.pruner_value(record), epoch)
             if trial.should_prune():
                 raise self.optuna.TrialPruned(f"pruned at epoch {epoch}")
-        res = self.run_trial(params, 0, out, self.args.stride, report)
+        res = self.run_trial(params, 0, out, self.args.stride, report, max_epochs=sweep32.SEARCH_EPOCHS,
+                             enforce_cap=False)
         for k, v in res.items():
             trial.set_user_attr(k, v if not isinstance(v, float) or math.isfinite(v) else str(v))
         return res["value"]
