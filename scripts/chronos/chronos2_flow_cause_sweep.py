@@ -293,9 +293,15 @@ def search(s: Sweep, args) -> None:
     # and replaced by a new TPE draw, at most MAX_REPLACED_FAILS times (a systematic bug cannot loop forever)
     failed = lambda: sum(t.state.name == "FAIL" for t in s.study.trials)
     fails_at_start = failed()
+    def stop_on_fails(study, trial):                     # the cap holds inside one optimize pass too
+        if failed() - fails_at_start >= MAX_REPLACED_FAILS:
+            study.stop()
     while finished() < n_trials and failed() - fails_at_start < MAX_REPLACED_FAILS:
-        s.study.optimize(s.objective, n_trials=n_trials - finished(), catch=(Exception,))
-    s.runner.log(f"sweep search done: {finished()} finished, {failed() - fails_at_start} failed in this run")
+        s.study.optimize(s.objective, n_trials=n_trials - finished(), catch=(Exception,), callbacks=[stop_on_fails])
+    done = {"finished": finished(), "n_trials": n_trials, "failed_this_run": failed() - fails_at_start,
+            "complete": finished() >= n_trials}
+    (s.dir / "search_done.json").write_text(json.dumps(done, indent=1))
+    s.runner.log(f"sweep search done: {done}")
 
 
 def main() -> int:
@@ -313,19 +319,33 @@ def main() -> int:
         path = s.dir / "rescore.json"
         scores = json.loads(path.read_text()) if path.is_file() else {}
 
+        errors_path = s.dir / "rescore_errors.json"
+        errors = json.loads(errors_path.read_text()) if errors_path.is_file() else {}
+
         def run(t):                                       # the second out-of-time block P (no seed approach)
-            try:
-                return s.run_trial(t["params"], 0, s.dir / f"trial_{t['number']:03d}" / "rescore_P", args.stride,
-                                   "P", enforce_cap=False)   # as the search: recorded, judged by the 60-epoch training
-            except Exception as error:                    # review 2026-12-19: a failed block-P run scores -inf
-                s.runner.log(f"rescore: trial {t['number']} failed on block P: {type(error).__name__}: {error}")
-                return {"value": None, "error": f"{type(error).__name__}: {error}"[:500]}
+            # review 2026-12-19: a failed block-P run is retried once (a transient error never drops a top trial); a
+            # second failure is recorded (rescore_errors.json) and scores -inf, except the base's: its score is the
+            # bar every pick must beat, so then nothing is picked (fail closed; a rerun retries it)
+            for attempt in (1, 2):
+                try:
+                    return s.run_trial(t["params"], 0, s.dir / f"trial_{t['number']:03d}" / "rescore_P", args.stride,
+                                       "P", enforce_cap=False)   # as the search: recorded, judged by the 60-epoch run
+                except Exception as error:
+                    msg = f"{type(error).__name__}: {error}"[:500]
+                    s.runner.log(f"rescore: trial {t['number']} failed on block P (attempt {attempt}): {msg}")
+            errors[str(t["number"])] = msg
+            errors_path.write_text(json.dumps(errors, indent=1))
+            if base and t["number"] == base[0]["number"]:
+                (s.dir / "chosen.json").write_text(json.dumps({"beats_base": False, "eligible": [], "base_error": msg,
+                                                               "note": "the base failed on block P: no pick"}, indent=1))
+                raise SystemExit(f"the base trial failed on block P twice ({msg}): no pick; rerun rescore to retry")
+            return {"value": None, "error": msg}
         top = sweep32.top_trials(s.trials(), args.top)   # owner 2026-12-19: the objective alone ranks (no gate)
+        base = [t for t in s.trials() if t["state"] == "COMPLETE" and t["params"] == s.space.base][:1]
         if not top:                                       # review: report before training anything on block P
             (s.dir / "chosen.json").write_text(json.dumps({"beats_base": False, "eligible": [],
                                                            "note": "no completed trial: nothing to re-score"}, indent=1))
             raise SystemExit("no completed trial in the study: nothing to re-score; report back")
-        base = [t for t in s.trials() if t["state"] == "COMPLETE" and t["params"] == s.space.base][:1]
         for t in top + [b for b in base if b["number"] not in {x["number"] for x in top}]:
             if str(t["number"]) not in scores:            # the base design is always re-scored the same way
                 sweep32.rescore([t], run, scores)
@@ -342,6 +362,7 @@ def main() -> int:
         chosen = sweep32.over_base(chosen, base_min, base_number=base[0]["number"] if base else None)
         rows = {t["number"]: t for t in s.trials()}
         chosen["params"] = {n: rows[n]["params"] for n in chosen["order"]}
+        chosen["block_p_errors"] = errors                 # trials scored -inf after two failed block-P runs
         (s.dir / "chosen.json").write_text(json.dumps(chosen, indent=1))
     return 0
 

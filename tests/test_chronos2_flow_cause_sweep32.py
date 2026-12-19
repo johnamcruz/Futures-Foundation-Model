@@ -139,7 +139,7 @@ def test_the_cap_is_recorded_not_enforced_in_the_40_epoch_search_and_rescore():
     text = (Path(__file__).resolve().parents[1] / "scripts/chronos/chronos2_flow_cause_sweep.py").read_text()
     assert text.count("enforce_cap=False") == 2 and '"search_epochs": self.space.max_epochs' in text
     assert 'res = self.run_trial(params, 0, out, self.args.stride, "A", report, enforce_cap=False)' in text
-    assert '"rescore_P", args.stride,\n                                   "P", enforce_cap=False)' in text
+    assert '"rescore_P", args.stride,\n                                       "P", enforce_cap=False)' in text
     assert "pruner=sweep32.make_pruner(space)" in text and "Hyperband" not in text
     assert "protected = params == self.space.base or params in self.space.corners" in text
     assert "sweep32.cost_gate(" in text and "if not cost[\"ok\"] and not args.tiny:" in text
@@ -349,7 +349,7 @@ def test_the_driver_runs_the_corners_first_and_has_no_stop_rules():
     assert search.index("for c in s.space.corners:") < search.index("s.study.optimize(s.objective, n_trials=n_trials - finished()")
     assert "catch=(RuntimeError,)" not in search                       # any failure is recorded, never an abort
     assert "skip_if_exists=not sweep32.interrupted_only(s.trials(), params)" in search
-    assert "corners_verdict" not in search and "fallback_trigger" not in search and "callbacks=" not in search
+    assert "corners_verdict" not in search and "fallback_trigger" not in search and "callbacks=[stop_on_fails]" in search
     assert "sweep32.corner_results(s.trials(), s.space.corners)" in search              # recorded for the report
 
 
@@ -630,6 +630,9 @@ def test_search_replaces_failed_trials_until_n_trials_finish(tmp_path):
     states = [t.state.name for t in s.study.trials]
     assert states.count("COMPLETE") == 10 and states.count("FAIL") == 2       # all 10 finished despite 2 failures
     assert (tmp_path / "corners.json").is_file() and not (tmp_path / "fallback.json").exists()
+    import json as _json
+    assert _json.loads((tmp_path / "search_done.json").read_text()) == {"finished": 10, "n_trials": 10,
+                                                                         "failed_this_run": 2, "complete": True}
 
 
 def test_search_stops_replacing_after_max_failures(tmp_path):
@@ -644,7 +647,9 @@ def test_search_stops_replacing_after_max_failures(tmp_path):
     s = _fake_sweep(tmp_path, objective)
     mod.search(s, types.SimpleNamespace(design="primary", n_trials=10, tiny=False))
     states = [t.state.name for t in s.study.trials]
-    assert states.count("COMPLETE") == 1 and 1 <= states.count("FAIL") <= 2 + mod.MAX_REPLACED_FAILS + 9
+    assert states.count("COMPLETE") == 1 and states.count("FAIL") == 2 + mod.MAX_REPLACED_FAILS   # 2 corners + the cap
+    import json as _json
+    assert _json.loads((tmp_path / "search_done.json").read_text())["complete"] is False
 
 
 def test_a_non_finite_diagnostic_is_recorded_not_a_failure():
@@ -664,4 +669,6 @@ def test_a_failed_block_p_run_scores_minus_inf_and_the_pick_proceeds():
     assert sweep32.pick({int(k): v for k, v in scores.items()})["number"] == 4
     text = (Path(__file__).resolve().parents[1] / "scripts/chronos/chronos2_flow_cause_sweep.py").read_text()
     branch = text[text.index('elif args.mode == "rescore":'):text.index("def summary(")]
-    assert "except Exception as error:" in branch and 'return {"value": None, "error"' in branch
+    assert "except Exception as error:" in branch and 'return {"value": None, "error": msg}' in branch
+    assert "for attempt in (1, 2):" in branch and 'raise SystemExit(f"the base trial failed on block P twice' in branch
+    assert branch.index("base = [t for t") < branch.index("sweep32.rescore([t], run, scores)")
