@@ -672,3 +672,23 @@ def test_a_failed_block_p_run_scores_minus_inf_and_the_pick_proceeds():
     assert "except Exception as error:" in branch and 'return {"value": None, "error": msg}' in branch
     assert "for attempt in (1, 2):" in branch and 'raise SystemExit(f"the base trial failed on block P twice' in branch
     assert branch.index("base = [t for t") < branch.index("sweep32.rescore([t], run, scores)")
+
+
+def test_max_sweep_hours_flag_lets_a_longer_search_run(tmp_path):
+    """Owner 2026-12-19: 20 trials is not enough. The trial count is a CLI choice (not in the study guard), so the
+    expected-time limit is too: without the flag a long search still stops before any search trial; with it, it runs."""
+    import types
+    mod = _script()
+    assert next(a.default for a in mod.parser()._actions if a.dest == "max_sweep_hours") is None
+
+    def objective(trial, p):
+        trial.set_user_attr("hours", 10.0)             # 10 h per trial x 17 remaining = 170 h > the 96 h default
+        return p["dropout"]
+    s = _fake_sweep(tmp_path / "a", objective)
+    (tmp_path / "a").mkdir()
+    with pytest.raises(SystemExit, match="over the limit"):
+        mod.search(s, types.SimpleNamespace(design="primary", n_trials=20, tiny=False, max_sweep_hours=None))
+    s2 = _fake_sweep(tmp_path / "b", objective)
+    (tmp_path / "b").mkdir()
+    mod.search(s2, types.SimpleNamespace(design="primary", n_trials=20, tiny=False, max_sweep_hours=200.0))
+    assert [t.state.name for t in s2.study.trials].count("COMPLETE") == 20

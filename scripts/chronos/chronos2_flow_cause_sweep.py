@@ -49,6 +49,9 @@ def parser():
     p.add_argument("--study-dir", type=Path, required=True, help="the study's SQLite file and trial outputs live here")
     p.add_argument("--design", choices=("primary", "fallback"), default="primary")
     p.add_argument("--n-trials", type=int, default=None, help="default: the space file's search.n_trials")
+    p.add_argument("--max-sweep-hours", type=float, default=None,
+                   help="expected-time limit for the remaining trials (default: the library's MAX_SWEEP_HOURS); raise "
+                        "it with --n-trials (owner 2026-12-19: 20 trials is not enough)")
     p.add_argument("--space", type=Path, default=sweep32.DEFAULT_SPACE_PATH,
                    help="the search space (JSON: settings with ranges/choices, base values, the fields they write, "
                         "corners); edit it or pass your own to search other settings")
@@ -283,7 +286,9 @@ def search(s: Sweep, args) -> None:
                                                    default=float))
     base_hours = [t["attrs"].get("hours") for t in s.trials() if t["state"] == "COMPLETE" and t["params"] == s.space.base]
     n_trials = args.n_trials or s.space.n_trials
-    cost = sweep32.cost_gate(base_hours[:1], max(n_trials - finished(), 0))   # the base trial's measured hours
+    limit = getattr(args, "max_sweep_hours", None)
+    cost = sweep32.cost_gate(base_hours[:1], max(n_trials - finished(), 0),   # the base trial's measured hours
+                             **({} if limit is None else {"max_hours": float(limit)}))
     s.runner.log(f"sweep cost: {cost}")
     (s.dir / "cost.json").write_text(json.dumps(cost, indent=1, default=float))
     if not cost["ok"] and not args.tiny:
