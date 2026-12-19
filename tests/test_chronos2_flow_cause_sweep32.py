@@ -595,3 +595,20 @@ def test_the_pruner_short_circuits_losers_but_never_a_learning_trial():
         raw["pruner"] = bad_cfg
         with pytest.raises(ValueError):
             sweep32.load_space(raw)
+
+
+def test_the_sweep_overfit_ceiling_is_config_and_the_driver_uses_it():
+    # owner 2026-12-19: the contract's 1.06 passed only a corner that learned nothing; the sweep's ceiling is 1.15
+    import json as _json
+    sp = sweep32.load_space()
+    assert sp.max_oot_ratio == 1.15
+    raw = _json.loads(sweep32.DEFAULT_SPACE_PATH.read_text())
+    for bad in (None, True, 0.9, float("nan"), "1.2"):
+        r = _json.loads(_json.dumps(raw))
+        r["search"]["max_oot_ratio_over_lin"] = bad
+        with pytest.raises(ValueError):
+            sweep32.load_space(r)
+    text = (Path(__file__).resolve().parents[1] / "scripts/chronos/chronos2_flow_cause_sweep.py").read_text()
+    assert "max_ratio=self.space.max_oot_ratio" in text and 'smoke_gate"]["max_oot_ratio_over_lin"]' not in text
+    assert _ev(oot_ratio_over_lin=1.09, max_ratio=sp.max_oot_ratio)["feasible"]
+    assert not _ev(oot_ratio_over_lin=1.16, max_ratio=sp.max_oot_ratio)["feasible"]

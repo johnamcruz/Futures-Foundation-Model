@@ -179,7 +179,7 @@ class Sweep:
             forward=forward, reverse=reverse, swap_forward=sw["forward"]["point"], swap_reverse=sw["reverse"]["point"],
             rank=float(cc["effective_rank"]), rank_min=col["effective_rank_min"], best_at_cap=gen.get("best_at_cap"),
             oot_ratio_over_lin=gen["oot_ratio_over_lin"],
-            max_ratio=self.contract["decision"]["smoke_gate"]["max_oot_ratio_over_lin"], enforce_cap=enforce_cap,
+            max_ratio=self.space.max_oot_ratio, enforce_cap=enforce_cap,     # the space file's ceiling (owner 2026-12-19)
             collapse_ok=cc["ok"],
             gate={"skill_vs_lin": sc["pairs"]["LIN"]["all"]["point"],
                   "worst_window_upper_vs_lin": sc["pairs"]["LIN"]["worst_window_upper"],

@@ -69,6 +69,10 @@ class Space:
         if not all(isinstance(v, int) and not isinstance(v, bool) and v >= 1 for v in vals) or vals[1] > vals[0]:
             raise ValueError(f"sweep space: search {search} needs integers with 1 <= min_epochs <= max_epochs")
         self.max_epochs, self.min_epochs, self.n_trials = vals
+        ratio = search.get("max_oot_ratio_over_lin")     # owner 2026-12-19: the sweep's overfit ceiling is config
+        if isinstance(ratio, bool) or not _finite(ratio) or ratio < 1.0:
+            raise ValueError(f"sweep space: search.max_oot_ratio_over_lin {ratio!r} must be a number >= 1 (fail closed)")
+        self.max_oot_ratio = float(ratio)
         smp = raw.get("sampler")
         if not (isinstance(smp, dict) and smp.get("name") in SAMPLERS and isinstance(smp.get("n_startup_trials"), int)
                 and smp["n_startup_trials"] >= 1 and isinstance(smp.get("seed"), int)):
@@ -297,8 +301,8 @@ def evaluate(*, forward: dict, reverse: dict, swap_forward: float, swap_reverse:
     constraints as continuous margins for Optuna (each <= 0 when satisfied). The depth swap is a constraint only (a
     model fragile to wrong depth would raise it without predicting better). ``value`` is None only when a metric is
     missing or non-finite (the caller FAILs the trial). ``feasible`` is the HARD verdict that ``top_feasible``, the
-    re-score, ``pick`` and the confirmation use. ``enforce_cap`` False only records ``hit_cap`` (legacy); every
-    v3.2 sweep run enforces it. ``gate`` carries the smoke gate's own items (``GATE_KEYS``)."""
+    re-score and ``pick`` use. ``enforce_cap`` False only records ``hit_cap`` (the 40-epoch sweep runs: the
+    cut-short rule is written for 60-epoch runs). ``gate`` carries the smoke gate's own items (``GATE_KEYS``)."""
     reasons = []
     if not (_finite(rank_min) and _finite(max_ratio) and max_ratio >= 1.0):
         reasons.append("contract constants (rank_min, max_ratio) malformed")

@@ -112,7 +112,9 @@
     "max_epochs": 40,
     "min_epochs": 20,
     "n_trials": 20,
-    "note": "owner 2026-12-18: the sweep's job is to find the settings that learn, not to prove generalization; each trial may run up to 40 epochs (min 20), the pruner cuts the clearly losing ones, early stopping (contract patience 8) ends one that stops improving; the chosen settings are then trained in full (60 epochs, every row) in the Stage A walk-forward, aimed at generalization"
+    "note": "owner 2026-12-18: the sweep's job is to find the settings that learn, not to prove generalization; each trial may run up to 40 epochs (min 20), the pruner cuts the clearly losing ones, early stopping (contract patience 8) ends one that stops improving; the chosen settings are then trained in full (60 epochs, every row) in the Stage A walk-forward, aimed at generalization",
+    "max_oot_ratio_over_lin": 1.15,
+    "max_oot_ratio_note": "owner 2026-12-19: the contract's 1.06 (set on 12-epoch runs still learning at their cap) is not a sweep gate: in the first study it passed only a corner that learned nothing (1.008, worse than LIN on its own training rows) and failed the base (1.091) and the other corner (1.082), both above LIN in every out-of-time month. The sweep selects on out-of-time skill itself (worst months, two blocks); the ratio is recorded, with 1.15 kept only as a ceiling against a run that fits its training rows alone"
   },
   "sampler": {
     "name": "tpe",

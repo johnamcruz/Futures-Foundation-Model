@@ -890,6 +890,8 @@ other underfit test is unchanged (FLOWD must beat LIN on its own training rows).
 the EMA validation loss, plus the unchanged train vs out-of-time gap constraint.
 In the settings sweep (40-epoch trials, search and re-score) "cut short" is recorded (`hit_cap`, `tail_improvement`) but is not a constraint: the rule is written for 60-epoch runs, and the base trial was still learning at its 40-epoch cap (-2.6% over its last 8 epochs), so enforcing it would mark nearly every trial infeasible. The chosen settings' 60-epoch training judges it.
 
+The sweep's overfit ceiling is the space file's `search.max_oot_ratio_over_lin` (1.15; owner 2026-12-19), not the contract's 1.06 (set on 12-epoch runs still learning at their cap). In the first study 1.06 passed only the corner that learned nothing (ratio 1.008, worse than LIN on its own training rows) and failed the base (1.091) and the other corner (1.082), both above LIN in every out-of-time month. The sweep selects on out-of-time skill itself (worst months, two blocks); the ratio is recorded, and 1.15 only rejects a run that fits its training rows alone.
+
 The first 60-epoch study's noise floor (the base design at several seeds) and its stability targets are removed
 (owner 2026-12-18: no seed approach); its two finished seeds are recorded in the contract's change log.
 
