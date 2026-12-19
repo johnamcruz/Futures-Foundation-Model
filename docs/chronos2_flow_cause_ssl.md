@@ -888,6 +888,7 @@ running-best validation loss fell by more than 1% (relative) over its last 20% o
 end; flagged and reported, expected to be rare). Contracts without the schedule keep the patience-window rule. The
 other underfit test is unchanged (FLOWD must beat LIN on its own training rows). Overfit guard: early stopping on
 the EMA validation loss, plus the unchanged train vs out-of-time gap constraint.
+In the settings sweep (40-epoch trials, search and re-score) "cut short" is recorded (`hit_cap`, `tail_improvement`) but is not a constraint: the rule is written for 60-epoch runs, and the base trial was still learning at its 40-epoch cap (-2.6% over its last 8 epochs), so enforcing it would mark nearly every trial infeasible. The chosen settings' 60-epoch training judges it.
 
 The first 60-epoch study's noise floor (the base design at several seeds) and its stability targets are removed
 (owner 2026-12-18: no seed approach); its two finished seeds are recorded in the contract's change log.

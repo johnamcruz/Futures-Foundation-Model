@@ -132,10 +132,14 @@ def test_each_constraint_makes_the_run_infeasible_with_a_positive_margin(kw):
     assert not r["feasible"] and math.isfinite(r["value"]) and max(r["constraints"]) > 0
 
 
-def test_the_cap_is_recorded_in_search_and_enforced_at_40_epochs():
+def test_the_cap_is_recorded_not_enforced_in_the_40_epoch_search_and_rescore():
+    # 2026-12-18: the cut-short rule is written for 60-epoch runs; the base trial was still learning at 40 (-2.6% over
+    # its last 8 epochs) and the cap made it infeasible: in the sweep it is recorded (hit_cap), the 60-epoch run judges
     assert not hasattr(sweep32, "SEARCH_EPOCHS") and sweep32.load_space().max_epochs == 40    # the space file's budget
     text = (Path(__file__).resolve().parents[1] / "scripts/chronos/chronos2_flow_cause_sweep.py").read_text()
-    assert "enforce_cap=False" not in text and '"search_epochs": self.space.max_epochs' in text
+    assert text.count("enforce_cap=False") == 2 and '"search_epochs": self.space.max_epochs' in text
+    assert 'res = self.run_trial(params, 0, out, self.args.stride, "A", report, enforce_cap=False)' in text
+    assert '"rescore_P", args.stride, "P",\n                               enforce_cap=False)' in text
     assert "pruner=sweep32.make_pruner(space)" in text and "Hyperband" not in text
     assert "protected = params == self.space.base or params in self.space.corners" in text
     assert "sweep32.cost_gate(" in text and "if not cost[\"ok\"] and not args.tiny:" in text
@@ -478,7 +482,7 @@ def test_the_pick_is_the_best_worse_block_and_must_be_above_the_base():
 def test_the_driver_rescores_on_block_p_and_has_no_confirm():
     text = (Path(__file__).resolve().parents[1] / "scripts/chronos/chronos2_flow_cause_sweep.py").read_text()
     rescore_branch = text[text.index('elif args.mode == "rescore":'):text.index("def summary(")]
-    assert 's.run_trial(t["params"], 0, s.dir / f"trial_{t[\'number\']:03d}" / "rescore_P", args.stride, "P")' in rescore_branch
+    assert 's.run_trial(t["params"], 0, s.dir / f"trial_{t[\'number\']:03d}" / "rescore_P", args.stride, "P",' in rescore_branch
     assert "sweep32.over_base(chosen, base_min" in rescore_branch and "s.refuse_if_triggered()" in rescore_branch
     assert '"confirm"' not in text and "confirm_with_fallback" not in text and not hasattr(sweep32, "confirm_with_fallback")
     assert 'tr["max_epochs"] = int(self.space.max_epochs)' in text and 'out["min_epochs"] = int(self.space.min_epochs)' in text

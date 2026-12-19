@@ -216,7 +216,10 @@ class Sweep:
                 import optuna
                 raise optuna.TrialPruned(f"pruned at epoch {epoch}")
         try:
-            res = self.run_trial(params, 0, out, self.args.stride, "A", report)
+            # 2026-12-18 23:30: "cut short" (best_at_cap) is recorded, not a constraint, in the sweep: its rule is written for
+            # 60-epoch runs, and a 40-epoch search trial still learning at its cap is expected (the base: -2.6% over its
+            # last 8 epochs); the 60-epoch training of the pick judges it (owner: the sweep only finds the settings)
+            res = self.run_trial(params, 0, out, self.args.stride, "A", report, enforce_cap=False)
         except RuntimeError as error:     # a real failure (decided); Ctrl-C leaves no "error" (interrupted, re-queued)
             trial.set_user_attr("error", str(error)[:500])
             raise
@@ -321,7 +324,8 @@ def main() -> int:
         scores = json.loads(path.read_text()) if path.is_file() else {}
 
         def run(t):                                       # the second out-of-time block P (no seed approach)
-            return s.run_trial(t["params"], 0, s.dir / f"trial_{t['number']:03d}" / "rescore_P", args.stride, "P")
+            return s.run_trial(t["params"], 0, s.dir / f"trial_{t['number']:03d}" / "rescore_P", args.stride, "P",
+                               enforce_cap=False)       # as the search: recorded, judged by the 60-epoch training
         top = sweep32.top_feasible(s.trials(), args.top)
         if not top and args.tiny:                         # plumbing only: 2-epoch runs are never feasible
             top = sorted((t for t in s.trials() if t["state"] == "COMPLETE" and t["value"] is not None),
