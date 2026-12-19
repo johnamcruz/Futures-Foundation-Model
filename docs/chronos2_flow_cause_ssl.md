@@ -892,6 +892,8 @@ In the settings sweep (40-epoch trials, search and re-score) "cut short" is reco
 
 The sweep's overfit ceiling is the space file's `search.max_oot_ratio_over_lin` (1.15; owner 2026-12-19), not the contract's 1.06 (set on 12-epoch runs still learning at their cap). In the first study 1.06 passed only the corner that learned nothing (ratio 1.008, worse than LIN on its own training rows) and failed the base (1.091) and the other corner (1.082), both above LIN in every out-of-time month. The sweep selects on out-of-time skill itself (worst months, two blocks); the ratio is recorded, and 1.15 only rejects a run that fits its training rows alone.
 
+Later the same day (owner): **no gates and no stop rules in the sweep.** The objective alone ranks trials (Optuna gets no constraints); every check (overfit ratio, skill vs LIN, depth swap, underfit, collapse, cut short) is recorded per trial for the report. Overfitting is handled inside each run by early stopping on the out-of-time EMA validation loss (best checkpoint kept), and the pruner cuts clear losers in epochs 10-19. The corners, the early-infeasible stop and the automatic 2023 fallback no longer stop the study; the re-score on block P and the 60-epoch training of the pick remain the checks.
+
 The first 60-epoch study's noise floor (the base design at several seeds) and its stability targets are removed
 (owner 2026-12-18: no seed approach); its two finished seeds are recorded in the contract's change log.
 

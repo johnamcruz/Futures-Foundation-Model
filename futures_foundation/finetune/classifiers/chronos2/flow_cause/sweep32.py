@@ -43,7 +43,6 @@ FIXED = {"depth_width": 1.0, "span1_weight": 0.55}  # the base design's values
 COV_OVER_VAR = 0.1                                   # vicreg_cov = 0.1 x vicreg_var (the base design's ratio)
 MAX_SWEEP_HOURS = 96.0        # 17 trials after the base and corners x ~4.6 h = ~78 h (was 72 for 16 over 4 settings)
 N_TRIALS = 20                 # owner 2026-12-18 evening: 6 settings incl. the LR schedule (was 16 over 4)
-EARLY_INFEASIBLE = 6          # 2026-12-18: no feasible trial after 6 finished -> stop and report (saves ~45 h)
 
 
 class Space:
@@ -126,7 +125,7 @@ def _check_setting(name: str, e) -> dict:
 
 def make_sampler(space: Space, n_existing: int):
     """The space's Optuna sampler (Optuna's design: GPSampler for small budgets; constraints come from
-    trial.set_constraint, not a constraints_func). A fresh seed per invocation (``sampler_seed``)."""
+    none: owner 2026-12-19, the objective alone ranks). A fresh seed per invocation (``sampler_seed``)."""
     import optuna
     cfg = space.sampler
     seed = sampler_seed(cfg["seed"], n_existing)
@@ -145,13 +144,6 @@ def make_pruner(space: Space):
         return optuna.pruners.NopPruner()
     median = optuna.pruners.MedianPruner(n_startup_trials=cfg["n_startup_trials"], n_warmup_steps=cfg["n_warmup_steps"])
     return optuna.pruners.PatientPruner(median, patience=cfg["patience"]) if cfg["name"] == "patient_median" else median
-
-
-def set_constraints(trial, constraints) -> None:
-    """Record a trial's constraint margins with Optuna's own API (each <= 0 satisfied): one named constraint per
-    ``CONSTRAINT_NAMES`` entry."""
-    for name, value in zip(CONSTRAINT_NAMES, constraints):
-        trial.set_constraint(name, float(value))
 
 
 def load_space(source=None) -> Space:
@@ -300,8 +292,8 @@ def evaluate(*, forward: dict, reverse: dict, swap_forward: float, swap_reverse:
     directions; always finite when the metrics are, so constrained TPE can learn toward the feasible region) and its
     constraints as continuous margins for Optuna (each <= 0 when satisfied). The depth swap is a constraint only (a
     model fragile to wrong depth would raise it without predicting better). ``value`` is None only when a metric is
-    missing or non-finite (the caller FAILs the trial). ``feasible`` is the HARD verdict that ``top_feasible``, the
-    re-score and ``pick`` use. ``enforce_cap`` False only records ``hit_cap`` (the 40-epoch sweep runs: the
+    missing or non-finite (the caller FAILs the trial). ``feasible`` and the margins are recorded diagnostics only (owner
+    2026-12-19: the sweep ranks by the objective alone; no gate). ``enforce_cap`` False only records ``hit_cap`` (the 40-epoch sweep runs: the
     cut-short rule is written for 60-epoch runs). ``gate`` carries the smoke gate's own items (``GATE_KEYS``)."""
     reasons = []
     if not (_finite(rank_min) and _finite(max_ratio) and max_ratio >= 1.0):
@@ -363,8 +355,9 @@ def gap_trend(history: list) -> float | None:
 
 
 def run_value(res: dict) -> float:
-    """A re-score or confirmation run's value for ``pick``: its finite value only when HARD-feasible, else -inf."""
-    return float(res["value"]) if res.get("feasible") is True and _finite(res.get("value")) else float("-inf")
+    """A search or re-score run's value for ``pick``: its finite objective, else -inf. Owner 2026-12-19: the objective
+    alone ranks trials (no feasibility gate); overfitting is handled inside each run by early stopping."""
+    return float(res["value"]) if _finite(res.get("value")) else float("-inf")
 
 
 GATE_KEYS = ("skill_vs_lin", "worst_window_upper_vs_lin", "swap_forward_lower", "swap_floor", "swap_reverse_lower",
@@ -375,21 +368,21 @@ def _finite(v) -> bool:
     return isinstance(v, (int, float, np.floating)) and not isinstance(v, bool) and math.isfinite(float(v))
 
 
-def top_feasible(trials: list[dict], k: int) -> list[dict]:
-    """The k best COMPLETE feasible trials (``{"number", "value", "params", "attrs"}``), best first."""
-    ok = [t for t in trials if t.get("state") == "COMPLETE" and t.get("value") is not None
-          and math.isfinite(t["value"]) and (t.get("attrs") or {}).get("feasible") is True]
+def top_trials(trials: list[dict], k: int) -> list[dict]:
+    """The k best COMPLETE trials by objective (``{"number", "value", "params", "attrs"}``), best first (owner
+    2026-12-19: no feasibility gate)."""
+    ok = [t for t in trials if t.get("state") == "COMPLETE" and t.get("value") is not None and math.isfinite(t["value"])]
     return sorted(ok, key=lambda t: -t["value"])[:k]
 
 
 def pick(rescored: dict) -> dict:
     """The final pick from the re-scored top trials: ``{number: [value_block_A, value_block_P]}`` (block A: the
-    search run; block P: the second-period run; -inf unless HARD-feasible) -> the best MINIMUM over the two blocks
-    among trials feasible on both (owner: worst period, not the mean). Ties go to the lower trial number. ``order``
+    search run; block P: the second-period run; -inf when a value is missing) -> the best MINIMUM over the two
+    blocks among trials scored on both (owner: worst period, not the mean). Ties go to the lower trial number. ``order``
     (best first) is the confirmation's fallback order."""
     mins = {n: float(min(v)) for n, v in rescored.items() if len(v) == 2 and all(math.isfinite(x) for x in v)}
     if not mins:
-        raise RuntimeError("no trial is feasible on both blocks: nothing to freeze (fail closed)")
+        raise RuntimeError("no trial has a value on both blocks: nothing to freeze (fail closed)")
     order = [n for n, _ in sorted(mins.items(), key=lambda kv: (-kv[1], kv[0]))]
     return {"number": order[0], "value": mins[order[0]], "mins": mins, "order": order}
 
@@ -397,7 +390,7 @@ def pick(rescored: dict) -> dict:
 def over_base(chosen: dict, base_min, base_number=None) -> dict:
     """Owner 2026-12-18 (no seed approach): keep only picks whose worse-block value is above the base design's (the
     base re-scored the same way); ``eligible`` keeps the pick's order. A base with no score refuses (fail closed); a
-    base infeasible on a block (-inf) is beaten by every feasible pick."""
+    base without a value on a block (-inf) is beaten by every scored pick."""
     if base_min is None or (isinstance(base_min, float) and math.isnan(base_min)):
         return {**chosen, "base_min": base_min, "eligible": [], "beats_base": False,
                 "note": "no base score: nothing is frozen (fail closed)"}
@@ -408,7 +401,7 @@ def over_base(chosen: dict, base_min, base_number=None) -> dict:
 def rescore(top: list[dict], run, scores: dict) -> dict:
     """The top trials (and the base) on the second out-of-time block P (resumable: ``scores`` holds the finished
     ones, keyed by str(number)): ``[block A value from the search run, block P value]``; ``run(trial)`` -> the block-P
-    result dict; a run that is not HARD-feasible scores -inf (``run_value``)."""
+    result dict; a run without a finite value scores -inf (``run_value``)."""
     for t in top:
         key = str(t["number"])
         if key not in scores:
@@ -484,17 +477,6 @@ def interrupted_only(trials: list[dict], params: dict) -> bool:
     return bool(tries) and all(t.get("state") == "FAIL" and not (t.get("attrs") or {}).get("error") for t in tries)
 
 
-def corners_verdict(results: list[dict]) -> dict:
-    """After the base and the ``CORNERS``: if no corner is HARD-feasible, stop before the TPE trials and report the
-    margins (the strongest regularization in the space cannot meet the constraints; not the fallback)."""
-    ok = [r for r in results if isinstance(r, dict) and r.get("feasible") is True]
-    reasons = [r.get("infeasible_reasons") if isinstance(r, dict) else "missing" for r in results]
-    if not ok and any(not isinstance(r, dict) for r in results):     # a corner without a result: not decided (resume)
-        return {"stop": True, "kind": "corners_incomplete", "n_feasible": 0, "reasons": reasons}
-    return {"stop": not ok, "kind": "corners_infeasible" if not ok else "corners_ok", "n_feasible": len(ok),
-            "reasons": reasons}
-
-
 def sticky(verdict_path) -> dict | None:
     """A fired fallback trigger is terminal for the study (no optional stopping): the saved verdict, if it fired."""
     import json
@@ -505,17 +487,6 @@ def sticky(verdict_path) -> dict | None:
         if v.get("trigger") is True and v.get("kind") in FALLBACK_KINDS:
             return v
     return None
-
-
-def fallback_trigger(n_feasible: int, n_finished: int) -> dict:
-    """The pre-registered fallback trigger: fewer than 3 feasible trials after 12 finished ones (the 2023 fallback
-    blocks). Plus an early stop (report back, NOT the fallback): no feasible trial after ``EARLY_INFEASIBLE``."""
-    if n_finished >= 12 and n_feasible < 3:
-        return {"trigger": True, "kind": "feasibility", "why": f"{n_feasible} feasible trials after {n_finished}"}
-    if n_finished >= EARLY_INFEASIBLE and n_feasible == 0:
-        return {"trigger": False, "stop": True, "kind": "early_infeasible",
-                "why": f"no feasible trial after {n_finished}: report back (not the pre-registered fallback)"}
-    return {"trigger": False}
 
 
 DEFAULT = load_space()                                     # the default file (tests, summaries); the driver loads --space

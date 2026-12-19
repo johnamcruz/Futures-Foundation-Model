@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Contract v3.2 settings sweep (Optuna constrained TPE, SQLite study, TPE with a median pruner; one job on the GPU).
 
-  search   --n-trials 20   trial 0 = the base design, the regularization corners (resumable; none feasible: stop and
-                           report), then multivariate constrained TPE over the space file (--space). No seed approach
-                           (owner 2026-12-18): one fixed training seed; no config is ever repeated across seeds.
-                           Fewer than 3 feasible trials after 12 fires the pre-registered fallback (the 2023 blocks).
-  rescore  --top 5         the top feasible trials and the base on the second out-of-time block P; the pick is the
-                           best worse-block value (block A from the search, block P), kept only above the base's
+  search   --n-trials 20   trial 0 = the base design, the regularization corners, then multivariate TPE over the
+                           space file (--space). Owner 2026-12-19: no gates and no stop rules: the objective alone
+                           ranks trials; overfitting is handled inside each run (early stopping on out-of-time EMA
+                           validation keeps the best checkpoint) and the pruner cuts losers in epochs 10-19. Every
+                           check is recorded for the report. No seed approach: one fixed training seed.
+  rescore  --top 5         the top trials by objective and the base on the second out-of-time block P; the pick is
+                           the best worse-block value (block A from the search, block P), reported against the base's
   summary                  top trials, states, importances, corners, cost, re-score, pick
-Every sweep run trains the space file's search.max_epochs (20) and min_epochs (10): the sweep only searches; the
+Every sweep run trains up to the space file's search.max_epochs (40; min_epochs 20): the sweep only searches; the
 chosen settings are then trained in full (60 epochs, every row) in the Stage A walk-forward (owner 2026-12-18).
 
 Objective (settings_sweep.objective): out-of-time generalization, both directions. The blocks come from
@@ -69,7 +70,7 @@ HEARTBEAT_SECONDS, GRACE_SECONDS = 60, 300     # Optuna's stale-trial detection 
 def open_study(args, space):
     """The study, the way Optuna is designed to be resumed: an RDB storage with a heartbeat, so a trial left RUNNING by
     a killed process is failed at the next optimize() and queued once more (RetryHeartbeatStaleTrialCallback); the
-    sampler from the space file (GPSampler by default); constraints come from trial.set_constraint."""
+    sampler from the space file (TPE); no constraints (owner 2026-12-19: the objective alone ranks)."""
     import optuna
     storage = optuna.storages.RDBStorage(
         f"sqlite:///{args.study_dir / 'study.db'}", heartbeat_interval=HEARTBEAT_SECONDS, grace_period=GRACE_SECONDS,
@@ -225,8 +226,6 @@ class Sweep:
             raise
         for k, v in json.loads(json.dumps(res, default=float)).items():       # plain JSON types (numpy -> float)
             trial.set_user_attr(k, v if not isinstance(v, float) or math.isfinite(v) else str(v))
-        if res["value"] is not None:      # Optuna's constraint API (feasible when every value <= 0)
-            sweep32.set_constraints(trial, res["constraints"])
         if res["value"] is None:          # a missing or non-finite metric: FAIL the trial (excluded), never a value
             trial.set_user_attr("error", f"missing metric: {res['infeasible_reasons']}")
             raise RuntimeError(f"trial {trial.number}: {res['infeasible_reasons']}")
@@ -276,12 +275,9 @@ def search(s: Sweep, args) -> None:
         enqueue(c)
     if waiting():
         s.study.optimize(s.objective, n_trials=waiting(), catch=(RuntimeError,))
-    cv = sweep32.corners_verdict(sweep32.corner_results(s.trials(), s.space.corners))
-    (s.dir / "corners.json").write_text(json.dumps(cv, indent=1, default=float))
-    if cv["kind"] == "corners_incomplete":
-        raise SystemExit(f"a regularization corner has no completed run ({cv}); resume to run it")
-    if cv["stop"] and not args.tiny:
-        raise SystemExit(f"no regularization corner is feasible ({cv}); report back before the search trials")
+    # owner 2026-12-19: no gates: the corners are recorded (report), never a stop; the objective ranks every trial
+    (s.dir / "corners.json").write_text(json.dumps(sweep32.corner_results(s.trials(), s.space.corners), indent=1,
+                                                   default=float))
     base_hours = [t["attrs"].get("hours") for t in s.trials() if t["state"] == "COMPLETE" and t["params"] == s.space.base]
     n_trials = args.n_trials or s.space.n_trials
     cost = sweep32.cost_gate(base_hours[:1], max(n_trials - finished(), 0))   # the base trial's measured hours
@@ -290,22 +286,7 @@ def search(s: Sweep, args) -> None:
     if not cost["ok"] and not args.tiny:
         raise SystemExit(f"expected sweep time over the limit: {cost}; report back before starting the trials")
 
-    def check(study, trial):
-        rows = trial_rows(study)
-        done = [t for t in rows if t["state"] == "COMPLETE" and t["value"] is not None]
-        feas = sum((t["attrs"] or {}).get("feasible") is True for t in done)
-        fin = len(done)          # completed trials only: pruned ones never had a feasibility verdict
-        verdict = sweep32.fallback_trigger(feas, fin)
-        if sweep32.sticky(s.verdict_path()) is None:     # a fired trigger is never overwritten (terminal)
-            s.verdict_path().write_text(json.dumps(verdict, indent=1, default=float))
-        if verdict["trigger"]:
-            s.runner.log(f"sweep STOP (pre-registered fallback trigger): {verdict}")
-            study.stop()
-        elif verdict.get("stop"):                        # the early-infeasible stop: report back, NOT the fallback
-            (s.dir / "early_stop.json").write_text(json.dumps(verdict, indent=1, default=float))
-            s.runner.log(f"sweep STOP (report back, not the fallback): {verdict['why']}")
-            study.stop()
-    s.study.optimize(s.objective, n_trials=max(n_trials - finished(), 0), catch=(RuntimeError,), callbacks=[check])
+    s.study.optimize(s.objective, n_trials=max(n_trials - finished(), 0), catch=(RuntimeError,))
 
 
 def main() -> int:
@@ -326,14 +307,11 @@ def main() -> int:
         def run(t):                                       # the second out-of-time block P (no seed approach)
             return s.run_trial(t["params"], 0, s.dir / f"trial_{t['number']:03d}" / "rescore_P", args.stride, "P",
                                enforce_cap=False)       # as the search: recorded, judged by the 60-epoch training
-        top = sweep32.top_feasible(s.trials(), args.top)
-        if not top and args.tiny:                         # plumbing only: 2-epoch runs are never feasible
-            top = sorted((t for t in s.trials() if t["state"] == "COMPLETE" and t["value"] is not None),
-                         key=lambda t: -t["value"])[:args.top]
+        top = sweep32.top_trials(s.trials(), args.top)   # owner 2026-12-19: the objective alone ranks (no gate)
         if not top:                                       # review: report before training anything on block P
             (s.dir / "chosen.json").write_text(json.dumps({"beats_base": False, "eligible": [],
-                                                           "note": "no feasible trial: nothing to re-score"}, indent=1))
-            raise SystemExit("no feasible trial in the study: nothing to re-score; report back")
+                                                           "note": "no completed trial: nothing to re-score"}, indent=1))
+            raise SystemExit("no completed trial in the study: nothing to re-score; report back")
         base = [t for t in s.trials() if t["state"] == "COMPLETE" and t["params"] == s.space.base][:1]
         for t in top + [b for b in base if b["number"] not in {x["number"] for x in top}]:
             if str(t["number"]) not in scores:            # the base design is always re-scored the same way
@@ -361,7 +339,7 @@ def summary(args) -> int:
     d = args.study_dir / study_name(args)
     trials = trial_rows(study)
     pruned = [t for t in trials if t["state"] == "PRUNED"]
-    out = {"top": sweep32.top_feasible(trials, 5), "n": len(trials), "settings": dict(study.user_attrs),
+    out = {"top": sweep32.top_trials(trials, 5), "n": len(trials), "settings": dict(study.user_attrs),
            "states": {st: sum(t["state"] == st for t in trials) for st in {t["state"] for t in trials}},
            "pruned": {"n": len(pruned), "epochs": {t["number"]: t["last_step"] for t in pruned}},
            "feasible": sum((t["attrs"] or {}).get("feasible") is True for t in trials)}
