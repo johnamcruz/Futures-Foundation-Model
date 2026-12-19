@@ -26,14 +26,14 @@ def test_the_v32_contract_carries_the_stability_settings():
     tr = load_contract(V32)["training"]
     assert tr["patience"] == 8 and tr["max_epochs"] == 60 and tr["budget_hours_per_run"] == 12.0
     assert stability.check_stability(tr) == {
-        "lr_schedule": {"kind": "warmup_plateau", "warmup_epochs": 1.0, "factor": 0.5, "plateau_patience": 3,
-                        "min_fraction": 0.05},
+        "lr_schedule": {"kind": "warmup_cosine", "warmup_epochs": 1.0, "min_fraction": 0.05},   # 2026-12-18 evening
         "ema_tau_epochs": 2.5, "min_epochs": 20}
     assert evaluate3.truncation_rule(tr) == {"tail_fraction": 0.2, "min_relative_improvement": 0.01}
     reason = tr["truncation_rule"]["reason"]
     assert "flagged and reported" in reason and "still descending at the end" in reason
     assert "0.143" in tr["stability_note"] and "patience 8" in tr["fail_fast"]["early_stopping"]
-    assert "reduce-on-plateau" in tr["stability_note"] and "min_epochs 20" in tr["stability_note"]
+    assert "warmup_cosine" in tr["stability_note"] and "min_epochs 20" in tr["stability_note"]
+    assert "never fired" in tr["stability_note"]
     v31 = load_contract(V31)["training"]
     assert not set(stability.STABILITY_KEYS) & set(v31) and evaluate3.truncation_rule(v31) is None
 
@@ -41,10 +41,10 @@ def test_the_v32_contract_carries_the_stability_settings():
 @pytest.mark.parametrize("mutate", [
     lambda t: t.pop("ema_tau_epochs"), lambda t: t.update(ema_tau_epochs=True), lambda t: t.update(ema_tau_epochs=0),
     lambda t: t.update(min_epochs=20.0), lambda t: t.update(min_epochs=-1), lambda t: t.update(min_epochs=True),
-    lambda t: t["lr_schedule"].update(kind="warmup_cosine"), lambda t: t["lr_schedule"].update(min_fraction=0),
-    lambda t: t["lr_schedule"].update(factor=1.0), lambda t: t["lr_schedule"].update(plateau_patience=0),
-    lambda t: t["lr_schedule"].update(plateau_patience=3.0), lambda t: t["lr_schedule"].pop("warmup_epochs"),
-    lambda t: t.update(lr_schedule="plateau")])
+    lambda t: t["lr_schedule"].update(kind="cosine"), lambda t: t["lr_schedule"].update(min_fraction=0),
+    lambda t: t["lr_schedule"].update(min_fraction=1.5), lambda t: t["lr_schedule"].update(warmup_epochs=-1),
+    lambda t: t["lr_schedule"].update(factor=0.5), lambda t: t["lr_schedule"].pop("warmup_epochs"),
+    lambda t: t.update(lr_schedule="cosine")])
 def test_malformed_stability_settings_fail_closed(mutate):
     tr = copy.deepcopy(load_contract(V32)["training"])
     mutate(tr)
@@ -169,42 +169,6 @@ def _run(seed, value, fwd, rev, best_at_cap=False, ran=20, need=12):
     return {"seed": seed, "value": value, "forward_worst2_month": fwd, "reverse_worst2_month": rev,
             "forward_regime_penalty": 0.0, "reverse_regime_penalty": 0.0, "skill_vs_lin": fwd + 0.01,
             "reverse_vs_rev_lin": rev + 0.01, "best_at_cap": best_at_cap, "epochs_run": ran, "min_epochs": need}
-
-
-def test_the_noise_floor_decomposes_and_checks_the_stability_targets():
-    runs = [_run(0, 0.10, 0.02, 0.18), _run(1, 0.12, 0.03, 0.19), _run(2, 0.11, 0.025, 0.17), _run(3, 0.13, 0.02, 0.2)]
-    floor = sweep32.noise_floor(runs)
-    assert floor["full_block_seed_sd"]["skill_vs_lin"] == pytest.approx(np.std([0.03, 0.04, 0.035, 0.03], ddof=1))
-    assert floor["full_block_seed_sd"]["reverse_vs_rev_lin"] == pytest.approx(np.std([0.19, 0.2, 0.18, 0.21], ddof=1))
-    assert set(sweep32.SEED_ROW) >= {"best_epoch", "stop_reason", "tail_improvement", "epochs_run", "min_epochs"}
-    assert sweep32.STABILITY_TARGETS == {"max_seed_sd": 0.05}
-    ok = sweep32.stability_targets(floor, runs)
-    assert ok["met"] is True and ok["misses"] == []
-    wide = sweep32.noise_floor([dict(r, value=v) for r, v in zip(runs, (0.17, 0.0, 0.25, -0.06))])
-    assert sweep32.stability_targets(wide, runs)["met"] is False                     # SD 0.14 > 0.05
-    for bad in (dict(best_at_cap=True), dict(best_at_cap=None), dict(epochs_run=11), dict(min_epochs=None)):
-        rows = [dict(runs[0], **bad)] + runs[1:]
-        assert sweep32.stability_targets(floor, rows)["met"] is False, bad
-    d = floor["direction_seed_sd"]
-    assert d["forward"] == pytest.approx(np.std([0.02, 0.03, 0.025, 0.02], ddof=1))
-    assert d["reverse"] == pytest.approx(np.std([0.18, 0.19, 0.17, 0.2], ddof=1))
-
-
-def test_a_noisy_reverse_direction_misses_the_targets_even_when_the_objective_does_not():
-    runs = [_run(0, 0.10, 0.02, 0.10), _run(1, 0.11, 0.02, 0.22), _run(2, 0.10, 0.025, 0.05), _run(3, 0.11, 0.02, 0.2)]
-    floor = sweep32.noise_floor(runs)
-    assert floor["seed_sd"]["value"] <= 0.05 and floor["direction_seed_sd"]["forward"] <= 0.05
-    out = sweep32.stability_targets(floor, runs)
-    assert out["met"] is False and any(m.startswith("reverse seed SD") for m in out["misses"])
-    floor.pop("direction_seed_sd")
-    assert sweep32.stability_targets(floor, runs)["met"] is False                    # missing: fail closed
-
-
-def test_the_search_gate_refuses_an_unmet_floor_except_in_tiny_mode():
-    assert sweep32.floor_gate({"targets": {"met": True}}, tiny=False) is None
-    for floor in ({"targets": {"met": False, "misses": ["x"]}}, {}, {"targets": None}, {"targets": {"met": 1}}, None):
-        assert "misses the stability targets" in sweep32.floor_gate(floor, tiny=False)
-        assert sweep32.floor_gate(floor, tiny=True) is None
 
 
 # ------------------------------------------------------------------ the training loop (torch)
@@ -369,3 +333,200 @@ def test_a_resumed_run_reproduces_an_uninterrupted_one(tmp_path):
     h_cut = json.loads((tmp_path / "cut" / "history.json").read_text())["history"]
     assert [h["curves"]["w_eval"] for h in h_cut] == pytest.approx([h["curves"]["w_eval"] for h in h_full], rel=1e-6)
     assert [h["lr_end"] for h in h_cut] == pytest.approx([h["lr_end"] for h in h_full])
+
+
+def test_cosine_factor_warms_up_then_falls_to_the_floor_at_the_last_step():
+    f = lambda step: stability.cosine_factor(step, 10, 110, 0.05)
+    assert f(0) == f(10) == pytest.approx(1.0)                    # flat 1 through the warmup (warmup_factor ramps it)
+    assert f(109) == pytest.approx(0.05) and f(500) == pytest.approx(0.05)
+    assert f(10 + 49) == pytest.approx(0.05 + 0.95 * 0.5 * (1 + math.cos(math.pi * 49 / 99)))
+    vals = [f(s) for s in range(10, 110)]
+    assert all(a >= b for a, b in zip(vals, vals[1:]))           # monotone after the warmup
+    assert stability.is_cosine({"kind": "warmup_cosine"}) and not stability.is_cosine(SCHED) and not stability.is_cosine(None)
+
+
+def test_the_plateau_schedule_still_validates_for_older_runs():
+    tr = {"lr_schedule": dict(SCHED), "ema_tau_epochs": 2.5, "min_epochs": 20}
+    assert stability.check_stability(tr)["lr_schedule"]["kind"] == "warmup_plateau"
+
+
+COSINE = {"kind": "warmup_cosine", "warmup_epochs": 1.0, "min_fraction": 0.05}
+
+
+@torch_only
+def test_train_arm_cosine_anneals_and_stops_on_patience_after_min_epochs(tmp_path):
+    out, _ = _train(tmp_path / "cos", _budget(lr_schedule=dict(COSINE), max_epochs=10, min_epochs=6), FLAT)
+    hist = json.loads((tmp_path / "cos" / "history.json").read_text())["history"]
+    assert out["epochs_run"] == 6 and out["stop_reason"] == "patience"     # no rate-floor condition under the cosine
+    lrs = [h["lr_end"] for h in hist]
+    exp = [0.05 * stability.cosine_factor(e * 4 + 3, 4, 40, 0.05) for e in range(6)]
+    assert lrs == pytest.approx(exp) and all(a > b for a, b in zip(lrs[1:], lrs[2:]))
+    assert "lr_scale_next" not in hist[0]                                    # no plateau state under the cosine
+    full, _ = _train(tmp_path / "cap", _budget(lr_schedule=dict(COSINE), max_epochs=10, min_epochs=10), FLAT)
+    last = json.loads((tmp_path / "cap" / "history.json").read_text())["history"][-1]["lr_end"]
+    assert full["epochs_run"] == 10 and last == pytest.approx(0.05 * 0.05)  # the last step sits at the floor
+
+
+def test_linear_factor_and_the_decay_dispatch():
+    f = lambda step: stability.linear_factor(step, 10, 110, 0.05)
+    assert f(0) == f(10) == pytest.approx(1.0) and f(109) == pytest.approx(0.05)
+    assert f(10 + 33) == pytest.approx(1 - 0.95 / 3)
+    lin = {"kind": "warmup_linear", "warmup_epochs": 1, "min_fraction": 0.05}
+    assert stability.is_cosine(lin) and stability.decay_factor(lin, 43, 10, 110) == pytest.approx(f(43))
+    cos = {"kind": "warmup_cosine", "warmup_epochs": 1, "min_fraction": 0.05}
+    assert stability.decay_factor(cos, 43, 10, 110) == pytest.approx(stability.cosine_factor(43, 10, 110, 0.05))
+    tr = {"lr_schedule": lin, "ema_tau_epochs": 2.5, "min_epochs": 20}
+    assert stability.check_stability(tr)["lr_schedule"] == {**lin, "warmup_epochs": 1.0}
+
+
+def test_the_plateau_relative_bar_counts_only_real_progress():
+    bar = dict(SCHED, min_relative_improvement=0.002)
+    assert stability.schedule_improved(0.999, 1.0, bar) is False          # 0.1% < 0.2%: no progress for the schedule
+    assert stability.schedule_improved(0.997, 1.0, bar) is True
+    assert stability.schedule_improved(0.999, 1.0, SCHED) is True          # without the bar: as before (> 1e-6)
+    assert stability.schedule_improved(5.0, float("inf"), bar) is True     # the first epoch
+    for bad in (-0.1, 0.5, True):
+        with pytest.raises(ValueError):
+            stability.check_stability({"lr_schedule": dict(SCHED, min_relative_improvement=bad), "ema_tau_epochs": 2.5,
+                                       "min_epochs": 20})
+
+
+CREEP = [1.0 - 0.001 * e for e in range(40)]     # a new best every epoch by 0.1%: the run that never decayed
+
+
+@torch_only
+def test_train_arm_plateau_with_the_bar_decays_on_a_slow_creep(tmp_path):
+    old, _ = _train(tmp_path / "old", _budget(max_epochs=12), CREEP)
+    hist_old = json.loads((tmp_path / "old" / "history.json").read_text())["history"]
+    assert {h["lr_scale_next"] for h in hist_old} == {1.0}                   # the 1e-6 bar: never fires (the bug)
+    bar, _ = _train(tmp_path / "bar", _budget(max_epochs=12, lr_schedule=dict(SCHED, min_relative_improvement=0.002)),
+                    CREEP)
+    hist = json.loads((tmp_path / "bar" / "history.json").read_text())["history"]
+    assert [h["lr_scale_next"] for h in hist[:7]] == pytest.approx([1, 1, 1, 0.5, 0.5, 0.5, 0.25])
+    assert bar["best_epoch"] == 11                                            # the checkpoint still takes every best
+
+
+@torch_only
+def test_train_arm_linear_schedule_rates(tmp_path):
+    lin = {"kind": "warmup_linear", "warmup_epochs": 1.0, "min_fraction": 0.05}
+    out, _ = _train(tmp_path / "lin", _budget(lr_schedule=lin, max_epochs=10, min_epochs=10), FLAT)
+    lrs = [h["lr_end"] for h in json.loads((tmp_path / "lin" / "history.json").read_text())["history"]]
+    assert lrs == pytest.approx([0.05 * stability.linear_factor(e * 4 + 3, 4, 40, 0.05) for e in range(10)])
+    assert lrs[-1] == pytest.approx(0.05 * 0.05)
+
+
+@torch_only
+def test_weight_decay_reaches_the_optimizer_on_matrices_only():
+    import torch
+    from futures_foundation.finetune.classifiers.chronos2.flow_cause.train import decay_groups
+    lin, alpha, norm = torch.nn.Linear(3, 2), torch.nn.Parameter(torch.ones(())), torch.nn.LayerNorm(2)
+    params = [lin.weight, lin.bias, alpha, norm.weight, norm.bias]
+    g = decay_groups(params, 0.3)
+    assert g[0]["weight_decay"] == 0.3 and [p is lin.weight for p in g[0]["params"]] == [True]
+    assert g[1]["weight_decay"] == 0.0 and len(g[1]["params"]) == 4 and any(p is alpha for p in g[1]["params"])
+
+
+@torch_only
+def test_train_arm_passes_the_budget_weight_decay(tmp_path, monkeypatch):
+    import torch
+    seen = []
+    real = torch.optim.AdamW
+
+    def spy(params, **kw):
+        opt = real(params, **kw)
+        seen.append([g["weight_decay"] for g in opt.param_groups])
+        return opt
+    monkeypatch.setattr(torch.optim, "AdamW", spy)
+    _train(tmp_path / "wd", _budget(weight_decay=0.7, max_epochs=1, min_epochs=1), FLAT)
+    assert seen[0] == [0.7, 0.0]                             # v3.2: the matrices' group at 0.7, the rest at 0
+    old = {k: v for k, v in _budget(weight_decay=0.7, max_epochs=1).items() if k not in stability.STABILITY_KEYS}
+    _train(tmp_path / "old", old, FLAT)
+    assert seen[-1] == [0.7]                                 # older contracts: one group, as before
+
+
+# ------------------------------------------------------------------ review round 2: balanced checkpoint selection
+def test_balanced_select_and_the_selection_setting():
+    ref = {"validation_pinball_s1": 0.2, "validation_reverse_s1": 0.4}
+    cur = {"validation_pinball_s1": 0.1, "validation_reverse_s1": 0.1}
+    assert stability.balanced_select(cur, ref) == pytest.approx(0.5 + 0.25)
+    for bad_cur, bad_ref in ((None, ref), (cur, None), ({"validation_pinball_s1": 0.1}, ref),
+                             (cur, {**ref, "validation_reverse_s1": 0.0}), ({**cur, "validation_pinball_s1": float("nan")}, ref)):
+        assert stability.balanced_select(bad_cur, bad_ref) is None
+    assert stability.check_selection("balanced") == "balanced"
+    with pytest.raises(ValueError):
+        stability.check_selection("forward")
+    tr = load_contract(V32)["training"]
+    assert tr["checkpoint_selection"] == "balanced" and stability.carry({}, tr)["checkpoint_selection"] == "balanced"
+    with pytest.raises(ValueError):
+        stability.carry({}, {**tr, "checkpoint_selection": "x"})
+
+
+# forward flat-then-overfit (falls to epoch 4, then rises), reverse keeps falling: the total-style metric (reverse-heavy)
+# would pick the last epoch; the balanced metric picks the epoch where both directions together are best
+FWD = [0.20, 0.15, 0.12, 0.11, 0.10, 0.104, 0.108, 0.112, 0.116, 0.120]
+REV = [0.40, 0.30, 0.25, 0.22, 0.21, 0.205, 0.200, 0.198, 0.197, 0.196]
+
+
+@torch_only
+def test_train_arm_balanced_selection_uses_both_directions(tmp_path, monkeypatch):
+    from futures_foundation.finetune.classifiers.chronos2.flow_cause import train as train_mod
+    seen = {}
+    fam = _family([10.0 + e for e in range(10)], seen)        # the total loss falls... no: rises; ignored when balanced
+    fam.build = staticmethod(lambda arm, factory, device: _flow_model(seen))
+    calls = {"n": 0}
+
+    def curves(model, builder, arm, device, train_idx, val_idx):
+        e = calls["n"]
+        calls["n"] += 1
+        return {"validation_pinball_s1": FWD[e], "validation_reverse_s1": REV[e]}
+    fam.epoch_curves = staticmethod(curves)
+    monkeypatch.setattr(train_mod, "readout_mse", lambda *a, **k: 1.0)
+    from futures_foundation.finetune.classifiers.chronos2.flow_cause import checks
+    monkeypatch.setattr(checks, "zf_fixture_hash", lambda enc: "stub")
+    monkeypatch.setattr(fam, "predict_and_save", staticmethod(lambda *a, **k: None), raising=False)
+    b = _budget(max_epochs=10, min_epochs=10, patience=20, checkpoint_selection="balanced",
+                lr_schedule={"kind": "warmup_cosine", "warmup_epochs": 1.0, "min_fraction": 0.05})
+    out = train_mod.train_arm(arm="FLOWD", seed=0, builder=_Builder, out_dir=tmp_path / "bal", budget=b, weights={},
+                              device="cpu", identity="t", family=fam, log=lambda *_: None)
+    sel = [FWD[e] / FWD[0] + REV[e] / REV[0] for e in range(10)]
+    assert out["best_epoch"] == int(np.argmin(sel)) == 4
+    hist = json.loads((tmp_path / "bal" / "history.json").read_text())["history"]
+    assert [h["select"] for h in hist] == pytest.approx(sel)
+
+
+def _flow_model(seen):
+    import torch
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.zeros(1))
+            self.encoder = _StubEncoder()               # a flow arm: has_flow
+    torch.manual_seed(0)
+    seen["model"] = Model()
+    return seen["model"]
+
+
+class _StubEncoder:
+    """Just enough of the flow encoder for train_arm's flow-arm path (no parameters of its own)."""
+    def __init__(self):
+        import torch
+        self.backbone = torch.nn.Identity()
+
+    def flow_state(self):
+        return {}
+
+    def to(self, *a, **k):
+        return self
+
+    def train(self, mode=True):
+        return self
+
+    def eval(self):
+        return self
+
+    def parameters(self):
+        return iter(())
+
+    def load_flow_state(self, state):
+        pass

@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""Contract v3.2 settings sweep (Optuna constrained TPE, SQLite study, no pruner; one job on the GPU).
+"""Contract v3.2 settings sweep (Optuna constrained TPE, SQLite study, TPE with a median pruner; one job on the GPU).
 
-  search   --n-trials 16   trial 0 = the base design (seed 0); then the noise floor (the base design at seeds 1-3,
-                           extra measured runs; it must meet sweep32.stability_targets); then TPE trials (seed 0, the
-                           contract's max_epochs, the cut-short constraint enforced); after 8 completed
-                           trials the discrimination check, and the pre-registered fallback trigger, may STOP the search
-  rescore  --top 5         the top feasible trials with seed 1 at max_epochs (cap enforced) on block A and block P;
-                           the pick = the best MINIMUM of the two blocks among trials feasible on both
-  confirm                  the pick (then the fallback order) with seed 2 at stride 1 and max_epochs on block A
-  summary                  top trials, pruned trials and their epochs, importances, noise floor, discrimination, pick
+  search   --n-trials 20   trial 0 = the base design, the regularization corners (resumable; none feasible: stop and
+                           report), then multivariate constrained TPE over the space file (--space). No seed approach
+                           (owner 2026-12-18): one fixed training seed; no config is ever repeated across seeds.
+                           Fewer than 3 feasible trials after 12 fires the pre-registered fallback (the 2023 blocks).
+  rescore  --top 5         the top feasible trials and the base on the second out-of-time block P; the pick is the
+                           best worse-block value (block A from the search, block P), kept only above the base's
+  summary                  top trials, states, importances, corners, cost, re-score, pick
+Every sweep run trains the space file's search.max_epochs (20) and min_epochs (10): the sweep only searches; the
+chosen settings are then trained in full (60 epochs, every row) in the Stage A walk-forward (owner 2026-12-18).
 
 Objective (settings_sweep.objective): out-of-time generalization, both directions. The blocks come from
 settings_sweep.blocks[--design] (primary: out of time 2022-10..12, second block 2022-04..06); nothing from 2024 on in
@@ -39,14 +40,17 @@ STUDY_BASE = "flow_cause_v32_settings_s"     # stability fix (schedule, EMA, min
 
 def parser():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("mode", choices=("search", "rescore", "confirm", "summary"))
+    p.add_argument("mode", choices=("search", "rescore", "summary"))
     for name in ("--work-dir", "--data-dir", "--l1-parquet", "--base-snapshot", "--price-csv", "--store-root",
                  "--parent-dir"):
         p.add_argument(name, type=Path)
     p.add_argument("--reuse-cache-dir", type=Path, action="append", default=[])
     p.add_argument("--study-dir", type=Path, required=True, help="the study's SQLite file and trial outputs live here")
     p.add_argument("--design", choices=("primary", "fallback"), default="primary")
-    p.add_argument("--n-trials", type=int, default=sweep32.N_TRIALS)
+    p.add_argument("--n-trials", type=int, default=None, help="default: the space file's search.n_trials")
+    p.add_argument("--space", type=Path, default=sweep32.DEFAULT_SPACE_PATH,
+                   help="the search space (JSON: settings with ranges/choices, base values, the fields they write, "
+                        "corners); edit it or pass your own to search other settings")
     p.add_argument("--top", type=int, default=5)
     p.add_argument("--stride", type=int, default=2)
     p.add_argument("--device", default="mps", choices=("mps", "cpu", "cuda"))
@@ -59,18 +63,25 @@ def study_name(args) -> str:
     return f"{STUDY_BASE}_{args.design}"
 
 
-def open_study(args):
+HEARTBEAT_SECONDS, GRACE_SECONDS = 60, 300     # Optuna's stale-trial detection (RDBStorage heartbeat)
+
+
+def open_study(args, space):
+    """The study, the way Optuna is designed to be resumed: an RDB storage with a heartbeat, so a trial left RUNNING by
+    a killed process is failed at the next optimize() and queued once more (RetryHeartbeatStaleTrialCallback); the
+    sampler from the space file (GPSampler by default); constraints come from trial.set_constraint."""
     import optuna
-    storage = f"sqlite:///{args.study_dir / 'study.db'}"
+    storage = optuna.storages.RDBStorage(
+        f"sqlite:///{args.study_dir / 'study.db'}", heartbeat_interval=HEARTBEAT_SECONDS, grace_period=GRACE_SECONDS,
+        heartbeat_stale_trial_callback=optuna.storages.RetryHeartbeatStaleTrialCallback(max_retry=1))
     try:
         n = len(optuna.load_study(study_name=study_name(args), storage=storage).trials)
     except KeyError:
         n = 0
     return optuna.create_study(
         study_name=study_name(args), storage=storage, direction="maximize", load_if_exists=True,
-        sampler=optuna.samplers.TPESampler(seed=sweep32.sampler_seed(20261217, n),
-                                           constraints_func=sweep32.constraints_func),
-        pruner=optuna.pruners.NopPruner())        # sweep32.PRUNING: no pruner (contract settings_sweep.pruning)
+        sampler=sweep32.make_sampler(space, n),
+        pruner=sweep32.make_pruner(space))       # owner 2026-12-18: short-circuit the losers (space file's pruner)
 
 
 def trial_rows(study) -> list:
@@ -92,12 +103,14 @@ class Sweep:
         r.check_code(); r.environment(); r.preflight(self.contract); r.ensure_features(self.contract)
         r.sessions(self.contract); r.ensure_price_cache(self.contract)
         self.blocks = sweep32.sweep_blocks(self.contract, args.design)
+        self.space = sweep32.load_space(args.space)       # owner 2026-12-18: the search space is config (fail closed)
         self.built = {}
         self.dir = args.study_dir / study_name(args)
-        self.study = open_study(args)
-        guard = {"design": args.design, "stride": args.stride, "pruner": sweep32.PRUNING, "tiny": args.tiny,
-                 "search_epochs": self.contract["training"]["max_epochs"], "contract_sha256": self.contract["_sha256"],
-                 "code_sha256": r.code_sha(), "blocks": json.dumps(self.blocks, sort_keys=True)}
+        self.study = open_study(args, self.space)
+        guard = {"design": args.design, "stride": args.stride, "pruner": json.dumps(self.space.pruner, sort_keys=True), "tiny": args.tiny,
+                 "search_epochs": self.space.max_epochs, "contract_sha256": self.contract["_sha256"],
+                 "code_sha256": r.code_sha(), "blocks": json.dumps(self.blocks, sort_keys=True),
+                 "space_sha256": self.space.sha256}
         held = {k: self.study.user_attrs.get(k) for k in guard}
         if all(v is None for v in held.values()):
             for k, v in guard.items():
@@ -114,8 +127,7 @@ class Sweep:
 
     def _budget(self, contract, stride, max_epochs, full_train):
         tr = dict(contract["training"])
-        if max_epochs is not None:
-            tr["max_epochs"] = int(max_epochs)
+        tr["max_epochs"] = int(self.space.max_epochs)      # owner 2026-12-18: a short search; full training afterwards
         rows = sweep32.iteration_stride(full_train, stride)
         lo, hi = tr["steps_per_epoch_bounds"]
         steps = int(min(max(math.ceil(len(rows["s"]) * tr["epoch_rows_fraction"] / tr["batch_size"]), lo), hi))
@@ -123,6 +135,7 @@ class Sweep:
                                   "readout_rows")} | {"steps_per_epoch": steps, "span_weights": dict(tr["span_weights"]),
                                                       "train_rows": len(rows["s"]), "stride": stride}
         out = carry(out, tr, required=True)          # v3.2: LR schedule, EMA weights, min epochs (fail closed)
+        out["min_epochs"] = int(self.space.min_epochs)
         if self.args.tiny:
             out.update(max_epochs=2, steps_per_epoch=5, val_rows=500, readout_rows=1000)
         return out, rows
@@ -135,7 +148,7 @@ class Sweep:
         from futures_foundation.finetune.classifiers.chronos2.flow_cause.train3 import StageA32Family
         b, split, full_train = self.builder(block)
         budget, rows = self._budget(self.contract, stride, max_epochs, full_train)
-        contract, budget = sweep32.apply(params, self.contract, budget)
+        contract, budget = sweep32.apply(params, self.contract, budget, self.space)
         b.tab.rows["train"] = rows
         b.tab.options = dict(contract["model"]["options"])
         out.mkdir(parents=True, exist_ok=True)
@@ -186,23 +199,33 @@ class Sweep:
         return res
 
     def objective(self, trial):
-        params = sweep32.suggest(trial)
+        params = sweep32.suggest(trial, self.space)
         out = self.dir / f"trial_{trial.number:03d}" / "search_seed0"
         first = dict(self.reference() or {})        # a common reference: the base trial's epoch 0 (review)
-        if not first and params != sweep32.CURRENT:
+        if not first and params != self.space.base:
             raise RuntimeError("no base-trial reference for the pruner: only the base design may run first")
 
         def report(epoch, record):
             if epoch == 0 and not first:
                 first.update(record)                  # the base trial itself
             trial.report(sweep32.pruner_value_both(record, first), epoch)
-            if params != sweep32.CURRENT and trial.should_prune():     # the base design's trial is never pruned
+            protected = params == self.space.base or params in self.space.corners   # the base and corners run in full
+            # review 2026-12-18: the pruner acts only before min_epochs (epochs 10-19), where it saves real time; after
+            # that, early stopping ends a stalled trial and the trial keeps its objective and feasibility verdict
+            if not protected and epoch + 1 < self.space.min_epochs and trial.should_prune():
                 import optuna
                 raise optuna.TrialPruned(f"pruned at epoch {epoch}")
-        res = self.run_trial(params, 0, out, self.args.stride, "A", report, sweep32.SEARCH_EPOCHS)
+        try:
+            res = self.run_trial(params, 0, out, self.args.stride, "A", report)
+        except RuntimeError as error:     # a real failure (decided); Ctrl-C leaves no "error" (interrupted, re-queued)
+            trial.set_user_attr("error", str(error)[:500])
+            raise
         for k, v in json.loads(json.dumps(res, default=float)).items():       # plain JSON types (numpy -> float)
             trial.set_user_attr(k, v if not isinstance(v, float) or math.isfinite(v) else str(v))
+        if res["value"] is not None:      # Optuna's constraint API (feasible when every value <= 0)
+            sweep32.set_constraints(trial, res["constraints"])
         if res["value"] is None:          # a missing or non-finite metric: FAIL the trial (excluded), never a value
+            trial.set_user_attr("error", f"missing metric: {res['infeasible_reasons']}")
             raise RuntimeError(f"trial {trial.number}: {res['infeasible_reasons']}")
         return res["value"]
 
@@ -210,7 +233,7 @@ class Sweep:
         return trial_rows(self.study)
 
     def base_trial(self):
-        done = [t for t in self.trials() if t["state"] == "COMPLETE" and t["params"] == sweep32.CURRENT]
+        done = [t for t in self.trials() if t["state"] == "COMPLETE" and t["params"] == self.space.base]
         return done[0] if done else None
 
     def reference(self) -> dict | None:
@@ -221,12 +244,7 @@ class Sweep:
         return json.loads(path.read_text())["history"][0] if path.is_file() else None
 
     def verdict_path(self) -> Path:
-        return self.dir / "discrimination.json"
-
-    def require_discrimination(self) -> None:
-        if not sweep32.discrimination_passed(self.verdict_path()):
-            raise SystemExit("the discrimination check has not run and passed (checked, no trigger): re-score and "
-                             "confirmation refused")
+        return self.dir / "fallback.json"
 
     def refuse_if_triggered(self) -> None:
         fired = sweep32.sticky(self.verdict_path())
@@ -235,58 +253,56 @@ class Sweep:
                              "run --design fallback (and apply the fold-role change in the contract)")
 
 
-def noise_floor(s: Sweep) -> dict:
-    path = s.dir / "noise.json"
-    if path.is_file():
-        return json.loads(path.read_text())
-    base = [t for t in s.trials() if t["state"] == "COMPLETE" and t["params"] == sweep32.CURRENT]
-    if not base:
-        raise SystemExit("noise floor: the base design's trial 0 has not completed")
-    runs = [base[0]["attrs"]]
-    for seed in range(1, sweep32.NOISE_SEEDS):           # extra measured runs, not trials
-        runs.append(s.run_trial(dict(sweep32.CURRENT), seed, s.dir / f"noise_base_seed{seed}", s.args.stride, "A", None,
-                                sweep32.SEARCH_EPOCHS))
-    floor = sweep32.noise_floor(runs)
-    rows = [{"seed": r.get("seed"), **{k: r.get(k) for k in sweep32.SEED_ROW}} for r in runs]
-    out = floor | {"runs": rows, "targets": sweep32.stability_targets(floor, rows)}
-    path.write_text(json.dumps(out, indent=1, default=float))
-    return out
-
-
 def search(s: Sweep, args) -> None:
+    import optuna
+    optuna.storages.fail_stale_trials(s.study)     # review: a trial killed hard is failed (and retried) on every resume
     s.refuse_if_triggered()
-    if args.design == "fallback" and sweep32.sticky(args.study_dir / f"{STUDY_BASE}_primary" / "discrimination.json") is None:
+    if args.design == "fallback" and sweep32.sticky(args.study_dir / f"{STUDY_BASE}_primary" / "fallback.json") is None:
         raise SystemExit("--design fallback needs the primary study's fired trigger (pre-registered): refused")
-    if sweep32.needs_base_trial(s.trials()):
-        s.study.enqueue_trial(dict(sweep32.CURRENT))
+    def enqueue(params):                                 # Optuna's dedupe (once, in any state); again after a Ctrl-C
+        s.study.enqueue_trial(dict(params), skip_if_exists=not sweep32.interrupted_only(s.trials(), params))
+    enqueue(s.space.base)
     finished = lambda: sum(t.state.name in ("COMPLETE", "PRUNED") for t in s.study.trials)
-    if not any(t["state"] == "COMPLETE" and t["params"] == sweep32.CURRENT for t in s.trials()):
-        s.study.optimize(s.objective, n_trials=1, catch=(RuntimeError,))        # trial 0: the base design
-    floor = noise_floor(s)
-    refusal = sweep32.floor_gate(floor, args.tiny)       # lead 2026-12-18: no TPE trial on an unstable floor
-    if refusal:
-        raise SystemExit(refusal)
-    if not floor.get("targets", {}).get("met"):
-        s.runner.log(f"TINY: the stability targets are not met ({floor.get('targets')}); continuing for plumbing only")
-    cost = sweep32.cost_gate([r.get("hours") for r in floor["runs"]], max(args.n_trials - finished(), 0))
+    waiting = lambda: sum(t.state.name == "WAITING" for t in s.study.trials)
+    if not any(t["state"] == "COMPLETE" and t["params"] == s.space.base for t in s.trials()):
+        s.study.optimize(s.objective, n_trials=max(waiting(), 1), catch=(RuntimeError,))   # trial 0: the base design
+    if not any(t["state"] == "COMPLETE" and t["params"] == s.space.base for t in s.trials()):
+        raise SystemExit("the base design's trial did not complete: if it was killed, resume after the 5-minute "
+                         "heartbeat grace; if it failed (an 'error' attribute), fix it, then use a new --study-dir")
+    for c in s.space.corners:                            # the regularization corners, before the search trials
+        enqueue(c)
+    if waiting():
+        s.study.optimize(s.objective, n_trials=waiting(), catch=(RuntimeError,))
+    cv = sweep32.corners_verdict(sweep32.corner_results(s.trials(), s.space.corners))
+    (s.dir / "corners.json").write_text(json.dumps(cv, indent=1, default=float))
+    if cv["kind"] == "corners_incomplete":
+        raise SystemExit(f"a regularization corner has no completed run ({cv}); resume to run it")
+    if cv["stop"] and not args.tiny:
+        raise SystemExit(f"no regularization corner is feasible ({cv}); report back before the search trials")
+    base_hours = [t["attrs"].get("hours") for t in s.trials() if t["state"] == "COMPLETE" and t["params"] == s.space.base]
+    n_trials = args.n_trials or s.space.n_trials
+    cost = sweep32.cost_gate(base_hours[:1], max(n_trials - finished(), 0))   # the base trial's measured hours
     s.runner.log(f"sweep cost: {cost}")
     (s.dir / "cost.json").write_text(json.dumps(cost, indent=1, default=float))
-    if not cost["ok"] and not args.tiny:            # lead 2026-12-18: over about 3 days, report before starting
+    if not cost["ok"] and not args.tiny:
         raise SystemExit(f"expected sweep time over the limit: {cost}; report back before starting the trials")
-    seed_sd = floor["seed_sd"]["value"]
 
     def check(study, trial):
         rows = trial_rows(study)
         done = [t for t in rows if t["state"] == "COMPLETE" and t["value"] is not None]
         feas = sum((t["attrs"] or {}).get("feasible") is True for t in done)
-        fin = sum(t["state"] in ("COMPLETE", "PRUNED") for t in rows)
-        verdict = sweep32.fallback_trigger([t["value"] for t in done], feas, fin, seed_sd)
+        fin = len(done)          # completed trials only: pruned ones never had a feasibility verdict
+        verdict = sweep32.fallback_trigger(feas, fin)
         if sweep32.sticky(s.verdict_path()) is None:     # a fired trigger is never overwritten (terminal)
             s.verdict_path().write_text(json.dumps(verdict, indent=1, default=float))
         if verdict["trigger"]:
             s.runner.log(f"sweep STOP (pre-registered fallback trigger): {verdict}")
             study.stop()
-    s.study.optimize(s.objective, n_trials=max(args.n_trials - finished(), 0), catch=(RuntimeError,), callbacks=[check])
+        elif verdict.get("stop"):                        # the early-infeasible stop: report back, NOT the fallback
+            (s.dir / "early_stop.json").write_text(json.dumps(verdict, indent=1, default=float))
+            s.runner.log(f"sweep STOP (report back, not the fallback): {verdict['why']}")
+            study.stop()
+    s.study.optimize(s.objective, n_trials=max(n_trials - finished(), 0), catch=(RuntimeError,), callbacks=[check])
 
 
 def main() -> int:
@@ -301,48 +317,43 @@ def main() -> int:
         search(s, args)
     elif args.mode == "rescore":
         s.refuse_if_triggered()
-        s.require_discrimination()
         path = s.dir / "rescore.json"
         scores = json.loads(path.read_text()) if path.is_file() else {}
 
-        def run(t, block):
-            return s.run_trial(t["params"], 1, s.dir / f"trial_{t['number']:03d}" / f"rescore_seed1_{block}",
-                               args.stride, block)
+        def run(t):                                       # the second out-of-time block P (no seed approach)
+            return s.run_trial(t["params"], 0, s.dir / f"trial_{t['number']:03d}" / "rescore_P", args.stride, "P")
         top = sweep32.top_feasible(s.trials(), args.top)
-        base = [t for t in s.trials() if t["state"] == "COMPLETE" and t["params"] == sweep32.CURRENT][:1]
+        if not top and args.tiny:                         # plumbing only: 2-epoch runs are never feasible
+            top = sorted((t for t in s.trials() if t["state"] == "COMPLETE" and t["value"] is not None),
+                         key=lambda t: -t["value"])[:args.top]
+        if not top:                                       # review: report before training anything on block P
+            (s.dir / "chosen.json").write_text(json.dumps({"beats_base": False, "eligible": [],
+                                                           "note": "no feasible trial: nothing to re-score"}, indent=1))
+            raise SystemExit("no feasible trial in the study: nothing to re-score; report back")
+        base = [t for t in s.trials() if t["state"] == "COMPLETE" and t["params"] == s.space.base][:1]
         for t in top + [b for b in base if b["number"] not in {x["number"] for x in top}]:
             if str(t["number"]) not in scores:            # the base design is always re-scored the same way
                 sweep32.rescore([t], run, scores)
                 path.write_text(json.dumps(scores, indent=1))
         current = {str(t["number"]) for t in top}         # the pick is over the CURRENT top only
-        chosen = sweep32.pick({int(k): v for k, v in scores.items() if k in current})
+        try:
+            chosen = sweep32.pick({int(k): v for k, v in scores.items() if k in current})
+        except RuntimeError as error:
+            if not args.tiny:
+                raise
+            (s.dir / "chosen.json").write_text(json.dumps({"tiny": True, "note": str(error)}, indent=1))
+            return 0                                      # tiny: the re-score path ran end to end
         base_min = min(scores[str(base[0]["number"])]) if base else float("nan")
-        chosen = sweep32.pick_over_base(chosen, base_min, json.loads((s.dir / "noise.json").read_text())["seed_sd"]["value"],
-                                        base_number=base[0]["number"] if base else None)
+        chosen = sweep32.over_base(chosen, base_min, base_number=base[0]["number"] if base else None)
         rows = {t["number"]: t for t in s.trials()}
         chosen["params"] = {n: rows[n]["params"] for n in chosen["order"]}
         (s.dir / "chosen.json").write_text(json.dumps(chosen, indent=1))
-    else:                                 # confirm, with the fallback order
-        s.refuse_if_triggered()
-        s.require_discrimination()
-        chosen = json.loads((s.dir / "chosen.json").read_text())
-        if chosen.get("beats_base") is not True or not chosen.get("eligible"):
-            (s.dir / "confirm.json").write_text(json.dumps({"frozen": None, "note": "the pick does not beat the base "
-                                                            "design by 2 x the seed SD: the base design stays"}, indent=1))
-            return 0
-        params = {int(k): v for k, v in chosen["params"].items()}
-        out = sweep32.confirm_with_fallback(
-            [int(n) for n in chosen["eligible"]],           # only trials that beat the base by 2 x the seed SD
-            lambda n: s.run_trial(params[n], 2, s.dir / f"trial_{n:03d}" / "confirm_seed2", 1, "A"))
-        if out["frozen"] is not None:
-            out["params"] = params[out["frozen"]]
-        (s.dir / "confirm.json").write_text(json.dumps(out, indent=1, default=float))
     return 0
 
 
 def summary(args) -> int:
     import optuna
-    study = open_study(args)
+    study = open_study(args, sweep32.load_space(args.space))
     d = args.study_dir / study_name(args)
     trials = trial_rows(study)
     pruned = [t for t in trials if t["state"] == "PRUNED"]
@@ -356,7 +367,8 @@ def summary(args) -> int:
         plot_param_importances(study).figure.savefig(d / "importance.png", dpi=120, bbox_inches="tight")
     except (RuntimeError, ValueError, ImportError) as error:
         out["importance_error"] = repr(error)
-    for name in ("noise.json", "discrimination.json", "rescore.json", "chosen.json", "confirm.json"):
+    for name in ("cost.json", "corners.json", "fallback.json", "early_stop.json", "rescore.json", "chosen.json",
+                 ):
         if (d / name).is_file():
             out[name] = json.loads((d / name).read_text())
     (d / "summary.json").write_text(json.dumps(out, indent=1, default=str))

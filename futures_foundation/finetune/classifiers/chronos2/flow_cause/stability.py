@@ -12,10 +12,12 @@ runs):
   (per-step decay ``1 - 1 / (tau x steps_per_epoch)``: 0.999 at fold B's ~400 steps per epoch with tau 2.5, 0.9965 at
   the sweep block's 114), warmed up as ``min(decay, (1 + n) / (10 + n))``. Every evaluation (validation loss, readout,
   learning curves), the best-epoch selection and the saved state read the EMA weights; training steps the raw ones.
+- ``warmup_cosine`` (replaces ``warmup_plateau`` in contract v3.2 from 2026-12-18): a linear warmup, then a cosine
+  to ``min_fraction`` x the base rate at ``max_epochs`` (``cosine_factor``); stop = patience after ``min_epochs``.
 - ``min_epochs``: no stop before this many epochs (protects against plateau kills such as the seed stopped at epoch
   12 after a plateau from epoch 7).
-- stop: after ``min_epochs``, when the rate is at its floor AND ``patience`` epochs passed without a new best; or at
-  ``max_epochs``. Best-checkpoint selection is unchanged (best validation loss, improvement > 1e-6).
+- stop: after ``min_epochs``, when ``patience`` epochs passed without a new best (``warmup_plateau``: AND the rate at
+  its floor); or at ``max_epochs``. Best-checkpoint selection is unchanged (best validation loss, improvement > 1e-6).
 
 Pure helpers here (no torch at import); :class:`Ema` imports torch lazily. Contracts before v3.2 carry none of the keys
 and train exactly as before."""
@@ -40,8 +42,14 @@ def check_stability(training: dict) -> dict:
     if missing:
         raise ValueError(f"training is missing the stability settings {missing} (contract v3.2; fail closed)")
     sched = training["lr_schedule"]
+    if isinstance(sched, dict) and sched.get("kind") in DECAY_KINDS:
+        return _check_cosine(training, sched)
     if not isinstance(sched, dict) or sched.get("kind") != "warmup_plateau":
-        raise ValueError(f"training.lr_schedule {sched!r} must be {{'kind': 'warmup_plateau', ...}}")
+        raise ValueError(f"training.lr_schedule {sched!r} must be {{'kind': 'warmup_plateau', 'warmup_cosine' or "
+                         "'warmup_linear', ...}}")
+    rel = sched.get("min_relative_improvement", None)
+    if rel is not None and not (0 <= _num(rel, "lr_schedule.min_relative_improvement") < 0.1):
+        raise ValueError(f"lr_schedule.min_relative_improvement {rel!r} must be in [0, 0.1)")
     warm = _num(sched.get("warmup_epochs"), "lr_schedule.warmup_epochs")
     factor = _num(sched.get("factor"), "lr_schedule.factor")
     pat = sched.get("plateau_patience")
@@ -52,9 +60,67 @@ def check_stability(training: dict) -> dict:
         raise ValueError(f"lr_schedule.plateau_patience {pat!r} and min_epochs {min_ep!r} must be integers")
     if not (0 <= warm and 0 < factor < 1 and pat >= 1 and 0 < floor <= 1 and tau > 0 and min_ep >= 0):
         raise ValueError(f"stability settings out of range: {sched}, ema_tau_epochs {tau}, min_epochs {min_ep}")
-    return {"lr_schedule": {"kind": "warmup_plateau", "warmup_epochs": warm, "factor": factor,
-                            "plateau_patience": pat, "min_fraction": floor},
+    out = {"kind": "warmup_plateau", "warmup_epochs": warm, "factor": factor, "plateau_patience": pat,
+           "min_fraction": floor}
+    if rel is not None:       # 2026-12-18 evening: a relative bar for the plateau count (1e-6 absolute never fired)
+        out["min_relative_improvement"] = float(rel)
+    return {"lr_schedule": out, "ema_tau_epochs": tau, "min_epochs": min_ep}
+
+
+def _check_cosine(training: dict, sched: dict) -> dict:
+    """``warmup_cosine`` (2026-12-18, after the sweep's floor: reduce-on-plateau never fired on a curve that creeps
+    0.1-0.5% per epoch, so every run crawled to the cap at the full rate): a linear warmup over ``warmup_epochs``, then
+    a cosine from 1 to ``min_fraction`` over the rest of ``max_epochs``. A pure function of the global step (no
+    schedule state); the stop rule is patience alone after ``min_epochs``."""
+    if set(sched) != {"kind", "warmup_epochs", "min_fraction"}:
+        raise ValueError(f"training.lr_schedule {sched!r}: {sched.get('kind')} takes exactly warmup_epochs and "
+                         "min_fraction")
+    warm = _num(sched.get("warmup_epochs"), "lr_schedule.warmup_epochs")
+    floor = _num(sched.get("min_fraction"), "lr_schedule.min_fraction")
+    tau = _num(training["ema_tau_epochs"], "ema_tau_epochs")
+    min_ep = training["min_epochs"]
+    if isinstance(min_ep, bool) or not isinstance(min_ep, int):
+        raise ValueError(f"min_epochs {min_ep!r} must be an integer")
+    if not (0 <= warm and 0 < floor <= 1 and tau > 0 and min_ep >= 0):
+        raise ValueError(f"stability settings out of range: {sched}, ema_tau_epochs {tau}, min_epochs {min_ep}")
+    return {"lr_schedule": {"kind": sched["kind"], "warmup_epochs": warm, "min_fraction": floor},
             "ema_tau_epochs": tau, "min_epochs": min_ep}
+
+
+def cosine_factor(step: int, warmup_steps: int, total_steps: int, min_fraction: float) -> float:
+    """After the warmup, ``min_fraction + (1 - min_fraction) x (1 + cos(pi x t)) / 2`` with ``t`` the fraction of the
+    post-warmup steps done (0 at the first step after the warmup, 1 at the last step of ``max_epochs``)."""
+    span = max(int(total_steps) - int(warmup_steps) - 1, 1)
+    t = min(max((int(step) - int(warmup_steps)) / span, 0.0), 1.0)
+    return float(min_fraction + (1.0 - min_fraction) * 0.5 * (1.0 + math.cos(math.pi * t)))
+
+
+def linear_factor(step: int, warmup_steps: int, total_steps: int, min_fraction: float) -> float:
+    """After the warmup, a straight line from 1 to ``min_fraction`` at the last step of ``max_epochs``."""
+    span = max(int(total_steps) - int(warmup_steps) - 1, 1)
+    t = min(max((int(step) - int(warmup_steps)) / span, 0.0), 1.0)
+    return float(min_fraction + (1.0 - min_fraction) * (1.0 - t))
+
+
+DECAY_KINDS = {"warmup_cosine": cosine_factor, "warmup_linear": linear_factor}   # fixed-shape decays (no state)
+
+
+def is_cosine(sched: dict | None) -> bool:
+    """A fixed-shape decay (cosine or linear): a pure function of the step, patience alone stops the run."""
+    return isinstance(sched, dict) and sched.get("kind") in DECAY_KINDS
+
+
+def decay_factor(sched: dict, step: int, warmup_steps: int, total_steps: int) -> float:
+    return DECAY_KINDS[sched["kind"]](step, warmup_steps, total_steps, sched["min_fraction"])
+
+
+def schedule_improved(val: float, best_before: float, sched: dict | None) -> bool:
+    """Did this epoch count as progress for reduce-on-plateau? Above ``min_relative_improvement`` (relative) when the
+    schedule sets it; else the checkpoint rule (> 1e-6 absolute), as before."""
+    rel = (sched or {}).get("min_relative_improvement")
+    if rel is None or not math.isfinite(best_before):
+        return val < best_before - 1e-6
+    return val < best_before * (1.0 - float(rel))
 
 
 def carry(budget: dict, training: dict, *, required: bool = False) -> dict:
@@ -63,7 +129,35 @@ def carry(budget: dict, training: dict, *, required: bool = False) -> dict:
     if not required and not any(k in training for k in STABILITY_KEYS):
         return dict(budget)
     check_stability(training)
-    return dict(budget) | {k: copy.deepcopy(training[k]) for k in STABILITY_KEYS}
+    out = dict(budget) | {k: copy.deepcopy(training[k]) for k in STABILITY_KEYS}
+    if "checkpoint_selection" in training:          # review round 2: the checkpoint / patience metric (rides in every run identity)
+        out["checkpoint_selection"] = check_selection(training["checkpoint_selection"])
+    return out
+
+
+SELECTIONS = ("total", "balanced")
+
+
+def check_selection(value) -> str:
+    """``training.checkpoint_selection``: ``total`` (the EMA validation SSL loss, as before) or ``balanced`` (review round 2,
+    2026-12-18: forward pinball and reverse loss at span 1 on the validation rows, each over its own epoch-0 value,
+    summed, so the late-learning reverse head cannot drag the checkpoint into forward overfit by itself)."""
+    if value not in SELECTIONS:
+        raise ValueError(f"training.checkpoint_selection {value!r} must be one of {SELECTIONS}")
+    return value
+
+
+def balanced_select(curves: dict | None, ref: dict | None) -> float | None:
+    """vf / vf0 + vr / vr0 (validation forward pinball and reverse loss at span 1 over the run's epoch-0 values);
+    None when a value is missing, non-finite or a reference is not positive (the caller fails closed)."""
+    keys = ("validation_pinball_s1", "validation_reverse_s1")
+    c, r = curves or {}, ref or {}
+    vals = [c.get(k) for k in keys] + [r.get(k) for k in keys]
+    if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in vals):
+        return None
+    if not (r[keys[0]] > 0 and r[keys[1]] > 0):
+        return None
+    return float(c[keys[0]] / r[keys[0]] + c[keys[1]] / r[keys[1]])
 
 
 def warmup_factor(step: int, warmup_steps: int) -> float:

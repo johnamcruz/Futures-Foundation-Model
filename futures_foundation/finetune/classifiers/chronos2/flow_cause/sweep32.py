@@ -1,23 +1,26 @@
 """Contract v3.2 settings sweep (Optuna, torch-free logic): the search space, how a trial's settings enter the contract
 and the budget, the objective and its hard constraints, and the summary. The design, inputs and leak rules are fixed;
-only settings move. Data: foldA_inner (fold A's fit window; its last 63 trading days out of time); nothing from 2023+.
+only settings move. Data: foldA_inner (fold A's fit window; its last 63 trading days out of time); the search and the
+re-score never read 2023 or later.
 
-Epochs (owner 2026-12-18, replacing the 20-epoch search cap): every sweep run (search trials, the noise floor, the
-re-score, the confirmation) trains the contract's ``training.max_epochs`` (60) with the same warmup and reduce-on-plateau schedule, EMA
-weights, min epochs and patience as the frozen runs (``SEARCH_EPOCHS`` None = the contract's), and every run enforces
-the cut-short constraint (``training.truncation_rule``). One setting everywhere removes the 20-vs-40 fast-learner
-bias. ``PRUNING`` none: the lead asked for Hyperband (min 10, max 60, factor 3), but at 16 trials its two brackets
-each hand TPE about 8 trials (under TPE's 10 start-up trials: random search) and a simulation left about 5 of 16 trials
-complete, starving the pre-registered discrimination check (8 completed) and fallback rule (3 feasible of 12); cost is
-bounded instead by ``cost_gate`` (the floor's measured hours x the remaining trials, at most ``MAX_SWEEP_HOURS``). Space (lead 2026-12-18, ``N_TRIALS`` 16): learning rate, VICReg var (cov tied at 0.1 x var), dropout,
-LoRA rank; depth width and the span-1 weight fixed (``expand``).
+Current setup (owner and review rounds 1-2, 2026-12-18 evening): ``N_TRIALS`` 20, multivariate constrained TPE with
+``N_STARTUP`` 8 start-up trials (optuna counts the enqueued ones: the base, the 2 ``CORNERS``, then 5 random draws).
+Space (``SPACE``): learning rate, LR schedule (cosine, linear, plateau with a 0.2% per-epoch bar: ``SCHEDULES``),
+weight decay (matrices only), dropout, LoRA rank, VICReg var (cov tied at 0.1 x var), patience; depth width and the
+span-1 weight fixed (``expand``). Every sweep run trains the space file's ``search.max_epochs`` (20; the LR schedule
+spans them) and ``search.min_epochs`` (10) with EMA weights,
+min epochs 20, the balanced checkpoint selection (``training.checkpoint_selection``) and the cut-short constraint. No seed
+approach (owner 2026-12-18): one fixed training seed; no repeat-seed runs of any config; every run tries a setting or
+tests one on another block. No pruner; cost bounded by ``cost_gate`` (the base trial's measured hours x the remaining
+trials, at most ``MAX_SWEEP_HOURS``).
 
 Objective (maximise) = out-of-time generalization (worst months, worst regimes, worst period), both directions: per
 direction the mean of the two worst calendar months' skill (forward over LIN, reverse over REV_LIN; months of at
 least 5 sessions) minus max(0, -(mean of the two worst regime slices with at least 10% of the rows)); always finite
 when the metrics are (a missing metric FAILs the trial; infeasible runs keep their value and carry constraint
 margins for the constrained TPE, but are never selected). The re-score adds a second out-of-time block from another
-period and the pick is the best MINIMUM of the two blocks, kept only if it beats the base design by 2 x the seed SD.
+period and the pick is the best MINIMUM of the two blocks, kept only if it is above the base design's. The sweep only
+searches: the chosen settings are then trained in full (60 epochs, every row) in the Stage A walk-forward.
 The depth swap is a constraint only (``CONSTRAINT_NAMES``; ``evaluate``).
 """
 from __future__ import annotations
@@ -26,33 +29,149 @@ import math
 
 import numpy as np
 
-SPACE = {                                     # lead 2026-12-18: narrower, 16 trials
-    "learning_rate": ("log", 3e-4 * 0.3, 3e-4 * 3.0),
-    "lora_rank": ("cat", (4, 8, 16)),
-    "vicreg_var": ("float", 0.1, 1.0),
-    "dropout": ("float", 0.0, 0.2),
-}
+from pathlib import Path as _Path
+
+# owner 2026-12-18: the search space is CONFIG (configs/flow_cause/chronos2_flow_cause_sweep_space_v3_2.json, or any
+# file passed with --space): each setting's type, range or choices, base value and the fields it writes. Adding or
+# changing a searched setting is a config edit; load_space validates it (fail closed).
+DEFAULT_SPACE_PATH = _Path(__file__).resolve().parents[5] / "configs/flow_cause/chronos2_flow_cause_sweep_space_v3_2.json"
+PRUNERS = ("patient_median", "median", "none")   # Optuna pruners (owner 2026-12-18: short-circuit losing trials)
+SAMPLERS = ("gp", "tpe")      # Optuna's GPSampler (small budgets, the default) or TPESampler
+WRITE_ROOTS = ("training.", "model.options.", "objective.weights.", "budget.", "budget?.")
+N_STARTUP = 8                 # TPE start-up: trials 0-7 = the base, the 2 corners and 5 random draws (optuna counts all)
 FIXED = {"depth_width": 1.0, "span1_weight": 0.55}  # the base design's values
 COV_OVER_VAR = 0.1                                   # vicreg_cov = 0.1 x vicreg_var (the base design's ratio)
-SEARCH_EPOCHS = None          # None: the contract's training.max_epochs in every run (one setting everywhere)
-PRUNING = "none"
-MAX_SWEEP_HOURS = 72.0        # lead 2026-12-18: "flag if over about 3 days"
-N_TRIALS = 16
-CURRENT = {"learning_rate": 3e-4, "lora_rank": 8, "vicreg_var": 0.3, "dropout": 0.0}   # the base design (v3.1 C4)
+MAX_SWEEP_HOURS = 96.0        # 17 trials after the base and corners x ~4.6 h = ~78 h (was 72 for 16 over 4 settings)
+N_TRIALS = 20                 # owner 2026-12-18 evening: 6 settings incl. the LR schedule (was 16 over 4)
+EARLY_INFEASIBLE = 6          # 2026-12-18: no feasible trial after 6 finished -> stop and report (saves ~45 h)
 
 
-def expand(params: dict) -> dict:
-    """A trial's searched settings plus the tied and fixed ones: vicreg_cov = 0.1 x vicreg_var, depth width 1.0,
-    span-1 weight 0.55."""
-    unknown = set(params) - set(SPACE)
-    if unknown or set(SPACE) - set(params):
-        raise ValueError(f"sweep settings must be exactly {sorted(SPACE)} (got {sorted(params)})")
-    return dict(params) | {"vicreg_cov": COV_OVER_VAR * float(params["vicreg_var"])} | FIXED
+class Space:
+    """A validated search space: ``spec`` (name -> (kind, low, high) or ("cat", choices)), ``settings`` (the raw
+    entries), ``base`` (trial 0), ``corners``, ``sha256`` (of the file's canonical JSON, for the study guard)."""
+
+    def __init__(self, raw: dict):
+        import hashlib
+        import json
+        sets = raw.get("settings") if isinstance(raw, dict) else None
+        if not isinstance(sets, dict) or not sets:
+            raise ValueError("sweep space: 'settings' must be a non-empty mapping (fail closed)")
+        self.settings, self.spec, self.base = {}, {}, {}
+        for name, e in sets.items():
+            self.settings[name] = _check_setting(name, e)
+            self.spec[name] = (("cat", tuple(e["choices"])) if e["type"] == "cat"
+                               else (e["type"], float(e["low"]), float(e["high"])))
+            self.base[name] = e["base"]
+        search = raw.get("search")
+        if not isinstance(search, dict):
+            raise ValueError("sweep space: 'search' (max_epochs, min_epochs, n_trials) is required (fail closed)")
+        vals = [search.get(k) for k in ("max_epochs", "min_epochs", "n_trials")]
+        if not all(isinstance(v, int) and not isinstance(v, bool) and v >= 1 for v in vals) or vals[1] > vals[0]:
+            raise ValueError(f"sweep space: search {search} needs integers with 1 <= min_epochs <= max_epochs")
+        self.max_epochs, self.min_epochs, self.n_trials = vals
+        smp = raw.get("sampler")
+        if not (isinstance(smp, dict) and smp.get("name") in SAMPLERS and isinstance(smp.get("n_startup_trials"), int)
+                and smp["n_startup_trials"] >= 1 and isinstance(smp.get("seed"), int)):
+            raise ValueError(f"sweep space: sampler {smp!r} needs name in {SAMPLERS}, n_startup_trials >= 1 and seed")
+        self.sampler = dict(smp)
+        prn = raw.get("pruner")
+        keys = ("n_startup_trials", "n_warmup_steps", "patience")
+        if not (isinstance(prn, dict) and prn.get("name") in PRUNERS and
+                (prn["name"] == "none" or all(isinstance(prn.get(k), int) and prn[k] >= 0 for k in keys))):
+            raise ValueError(f"sweep space: pruner {prn!r} needs name in {PRUNERS} and integer {keys}")
+        self.pruner = dict(prn)
+        self.corners = tuple(dict(c) for c in raw.get("corners", []))
+        for c in self.corners:
+            if set(c) != set(sets):
+                raise ValueError(f"sweep space: corner {c} must set exactly {sorted(sets)}")
+            for name, v in c.items():
+                _in_range(name, self.settings[name], v)
+        self.sha256 = hashlib.sha256(json.dumps(raw, sort_keys=True).encode()).hexdigest()
 
 
-def suggest(trial) -> dict:
+def _in_range(name: str, e: dict, v) -> None:
+    if e["type"] == "cat":
+        if v not in e["choices"]:
+            raise ValueError(f"sweep space: {name} value {v!r} is not one of {e['choices']}")
+    elif not (_finite(v) and float(e["low"]) <= float(v) <= float(e["high"])):
+        raise ValueError(f"sweep space: {name} value {v!r} outside [{e['low']}, {e['high']}]")
+
+
+def _check_setting(name: str, e) -> dict:
+    if not isinstance(e, dict) or e.get("type") not in ("log", "float", "cat"):
+        raise ValueError(f"sweep space: {name} needs type log, float or cat (got {e!r})")
+    if e["type"] == "cat":
+        if not isinstance(e.get("choices"), list) or not e["choices"]:
+            raise ValueError(f"sweep space: {name} needs a non-empty choices list")
+        if "values" in e and set(e["values"]) != set(map(str, e["choices"])):
+            raise ValueError(f"sweep space: {name} values must map exactly its choices")
+    else:
+        lo, hi = e.get("low"), e.get("high")
+        if not (_finite(lo) and _finite(hi) and lo < hi) or (e["type"] == "log" and lo <= 0):
+            raise ValueError(f"sweep space: {name} range [{lo}, {hi}] is malformed")
+    writes = e.get("writes")
+    targets = list(writes or []) + list((e.get("scaled") or {}).keys())
+    if not writes or not all(isinstance(w, str) and w.startswith(WRITE_ROOTS) and len(w.split(".")) >= 2
+                             for w in targets):
+        raise ValueError(f"sweep space: {name} writes {targets} must be paths under {WRITE_ROOTS}")
+    if "base" not in e:
+        raise ValueError(f"sweep space: {name} needs a base value")
+    _in_range(name, e, e["base"])
+    return e
+
+
+def make_sampler(space: Space, n_existing: int):
+    """The space's Optuna sampler (Optuna's design: GPSampler for small budgets; constraints come from
+    trial.set_constraint, not a constraints_func). A fresh seed per invocation (``sampler_seed``)."""
+    import optuna
+    cfg = space.sampler
+    seed = sampler_seed(cfg["seed"], n_existing)
+    if cfg["name"] == "gp":
+        return optuna.samplers.GPSampler(seed=seed, n_startup_trials=cfg["n_startup_trials"])
+    return optuna.samplers.TPESampler(seed=seed, n_startup_trials=cfg["n_startup_trials"], multivariate=True)
+
+
+def make_pruner(space: Space):
+    """The space's Optuna pruner: MedianPruner (prune a trial worse than the median of earlier trials at the same
+    epoch, after n_warmup_steps, once n_startup_trials completed), wrapped in PatientPruner (only when it has also not
+    improved for ``patience`` epochs) for ``patient_median``; NopPruner for ``none``."""
+    import optuna
+    cfg = space.pruner
+    if cfg["name"] == "none":
+        return optuna.pruners.NopPruner()
+    median = optuna.pruners.MedianPruner(n_startup_trials=cfg["n_startup_trials"], n_warmup_steps=cfg["n_warmup_steps"])
+    return optuna.pruners.PatientPruner(median, patience=cfg["patience"]) if cfg["name"] == "patient_median" else median
+
+
+def set_constraints(trial, constraints) -> None:
+    """Record a trial's constraint margins with Optuna's own API (each <= 0 satisfied): one named constraint per
+    ``CONSTRAINT_NAMES`` entry."""
+    for name, value in zip(CONSTRAINT_NAMES, constraints):
+        trial.set_constraint(name, float(value))
+
+
+def load_space(source=None) -> Space:
+    """The search space from a file path or a dict (default: ``DEFAULT_SPACE_PATH``), validated (fail closed)."""
+    import json
+    raw = source if isinstance(source, dict) else json.loads(_Path(source or DEFAULT_SPACE_PATH).read_text())
+    return Space(raw)
+
+
+def expand(params: dict, space: Space | None = None) -> dict:
+    """A trial's searched settings plus the scaled (e.g. vicreg_cov) and fixed ones (depth width, span-1 weight)."""
+    space = space or DEFAULT
+    if set(params) != set(space.settings):
+        raise ValueError(f"sweep settings must be exactly {sorted(space.settings)} (got {sorted(params)})")
+    out = dict(params)
+    for name, e in space.settings.items():
+        for path, k in (e.get("scaled") or {}).items():
+            out[path.rsplit(".", 1)[1]] = float(k) * float(params[name])
+    return out | FIXED
+
+
+def suggest(trial, space: Space | None = None) -> dict:
     out = {}
-    for name, spec in SPACE.items():
+    for name, spec in (space or DEFAULT).spec.items():
         if spec[0] == "log":
             out[name] = trial.suggest_float(name, spec[1], spec[2], log=True)
         elif spec[0] == "float":
@@ -70,17 +189,42 @@ def span_weights(span1: float) -> dict:
     return {"1": float(span1), "2": rest, "3": rest, "5": rest}
 
 
-def apply(params: dict, contract: dict, budget: dict) -> tuple[dict, dict]:
-    """A trial's (contract, budget): the settings (``expand``ed) replace their keys; nothing else changes."""
+def apply(params: dict, contract: dict, budget: dict, space: Space | None = None) -> tuple[dict, dict]:
+    """A trial's (contract, budget): every setting writes its value to the paths the space names (``values`` maps a
+    choice to what is written; ``scaled`` writes value x factor); the fixed depth width and span weights too; nothing
+    else changes. An unknown contract path fails (KeyError)."""
     import copy
-    params = expand(params)
+    space = space or DEFAULT
+    expand(params, space)                                   # exact keys (fail closed)
     c, b = copy.deepcopy(contract), dict(budget)
-    c["model"]["options"].update(lora_rank=int(params["lora_rank"]), dropout=float(params["dropout"]),
-                                 depth_width=float(params["depth_width"]))
-    c["objective"]["weights"].update(vicreg_var=float(params["vicreg_var"]), vicreg_cov=float(params["vicreg_cov"]))
-    sw = span_weights(float(params["span1_weight"]))
-    c["training"].update(learning_rate=float(params["learning_rate"]), span_weights=sw)
-    b.update(learning_rate=float(params["learning_rate"]), span_weights=sw)
+
+    def put(path: str, value):
+        if path.startswith("budget?."):
+            if path[8:] in b:
+                b[path[8:]] = copy.deepcopy(value)
+            return
+        if path.startswith("budget."):
+            b[path[7:]] = copy.deepcopy(value)
+            return
+        *head, key = path.split(".")
+        node = c
+        for part in head:
+            node = node[part]
+        if key not in node:
+            raise KeyError(f"sweep space writes {path}, which the contract does not have")
+        node[key] = copy.deepcopy(value)
+    for name, e in space.settings.items():
+        v = params[name]
+        _in_range(name, e, v)
+        written = e["values"][str(v)] if "values" in e else (v if e["type"] == "cat" else float(v))
+        for path in e["writes"]:
+            put(path, written)
+        for path, k in (e.get("scaled") or {}).items():
+            put(path, float(k) * float(v))
+    sw = span_weights(float(FIXED["span1_weight"]))
+    c["model"]["options"]["depth_width"] = float(FIXED["depth_width"])
+    c["training"]["span_weights"] = sw
+    b["span_weights"] = sw
     return c, b
 
 
@@ -112,38 +256,6 @@ def objective_value(forward: dict, reverse: dict) -> dict:
 TERMS = ("value", "forward_worst2_month", "reverse_worst2_month", "forward_regime_penalty", "reverse_regime_penalty")
 
 
-NOISE_SEEDS = 4          # review: two seeds make the 2x rule a coin flip; four base seeds (3 df)
-
-
-def noise_floor(results: list[dict], n_min: int = NOISE_SEEDS) -> dict:
-    """The seed SD of the objective and of each term from the base design's runs at ``n_min`` seeds (the sweep's exact
-    scoring); fewer finite runs, or a zero SD (a broken seed path), is no floor (fail closed)."""
-    out = {}
-    for k in TERMS:
-        vals = [float(r[k]) for r in results if _finite(r.get(k))]
-        if len(vals) < n_min:
-            raise RuntimeError(f"noise floor needs {n_min} finite runs of {k!r} (got {len(vals)})")
-        out[k] = float(np.std(vals, ddof=1))
-    if not out["value"] > 0:
-        raise RuntimeError("noise floor: a zero seed SD of the objective means the seeds are not wired (fail closed)")
-    full = {}
-    for k in FULL_BLOCK:                  # the full block's mean skill: training noise without window sampling
-        vals = [float(r[k]) for r in results if _finite(r.get(k))]
-        full[k] = float(np.std(vals, ddof=1)) if len(vals) >= 2 else None
-    direction = {}
-    for d in ("forward", "reverse"):      # lead 2026-12-18: each direction's share of the objective, separately
-        vals = [float(r[f"{d}_worst2_month"]) - float(r[f"{d}_regime_penalty"]) for r in results
-                if _finite(r.get(f"{d}_worst2_month")) and _finite(r.get(f"{d}_regime_penalty"))]
-        direction[d] = float(np.std(vals, ddof=1)) if len(vals) >= n_min else None
-    return {"seed_sd": out, "n": len(results), "full_block_seed_sd": full, "direction_seed_sd": direction}
-
-
-FULL_BLOCK = ("skill_vs_lin", "reverse_vs_rev_lin")
-SEED_ROW = TERMS + FULL_BLOCK + ("best_epoch", "epochs_run", "min_epochs", "max_epochs", "stop_reason",
-                                 "tail_improvement", "best_at_cap", "hours")
-STABILITY_TARGETS = {"max_seed_sd": 0.05}     # lead 2026-12-18: the floor the sweep needs before any TPE trial
-
-
 def run_hours(history: list, eval_seconds: float) -> float | None:
     """A run's cost from its persisted per-epoch wall times (``epoch_seconds``; ``seconds`` for older records), so a
     run finished or resumed before this call still counts in full, plus this call's evaluation time. None when an
@@ -155,63 +267,15 @@ def run_hours(history: list, eval_seconds: float) -> float | None:
 
 
 def cost_gate(floor_hours: list, n_remaining: int, max_hours: float = MAX_SWEEP_HOURS) -> dict:
-    """Expected time of the remaining trials: the noise floor's mean measured hours per run (the base design, same
-    budget) x ``n_remaining``. Fails closed: a floor without finite hours is not ok."""
+    """Expected time of the remaining trials: the base trial's measured hours per run (same budget) x
+    ``n_remaining``. Fails closed: no finite hours is not ok."""
     hours = [float(h) for h in floor_hours if _finite(h)]
     if not hours or len(hours) != len(floor_hours):
-        return {"ok": False, "why": "the floor runs carry no measured hours", "n_remaining": n_remaining}
+        return {"ok": False, "why": "the base run carries no measured hours", "n_remaining": n_remaining}
     per = float(np.mean(hours))
     total = per * n_remaining
     return {"ok": bool(total <= max_hours), "hours_per_trial": per, "max_hours_per_trial": float(max(hours)),
             "n_remaining": n_remaining, "expected_hours": total, "max_hours": max_hours}
-
-
-def floor_gate(floor: dict, tiny: bool) -> str | None:
-    """Lead 2026-12-18: no TPE trial on a floor that misses the stability targets. Returns the refusal (None to go on).
-    ``--tiny`` (a plumbing check at 2 epochs, where nothing can converge) goes on, loudly."""
-    targets = floor.get("targets") if isinstance(floor, dict) else None
-    if isinstance(targets, dict) and targets.get("met") is True:
-        return None
-    why = f"noise floor misses the stability targets: {targets}; report back before resuming"
-    return None if tiny else why
-
-
-def stability_targets(floor: dict, runs: list[dict], max_seed_sd: float = STABILITY_TARGETS["max_seed_sd"]) -> dict:
-    """Lead 2026-12-18: the objective's seed SD at most ``max_seed_sd``, and each direction's (forward and reverse:
-    worst-2-month minus regime penalty) too (a reverse SD above it with the forward within it means the reverse head
-    needs fixing first); no seed cut short at the cap (``best_at_cap`` under ``training.truncation_rule`` must be
-    exactly False); no seed stopped before its ``min_epochs``. Fails closed: a missing or malformed value misses."""
-    misses = []
-    sd = floor["seed_sd"]["value"]
-    if not (_finite(sd) and sd <= max_seed_sd):
-        misses.append(f"objective seed SD {sd} > {max_seed_sd}")
-    for d in ("forward", "reverse"):
-        v = (floor.get("direction_seed_sd") or {}).get(d)
-        if not (_finite(v) and v <= max_seed_sd):
-            misses.append(f"{d} seed SD {v} > {max_seed_sd}")
-    for r in runs:
-        seed = r.get("seed")
-        if r.get("best_at_cap") is not False:
-            misses.append(f"seed {seed}: cut short at the cap (best_at_cap {r.get('best_at_cap')!r})")
-        ran, need = r.get("epochs_run"), r.get("min_epochs")
-        if not (isinstance(ran, int) and isinstance(need, int) and ran >= need):
-            misses.append(f"seed {seed}: ran {ran!r} epochs, min_epochs {need!r}")
-    return {"met": not misses, "misses": misses, "max_seed_sd": max_seed_sd}
-
-
-def discrimination(values: list[float], seed_sd: float, k_min: int = 8, ratio: float = 2.0) -> dict:
-    """After ``k_min`` completed (not pruned) trials: can the objective separate configs? The SD of the objective
-    across completed trials must be at least ``ratio`` x the seed SD; else the search STOPS and reports the options
-    (more out-of-time rows, i.e. the block extended to 2022-07..12, or two seeds per trial)."""
-    vals = np.asarray([float(v) for v in values if _finite(v)])
-    if len(vals) < k_min:
-        return {"checked": False, "n": len(vals)}
-    spread = float(1.4826 * np.median(np.abs(vals - np.median(vals))))     # robust: one diverged trial cannot pass it
-    ok = bool(_finite(seed_sd) and seed_sd > 0 and spread >= ratio * float(seed_sd))
-    return {"checked": True, "n": len(vals), "spread": spread, "seed_sd": float(seed_sd), "ratio": ratio,
-            "separates": ok, "action": "continue" if ok else
-            "STOP: the objective cannot separate configs from seed noise; options: extend the out-of-time block to "
-            "2022-07..12 (more rows) or two seeds per trial"}
 
 
 def pruner_value_both(record: dict, first: dict | None) -> float:
@@ -294,16 +358,7 @@ def gap_trend(history: list) -> float | None:
     return float(np.polyfit(x, y, 1)[0])
 
 
-def constraints_func(frozen_trial) -> list:
-    """Optuna constrained TPE: the trial's margins (each <= 0 satisfied) from its user attrs; a trial without them
-    (pruned before evaluation, or failed) counts as violating every constraint."""
-    con = (frozen_trial.user_attrs or {}).get("constraints")
-    if not isinstance(con, list) or len(con) != len(CONSTRAINT_NAMES) or not all(_finite(c) for c in con):
-        return [1.0] * len(CONSTRAINT_NAMES)
-    return [float(c) for c in con]
-
-
-def seed_value(res: dict) -> float:
+def run_value(res: dict) -> float:
     """A re-score or confirmation run's value for ``pick``: its finite value only when HARD-feasible, else -inf."""
     return float(res["value"]) if res.get("feasible") is True and _finite(res.get("value")) else float("-inf")
 
@@ -323,27 +378,11 @@ def top_feasible(trials: list[dict], k: int) -> list[dict]:
     return sorted(ok, key=lambda t: -t["value"])[:k]
 
 
-def pick_over_base(chosen: dict, base_min: float, seed_sd: float, k: float = 2.0, base_number=None) -> dict:
-    """Keep only picks that beat the base design (re-scored the same way) by at least ``k`` x the seed SD of the
-    objective: ``eligible`` is the pick's order filtered to those trials (the base itself excluded); the confirmation
-    walks only ``eligible``. A base with no score (NaN: it was not re-scored) refuses (fail closed). A base that is
-    infeasible on a block (-inf) cannot pass the gates, so every feasible pick clears it (stated in the contract)."""
-    sd_ok = _finite(seed_sd) and seed_sd > 0
-    if not sd_ok or (isinstance(base_min, float) and math.isnan(base_min)) or base_min is None:
-        return {**chosen, "base_min": base_min, "eligible": [], "beats_base": False,
-                "note": "no noise floor or no base score: nothing is frozen (fail closed)"}
-    need = k * float(seed_sd)
-    mins = chosen["mins"]
-    eligible = [n for n in chosen["order"] if n != base_number and float(mins[n]) - float(base_min) >= need]
-    return {**chosen, "base_min": base_min, "required": need, "eligible": eligible,
-            "margin_over_base": float(chosen["value"]) - float(base_min), "beats_base": bool(eligible)}
-
-
 def pick(rescored: dict) -> dict:
-    """The final pick from the re-scored top trials: ``{number: [value_block_A, value_block_P]}`` (seed 1, max_epochs,
-    on fold A's out-of-time block and on the second-period block; -inf unless HARD-feasible) -> the best MINIMUM over
-    the two blocks among trials feasible on both (owner: worst period, not the mean). Ties go to the lower trial
-    number. ``order`` (best first) is the confirmation's fallback order."""
+    """The final pick from the re-scored top trials: ``{number: [value_block_A, value_block_P]}`` (block A: the
+    search run; block P: the second-period run; -inf unless HARD-feasible) -> the best MINIMUM over the two blocks
+    among trials feasible on both (owner: worst period, not the mean). Ties go to the lower trial number. ``order``
+    (best first) is the confirmation's fallback order."""
     mins = {n: float(min(v)) for n, v in rescored.items() if len(v) == 2 and all(math.isfinite(x) for x in v)}
     if not mins:
         raise RuntimeError("no trial is feasible on both blocks: nothing to freeze (fail closed)")
@@ -351,42 +390,31 @@ def pick(rescored: dict) -> dict:
     return {"number": order[0], "value": mins[order[0]], "mins": mins, "order": order}
 
 
+def over_base(chosen: dict, base_min, base_number=None) -> dict:
+    """Owner 2026-12-18 (no seed approach): keep only picks whose worse-block value is above the base design's (the
+    base re-scored the same way); ``eligible`` keeps the pick's order. A base with no score refuses (fail closed); a
+    base infeasible on a block (-inf) is beaten by every feasible pick."""
+    if base_min is None or (isinstance(base_min, float) and math.isnan(base_min)):
+        return {**chosen, "base_min": base_min, "eligible": [], "beats_base": False,
+                "note": "no base score: nothing is frozen (fail closed)"}
+    eligible = [n for n in chosen["order"] if n != base_number and float(chosen["mins"][n]) > float(base_min)]
+    return {**chosen, "base_min": base_min, "eligible": eligible, "beats_base": bool(eligible)}
+
+
 def rescore(top: list[dict], run, scores: dict) -> dict:
-    """The top trials re-scored with seed 1 at max_epochs on both blocks (resumable: ``scores`` holds the finished
-    ones, keyed by str(number)); ``run(trial, block)`` -> the result dict; a run that is not HARD-feasible scores
-    -inf (``seed_value``)."""
+    """The top trials (and the base) on the second out-of-time block P (resumable: ``scores`` holds the finished
+    ones, keyed by str(number)): ``[block A value from the search run, block P value]``; ``run(trial)`` -> the block-P
+    result dict; a run that is not HARD-feasible scores -inf (``run_value``)."""
     for t in top:
         key = str(t["number"])
         if key not in scores:
-            scores[key] = [seed_value(run(t, "A")), seed_value(run(t, "P"))]
+            scores[key] = [run_value(t["attrs"]), run_value(run(t))]
     return scores
-
-
-def confirm_with_fallback(order: list, run) -> dict:
-    """The confirmation (seed 2, stride 1, max_epochs, cap enforced) in the pick's order: the first trial whose
-    confirmation is feasible is frozen. If none is, nothing from the sweep is frozen: the base design stays (the
-    contract's current values), stated as such. ``run(number)`` -> the confirmation result dict."""
-    tried = []
-    for number in order:
-        res = run(number)
-        tried.append({"number": number, "value": res["value"], "feasible": res["feasible"],
-                      "reasons": res.get("infeasible_reasons", [])})
-        if res["feasible"]:
-            return {"frozen": number, "tried": tried}
-    return {"frozen": None, "tried": tried, "note": "no confirmation feasible: the base design stays frozen"}
 
 
 def sampler_seed(base: int, n_existing: int) -> int:
     """A fresh TPE seed per invocation (review: the same seed on resume re-draws the same random start-up trials)."""
     return int(base) + int(n_existing)
-
-
-def needs_base_trial(trials: list[dict]) -> bool:
-    """Enqueue the base design unless a finished (COMPLETE or PRUNED) or queued trial already holds it."""
-    for t in trials:
-        if t.get("state") in ("COMPLETE", "PRUNED", "WAITING") and t.get("params") == CURRENT:
-            return False
-    return True
 
 
 def iteration_stride(rows: dict, k: int) -> dict:
@@ -423,15 +451,44 @@ def sweep_blocks(contract: dict, design: str) -> dict:
     return out
 
 
-def discrimination_passed(verdict_path) -> bool:
-    """The re-score and the confirmation need the discrimination check to have RUN and passed (checked, no trigger)."""
-    import json
-    from pathlib import Path
-    p = Path(verdict_path)
-    if not p.is_file():
-        return False
-    v = json.loads(p.read_text())
-    return v.get("checked") is True and v.get("trigger") is False
+FALLBACK_KINDS = ("feasibility",)    # owner 2026-12-18: the seed-based discrimination check is removed
+
+
+def corner_results(trials: list[dict], corners) -> list:
+    """Per corner (in order), from the study's trial rows: its COMPLETE user attrs; a failed marker when it ran and
+    FAILed (decided, never retrained); None when it never ran. Interrupted runs are Optuna's job: the storage's
+    heartbeat fails a stale RUNNING trial and RetryHeartbeatStaleTrialCallback queues it again."""
+    out = []
+    for c in corners:
+        tries = [t for t in trials if t.get("params") == c]
+        done = [t for t in tries if t.get("state") == "COMPLETE"]
+        if done:
+            out.append(done[-1].get("attrs"))
+        elif any(t.get("state") == "FAIL" and (t.get("attrs") or {}).get("error") for t in tries) and \
+                not any(t.get("state") in ("WAITING", "RUNNING") for t in tries):
+            out.append({"feasible": False, "infeasible_reasons": ["failed"]})
+        else:
+            out.append(None)
+    return out
+
+
+def interrupted_only(trials: list[dict], params: dict) -> bool:
+    """True when ``params`` ran and every attempt is a FAIL without an ``error`` (Ctrl-C: Optuna marks the trial FAIL,
+    so neither the heartbeat retry nor enqueue_trial(skip_if_exists=True) would run it again); a FAIL with an
+    ``error`` is a real failure (decided)."""
+    tries = [t for t in trials if t.get("params") == params]
+    return bool(tries) and all(t.get("state") == "FAIL" and not (t.get("attrs") or {}).get("error") for t in tries)
+
+
+def corners_verdict(results: list[dict]) -> dict:
+    """After the base and the ``CORNERS``: if no corner is HARD-feasible, stop before the TPE trials and report the
+    margins (the strongest regularization in the space cannot meet the constraints; not the fallback)."""
+    ok = [r for r in results if isinstance(r, dict) and r.get("feasible") is True]
+    reasons = [r.get("infeasible_reasons") if isinstance(r, dict) else "missing" for r in results]
+    if not ok and any(not isinstance(r, dict) for r in results):     # a corner without a result: not decided (resume)
+        return {"stop": True, "kind": "corners_incomplete", "n_feasible": 0, "reasons": reasons}
+    return {"stop": not ok, "kind": "corners_infeasible" if not ok else "corners_ok", "n_feasible": len(ok),
+            "reasons": reasons}
 
 
 def sticky(verdict_path) -> dict | None:
@@ -441,17 +498,22 @@ def sticky(verdict_path) -> dict | None:
     p = Path(verdict_path)
     if p.is_file():
         v = json.loads(p.read_text())
-        if v.get("trigger") is True:
+        if v.get("trigger") is True and v.get("kind") in FALLBACK_KINDS:
             return v
     return None
 
 
-def fallback_trigger(completed_values: list, n_feasible: int, n_finished: int, seed_sd: float | None) -> dict:
-    """The pre-registered fallback trigger: the discrimination check fails after 8 completed trials, or fewer than 3
-    feasible trials after 12 finished ones."""
-    d = discrimination(completed_values, seed_sd if seed_sd is not None else float("nan"))
-    if d["checked"] and not d["separates"]:
-        return {"trigger": True, "why": "discrimination", **d}
+def fallback_trigger(n_feasible: int, n_finished: int) -> dict:
+    """The pre-registered fallback trigger: fewer than 3 feasible trials after 12 finished ones (the 2023 fallback
+    blocks). Plus an early stop (report back, NOT the fallback): no feasible trial after ``EARLY_INFEASIBLE``."""
     if n_finished >= 12 and n_feasible < 3:
-        return {"trigger": True, "why": f"{n_feasible} feasible trials after {n_finished}", **d}
-    return {"trigger": False, **d}
+        return {"trigger": True, "kind": "feasibility", "why": f"{n_feasible} feasible trials after {n_finished}"}
+    if n_finished >= EARLY_INFEASIBLE and n_feasible == 0:
+        return {"trigger": False, "stop": True, "kind": "early_infeasible",
+                "why": f"no feasible trial after {n_finished}: report back (not the pre-registered fallback)"}
+    return {"trigger": False}
+
+
+DEFAULT = load_space()                                     # the default file (tests, summaries); the driver loads --space
+SPACE, CURRENT, CORNERS = DEFAULT.spec, DEFAULT.base, DEFAULT.corners
+SCHEDULES = DEFAULT.settings["lr_schedule"]["values"]

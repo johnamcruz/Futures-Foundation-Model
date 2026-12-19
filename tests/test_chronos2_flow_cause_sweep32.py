@@ -33,9 +33,19 @@ def test_the_space_is_the_lead_spec_around_the_frozen_design():
     p = sweep32.suggest(t)
     assert t.seen["learning_rate"] == ("float", pytest.approx(9e-5), pytest.approx(9e-4), True)
     assert t.seen["lora_rank"] == ("cat", (4, 8, 16))
-    assert t.seen["vicreg_var"][1:3] == (0.1, 1.0) and t.seen["dropout"][1:3] == (0.0, 0.2)
-    assert set(t.seen) == set(sweep32.SPACE) == {"learning_rate", "lora_rank", "vicreg_var", "dropout"}   # 2026-12-18
-    assert sweep32.N_TRIALS == 16 and sweep32.PRUNING == "none" and sweep32.MAX_SWEEP_HOURS == 72.0
+    assert t.seen["vicreg_var"][1:3] == (0.1, 1.0) and t.seen["dropout"][1:3] == (0.0, 0.3)
+    assert t.seen["weight_decay"] == ("float", pytest.approx(0.01), pytest.approx(1.0), True)     # 2026-12-18 evening
+    assert set(t.seen) == set(sweep32.SPACE) == {"learning_rate", "lora_rank", "vicreg_var", "dropout", "weight_decay",
+                                                 "lr_schedule"}                   # patience not searched (20 epochs)
+    assert t.seen["lr_schedule"] == ("cat", ("cosine", "linear", "plateau")) and sweep32.CURRENT["lr_schedule"] == "cosine"
+    assert sweep32.SCHEDULES[sweep32.CURRENT["lr_schedule"]] == load_contract(V32)["training"]["lr_schedule"]
+    from futures_foundation.finetune.classifiers.chronos2.flow_cause import stability
+    for name, sched in sweep32.SCHEDULES.items():             # every choice is a valid contract schedule
+        tr = {"lr_schedule": sched, "ema_tau_epochs": 2.5, "min_epochs": 20}
+        assert stability.check_stability(tr)["lr_schedule"]["kind"] == sched["kind"], name
+    assert sweep32.SCHEDULES["plateau"]["min_relative_improvement"] == 0.002
+    assert sweep32.CURRENT["weight_decay"] == load_contract(V32)["training"]["weight_decay"] == 0.01
+    assert sweep32.N_TRIALS == 20 and sweep32.MAX_SWEEP_HOURS == 96.0
     c = load_contract(V32)
     cur = sweep32.expand(sweep32.CURRENT)                 # the base design, expanded, is the contract's
     assert cur["learning_rate"] == c["training"]["learning_rate"] and cur["lora_rank"] == c["model"]["options"]["lora_rank"]
@@ -44,7 +54,8 @@ def test_the_space_is_the_lead_spec_around_the_frozen_design():
     assert cur["depth_width"] == c["model"]["options"]["depth_width"] == 1.0
     assert sweep32.span_weights(cur["span1_weight"]) == pytest.approx(c["training"]["span_weights"])
     assert set(p) == set(sweep32.SPACE)
-    e = sweep32.expand({"learning_rate": 1e-4, "lora_rank": 4, "vicreg_var": 0.8, "dropout": 0.1})
+    e = sweep32.expand({"learning_rate": 1e-4, "lora_rank": 4, "vicreg_var": 0.8, "dropout": 0.1, "weight_decay": 0.05,
+                        "lr_schedule": "linear"})
     assert e["vicreg_cov"] == pytest.approx(0.08) and (e["depth_width"], e["span1_weight"]) == (1.0, 0.55)
     for bad in ({"learning_rate": 1e-4}, dict(sweep32.CURRENT, depth_width=2.0)):
         with pytest.raises(ValueError):
@@ -54,12 +65,19 @@ def test_the_space_is_the_lead_spec_around_the_frozen_design():
 def test_apply_moves_only_the_settings():
     c = load_contract(V32)
     budget = {"learning_rate": 3e-4, "span_weights": {}, "batch_size": 128}
-    params = {"learning_rate": 1e-4, "lora_rank": 16, "vicreg_var": 0.5, "dropout": 0.1}
+    params = {"learning_rate": 1e-4, "lora_rank": 16, "vicreg_var": 0.5, "dropout": 0.1, "weight_decay": 0.1,
+              "lr_schedule": "plateau"}
     from futures_foundation.finetune.classifiers.chronos2.flow_cause.model3 import check_model_options
     c2, b2 = sweep32.apply(params, c, budget)
     assert c["model"]["options"]["lora_rank"] == 8 and budget["learning_rate"] == 3e-4          # inputs not mutated
     check_model_options(c2["model"]["options"])
     assert (c2["model"]["options"]["lora_rank"], c2["model"]["options"]["dropout"], c2["model"]["options"]["depth_width"]) == (16, 0.1, 1.0)
+    assert b2["weight_decay"] == c2["training"]["weight_decay"] == 0.1 and c["training"]["weight_decay"] == 0.01
+    assert c2["training"]["lr_schedule"] == sweep32.SCHEDULES["plateau"] and c["training"]["lr_schedule"]["kind"] == "warmup_cosine"
+    b3 = sweep32.apply(params, c, dict(budget, lr_schedule=dict(c["training"]["lr_schedule"])))[1]
+    assert b3["lr_schedule"] == sweep32.SCHEDULES["plateau"]          # the frozen budget carries the trial's schedule
+    b3["lr_schedule"]["factor"] = 0.9
+    assert sweep32.SCHEDULES["plateau"]["factor"] == 0.5               # a copy, never the module's own dict
     assert b2["learning_rate"] == 1e-4 and b2["span_weights"]["1"] == 0.55 and sum(b2["span_weights"].values()) == pytest.approx(1)
     assert c2["objective"]["weights"]["vicreg_cov"] == pytest.approx(0.05)
     assert c2["objective"]["weights"]["vicreg_var"] == 0.5 and c2["objective"]["weights"]["pinball"] == c["objective"]["weights"]["pinball"]
@@ -115,13 +133,15 @@ def test_each_constraint_makes_the_run_infeasible_with_a_positive_margin(kw):
 
 
 def test_the_cap_is_recorded_in_search_and_enforced_at_40_epochs():
-    assert sweep32.SEARCH_EPOCHS is None          # owner 2026-12-18: the contract's max_epochs in every run
+    assert not hasattr(sweep32, "SEARCH_EPOCHS") and sweep32.load_space().max_epochs == 40    # the space file's budget
     text = (Path(__file__).resolve().parents[1] / "scripts/chronos/chronos2_flow_cause_sweep.py").read_text()
-    assert "enforce_cap=False" not in text and '"search_epochs": self.contract["training"]["max_epochs"]' in text
-    assert "pruner=optuna.pruners.NopPruner()" in text and "MedianPruner" not in text and "Hyperband" not in text
+    assert "enforce_cap=False" not in text and '"search_epochs": self.space.max_epochs' in text
+    assert "pruner=sweep32.make_pruner(space)" in text and "Hyperband" not in text
+    assert "protected = params == self.space.base or params in self.space.corners" in text
     assert "sweep32.cost_gate(" in text and "if not cost[\"ok\"] and not args.tiny:" in text
-    assert "if params != sweep32.CURRENT and trial.should_prune():" in text       # the base trial is never pruned
-    assert "refusal = sweep32.floor_gate(floor, args.tiny)" in text and "raise SystemExit(refusal)" in text
+    assert "if not protected and epoch + 1 < self.space.min_epochs and trial.should_prune():" in text   # epochs 10-19
+    assert "optuna.storages.fail_stale_trials(s.study)" in text and "nothing to re-score" in text
+    assert "floor_gate(" not in text and "corners_verdict" in text   # owner 2026-12-18 evening: no upfront floor
     r = _ev(best_at_cap=True, enforce_cap=False)
     assert r["feasible"] and r["hit_cap"] is True and r["cap_enforced"] is False
     assert not _ev(best_at_cap=True)["feasible"]
@@ -135,7 +155,10 @@ def test_the_sweep_script_imports():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     assert mod.STUDY_BASE == "flow_cause_v32_settings_s" and callable(mod.search)
-    assert next(a.default for a in mod.parser()._actions if a.dest == "n_trials") == 16
+    src = Path(mod.__file__).read_text()
+    assert "sweep32.make_sampler(space, n)" in src and "RetryHeartbeatStaleTrialCallback(max_retry=1)" in src
+    assert "heartbeat_interval=HEARTBEAT_SECONDS" in src and "sweep32.set_constraints(trial, res[\"constraints\"])" in src
+    assert next(a.default for a in mod.parser()._actions if a.dest == "n_trials") is None    # the space file's n_trials
 
 
 def test_run_hours_count_a_finished_or_resumed_run_in_full():
@@ -150,8 +173,9 @@ def test_run_hours_count_a_finished_or_resumed_run_in_full():
 def test_the_cost_gate_bounds_the_sweep_by_the_floor_hours():
     ok = sweep32.cost_gate([2.0, 3.0, 2.5, 2.5], 15)
     assert ok["ok"] and ok["hours_per_trial"] == pytest.approx(2.5) and ok["expected_hours"] == pytest.approx(37.5)
-    over = sweep32.cost_gate([5.0, 5.2, 5.1, 5.1], 15)
-    assert not over["ok"] and over["expected_hours"] > 72
+    over = sweep32.cost_gate([5.0, 5.2, 5.1, 5.1], 19)
+    assert not over["ok"] and over["expected_hours"] > 96
+    assert sweep32.cost_gate([4.6, 4.6, 4.6, 4.6], 19)["ok"]          # the measured 60-epoch floor fits 20 trials
     for bad in ([], [2.0, None, 2.0, 2.0], [2.0, float("nan"), 2.0, 2.0]):
         assert sweep32.cost_gate(bad, 15)["ok"] is False
 
@@ -164,17 +188,9 @@ def test_a_missing_metric_or_malformed_input_has_no_value(kw):
     assert r["value"] is None and not r["feasible"] and all(c > 0 for c in r["constraints"])
 
 
-def test_constraints_func_reads_the_margins_and_fails_closed():
-    from types import SimpleNamespace
-    good = [-1.0] * len(sweep32.CONSTRAINT_NAMES)
-    assert sweep32.constraints_func(SimpleNamespace(user_attrs={"constraints": good})) == good
-    for attrs in ({}, {"constraints": [0.0]}, {"constraints": [float("nan")] * len(good)}, {"constraints": "x"}):
-        assert all(c > 0 for c in sweep32.constraints_func(SimpleNamespace(user_attrs=attrs)))
-
-
-def test_seed_value_and_the_pick_use_hard_feasibility_and_the_worst_block():
-    assert sweep32.seed_value({"value": 0.3, "feasible": False}) == float("-inf")
-    assert sweep32.seed_value({"value": 0.3, "feasible": True}) == 0.3
+def test_run_value_and_the_pick_use_hard_feasibility_and_the_worst_block():
+    assert sweep32.run_value({"value": 0.3, "feasible": False}) == float("-inf")
+    assert sweep32.run_value({"value": 0.3, "feasible": True}) == 0.3
     chosen = sweep32.pick({1: [0.10, -0.01], 4: [0.03, 0.02], 0: [0.01, 0.05]})
     assert chosen["number"] == 4 and chosen["order"] == [4, 0, 1]            # by the minimum over the two blocks
     assert sweep32.pick({1: [0.05, float("-inf")], 0: [0.01, 0.01]})["number"] == 0
@@ -189,35 +205,6 @@ def test_top_feasible_needs_hard_feasibility():
               {"number": 3, "state": "COMPLETE", "value": 0.9, "attrs": {"feasible": False}},
               {"number": 4, "state": "COMPLETE", "value": 0.03, "attrs": {"feasible": True}}]
     assert [t["number"] for t in sweep32.top_feasible(trials, 5)] == [1, 4, 0]
-
-
-def test_noise_floor_discrimination_and_the_fallback_trigger():
-    runs = [{"value": 0.01, "forward_worst2_month": 0.0, "reverse_worst2_month": 0.01, "forward_regime_penalty": 0.0,
-             "reverse_regime_penalty": 0.0},
-            {"value": 0.03, "forward_worst2_month": 0.02, "reverse_worst2_month": 0.01, "forward_regime_penalty": 0.0,
-             "reverse_regime_penalty": 0.0}]
-    assert sweep32.NOISE_SEEDS == 4
-    with pytest.raises(RuntimeError):
-        sweep32.noise_floor(runs)                                          # two seeds are not a floor
-    runs4 = runs + [dict(runs[0], value=0.02), dict(runs[1], value=0.0)]
-    floor = sweep32.noise_floor(runs4)
-    assert floor["seed_sd"]["value"] == pytest.approx(np.std([0.01, 0.03, 0.02, 0.0], ddof=1))
-    with pytest.raises(RuntimeError):
-        sweep32.noise_floor([dict(runs[0])] * 4)                           # a zero SD: seeds not wired
-    assert sweep32.discrimination([0.01] * 8, 0.0)["separates"] is False
-    outlier = sweep32.discrimination([0.010, 0.011, 0.012, 0.010, 0.011, 0.012, 0.010, -0.24], 0.02)
-    assert outlier["separates"] is False                                   # one diverged trial cannot pass it
-    sd = floor["seed_sd"]["value"]
-    assert sweep32.discrimination([0.0] * 7, sd)["checked"] is False
-    flat = sweep32.discrimination([0.010, 0.012, 0.011, 0.009, 0.010, 0.011, 0.012, 0.010], sd)
-    assert flat["checked"] and not flat["separates"] and "STOP" in flat["action"]
-    wide = sweep32.discrimination([-0.2, -0.1, 0.0, 0.1, 0.2, 0.15, -0.15, 0.05], sd)
-    assert wide["spread"] == pytest.approx(1.4826 * np.median(np.abs(np.array([-0.2, -0.1, 0.0, 0.1, 0.2, 0.15, -0.15, 0.05]) - 0.025)))
-    assert wide["separates"]
-    assert sweep32.fallback_trigger([0.01] * 8, 5, 8, sd)["trigger"] is True
-    assert sweep32.fallback_trigger([-0.2, -0.1, 0.0, 0.1, 0.2, 0.15, -0.15, 0.05], 2, 12, sd)["trigger"] is True
-    assert sweep32.fallback_trigger([-0.2, -0.1, 0.0, 0.1, 0.2, 0.15, -0.15, 0.05], 3, 12, sd)["trigger"] is False
-    assert sweep32.fallback_trigger([0.01] * 8, 5, 8, None)["trigger"] is True             # no floor: fail closed
 
 
 def test_the_pruning_proxy_uses_both_directions():
@@ -252,17 +239,6 @@ def test_the_contract_preregisters_the_fallback_and_its_walk_forward_consequence
     assert "worst month, worst regime, worst period" in s["objective"] and "constraint only" in s["objective"]
 
 
-def test_rescore_runs_both_blocks_and_confirm_falls_back():
-    calls = []
-    scores = {"2": [0.02, 0.01]}
-    run = lambda t, block: calls.append((t["number"], block)) or {"value": 0.05, "feasible": block == "A"}
-    out = sweep32.rescore([{"number": 7, "value": 0.03}, {"number": 2, "value": 0.02}], run, scores)
-    assert calls == [(7, "A"), (7, "P")] and out["7"] == [0.05, float("-inf")]
-    res = {7: {"value": 0.0, "feasible": False, "infeasible_reasons": ["cap"]}, 2: {"value": 0.01, "feasible": True}}
-    conf = sweep32.confirm_with_fallback([7, 2], lambda n: res[n])
-    assert conf["frozen"] == 2
-
-
 def test_pruner_value_and_iteration_stride():
     assert sweep32.pruner_value({"curves": {"validation_pinball_s1": 0.11}}) == pytest.approx(-0.11)
     assert sweep32.pruner_value({}) == float("-inf")
@@ -281,16 +257,13 @@ def test_the_sweep_reads_nothing_after_its_blocks():
 def test_the_contract_preregisters_one_walk_forward_on_the_chosen_settings():
     s = load_contract(V32)["settings_sweep"]
     assert "ONCE" in s["preregistration"] and "no retuning" in s["preregistration"]
-    assert "nothing from 2023 on" in s["protocol"] and "seed 2 at stride 1" in s["protocol"]
+    assert "nothing from 2023 on" in s["protocol"] and "only SEARCHES" in s["protocol"]
+    assert "NO SEED APPROACH" in s["protocol"]
 
 
 
 def test_resume_helpers():
     assert sweep32.sampler_seed(20261217, 0) != sweep32.sampler_seed(20261217, 3)
-    assert sweep32.needs_base_trial([])
-    assert sweep32.needs_base_trial([{"state": "RUNNING", "params": dict(sweep32.CURRENT)}])     # a crashed trial 0
-    assert not sweep32.needs_base_trial([{"state": "PRUNED", "params": dict(sweep32.CURRENT)}])
-    assert not sweep32.needs_base_trial([{"state": "WAITING", "params": dict(sweep32.CURRENT)}])
 
 
 def test_stride_offsets_differ_by_session_and_top_needs_feasible():
@@ -304,42 +277,6 @@ def test_stride_offsets_differ_by_session_and_top_needs_feasible():
 
 
 
-
-
-def test_the_pick_must_beat_the_base_design_above_noise_and_the_trigger_is_sticky(tmp_path):
-    chosen = sweep32.pick({4: [0.10, 0.08], 2: [0.03, 0.02]})
-    ok = sweep32.pick_over_base(chosen, 0.03, 0.02)
-    assert ok["beats_base"] is True and ok["eligible"] == [4]                    # 0.08 - 0.03 >= 0.04; 0.02 - 0.03 < 0.04
-    assert sweep32.pick_over_base(chosen, 0.05, 0.02)["eligible"] == []          # 0.03 < 0.04
-    assert sweep32.pick_over_base(chosen, 0.0, 0.0)["beats_base"] is False       # no floor: fail closed
-    assert sweep32.pick_over_base(chosen, float("nan"), 0.02)["beats_base"] is False   # no base score: fail closed
-    inf = sweep32.pick_over_base(chosen, float("-inf"), 0.02)
-    assert inf["eligible"] == [4, 2]                                             # an infeasible base: any feasible pick
-    with_base = sweep32.pick({4: [0.10, 0.08], 0: [0.09, 0.09]})
-    assert 0 not in sweep32.pick_over_base(with_base, -1.0, 0.02, base_number=0)["eligible"]
-    (tmp_path / "d.json").write_text('{"checked": true, "trigger": false}')
-    assert sweep32.discrimination_passed(tmp_path / "d.json")
-    (tmp_path / "e.json").write_text('{"checked": false, "n": 3}')
-    assert not sweep32.discrimination_passed(tmp_path / "e.json") and not sweep32.discrimination_passed(tmp_path / "x.json")
-    assert sweep32.sticky(tmp_path / "none.json") is None
-    (tmp_path / "v.json").write_text('{"trigger": true, "why": "discrimination"}')
-    assert sweep32.sticky(tmp_path / "v.json")["why"] == "discrimination"
-    (tmp_path / "w.json").write_text('{"trigger": false}')
-    assert sweep32.sticky(tmp_path / "w.json") is None
-    text = (Path(__file__).resolve().parents[1] / "scripts/chronos/chronos2_flow_cause_sweep.py").read_text()
-    rescore_branch = text[text.index('elif args.mode == "rescore":'):text.index("else:                                 # confirm")]
-    confirm_branch = text[text.index("else:                                 # confirm"):text.index("def summary(")]
-    assert "s.refuse_if_triggered()" in rescore_branch and "s.require_discrimination()" in rescore_branch
-    assert "s.refuse_if_triggered()" in confirm_branch and "s.require_discrimination()" in confirm_branch
-    assert 'chosen.get("beats_base") is not True or not chosen.get("eligible")' in confirm_branch
-    assert 'chosen["eligible"]' in confirm_branch and 'chosen["order"]' not in confirm_branch
-    search_fn = text[text.index("def search("):text.index("def main(")]
-    assert 'if args.design == "fallback" and sweep32.sticky(' in search_fn and "raise SystemExit" in search_fn
-    assert "no base-trial reference for the pruner" in text and "def base_trial(self)" in text
-    for needle in ("s.refuse_if_triggered()", "if sweep32.sticky(s.verdict_path()) is None:",
-                   "--design fallback needs the primary study's fired trigger", "sweep32.pick_over_base(",
-                   "first = dict(self.reference() or {})", "for seed in range(1, sweep32.NOISE_SEEDS)"):
-        assert needle in text, needle
 
 
 def test_the_objective_checks_its_own_inputs_and_drops_thin_slices():
@@ -377,3 +314,280 @@ def test_fallback_blocks_stop_before_2024_even_if_the_untouched_fold_moves():
     c["settings_sweep"]["blocks"]["fallback"]["A"].update(test_end="2024-02-01")
     with pytest.raises(ValueError):
         sweep32.sweep_blocks(c, "fallback")
+
+
+def test_regularization_corners_and_their_verdict():
+    assert len(sweep32.CORNERS) == 2
+    for c in sweep32.CORNERS:                                 # inside the space, at its regularized end
+        assert set(c) == set(sweep32.SPACE)
+        for k, spec in sweep32.SPACE.items():
+            if spec[0] == "cat":
+                assert c[k] in spec[1]
+            else:
+                assert spec[1] <= c[k] <= spec[2], k
+        assert c["weight_decay"] >= 0.3 and c["dropout"] >= 0.2
+        sweep32.expand(c)
+    assert max(c["weight_decay"] for c in sweep32.CORNERS) == sweep32.SPACE["weight_decay"][2]
+    no = sweep32.corners_verdict([{"feasible": False, "infeasible_reasons": ["oot_ratio margin +0.03"]}, None])
+    assert no["stop"] is True and no["kind"] == "corners_incomplete" and no["reasons"][1] == "missing"
+    yes = sweep32.corners_verdict([{"feasible": False}, {"feasible": True}])
+    assert yes["stop"] is False and yes["n_feasible"] == 1
+
+
+def test_the_driver_wires_the_corners_the_stop_and_the_floor_fail_fast():
+    text = (Path(__file__).resolve().parents[1] / "scripts/chronos/chronos2_flow_cause_sweep.py").read_text()
+    search = text[text.index("def search("):text.index("def main(")]
+    assert "noise_floor(" not in search and "floor_gate" not in search        # owner: no upfront repeat seeds
+    assert search.index("for c in s.space.corners:") < search.index("s.study.optimize(s.objective, n_trials=max(n_trials")
+    assert "skip_if_exists=not sweep32.interrupted_only(s.trials(), params)" in search
+    assert "corners_verdict" in search and "report back before the search trials" in search
+    assert "sweep32.fallback_trigger(feas, fin)" in search
+    assert 'elif verdict.get("stop"):' in text and "early_stop.json" in text
+
+
+
+# ------------------------------------------------------------------ review round 2: resumable corner stage (real optuna)
+def test_a_corner_without_a_result_is_not_decided():
+    v = sweep32.corners_verdict([None, {"feasible": False, "infeasible_reasons": ["oot_ratio"]}])
+    assert v["stop"] is True and v["kind"] == "corners_incomplete"
+    assert sweep32.corners_verdict([{"feasible": False}, {"feasible": False}])["kind"] == "corners_infeasible"
+
+
+# ------------------------------------------------------------------ the search space is config (owner 2026-12-18)
+def test_the_shipped_space_file_loads_and_matches_the_contract_base():
+    sp = sweep32.load_space()
+    assert set(sp.settings) == {"learning_rate", "lr_schedule", "weight_decay", "dropout", "lora_rank", "vicreg_var"}
+    assert (sp.max_epochs, sp.min_epochs, sp.n_trials) == (40, 20, 20)           # owner: up to 40, losers pruned
+    c = load_contract(V32)
+    cb, _ = sweep32.apply(sp.base, c, {"lr_schedule": {}})
+    assert cb["training"]["learning_rate"] == c["training"]["learning_rate"]
+    assert cb["training"]["lr_schedule"] == c["training"]["lr_schedule"]
+    assert cb["model"]["options"]["lora_rank"] == c["model"]["options"]["lora_rank"]
+    assert cb["objective"]["weights"]["vicreg_cov"] == pytest.approx(c["objective"]["weights"]["vicreg_cov"])
+    assert len(sp.sha256) == 64 and sp.sha256 == sweep32.load_space(str(sweep32.DEFAULT_SPACE_PATH)).sha256
+
+
+def test_a_new_setting_is_a_config_edit_only():
+    import copy
+    import json
+    raw = json.loads(sweep32.DEFAULT_SPACE_PATH.read_text())
+    raw["settings"]["batch_size"] = {"type": "cat", "choices": [64, 128, 256], "base": 128,
+                                     "writes": ["training.batch_size", "budget.batch_size"]}
+    for corner in raw["corners"]:
+        corner["batch_size"] = 128
+    sp = sweep32.load_space(raw)
+    t = _Trial()
+    p = sweep32.suggest(t, sp)
+    assert t.seen["batch_size"] == ("cat", (64, 128, 256)) and set(p) == set(sp.settings)
+    c = load_contract(V32)
+    c2, b2 = sweep32.apply(dict(sp.base, batch_size=256), c, {"batch_size": 128}, sp)
+    assert c2["training"]["batch_size"] == b2["batch_size"] == 256 and c["training"]["batch_size"] == 128
+    assert sp.sha256 != sweep32.load_space().sha256                       # a changed space is a new study
+    bad = copy.deepcopy(raw)
+    bad["settings"]["batch_size"]["writes"] = ["data.batch_size"]        # outside the allowed roots
+    with pytest.raises(ValueError):
+        sweep32.load_space(bad)
+    typo = copy.deepcopy(raw)
+    typo["settings"]["batch_size"]["writes"] = ["training.batchsize"]     # a contract field that does not exist
+    with pytest.raises(KeyError):
+        sweep32.apply(dict(sweep32.load_space(typo).base), c, {}, sweep32.load_space(typo))
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda r: r["settings"]["dropout"].update(low=0.5, high=0.1),
+    lambda r: r["settings"]["learning_rate"].update(low=0.0),
+    lambda r: r["settings"]["lora_rank"].update(base=32),
+    lambda r: r["settings"]["lr_schedule"]["values"].pop("linear"),
+    lambda r: r["settings"]["dropout"].pop("writes"),
+    lambda r: r["settings"]["lora_rank"].update(type="int"),
+    lambda r: r.pop("search"), lambda r: r["search"].update(min_epochs=90), lambda r: r["search"].update(max_epochs=0),
+    lambda r: r["search"].update(n_trials=2.5),
+    lambda r: r["corners"][0].pop("dropout"),
+    lambda r: r["corners"][0].update(weight_decay=5.0),
+    lambda r: r.update(settings={})])
+def test_a_malformed_space_fails_closed(mutate):
+    import json
+    raw = json.loads(sweep32.DEFAULT_SPACE_PATH.read_text())
+    mutate(raw)
+    with pytest.raises(ValueError):
+        sweep32.load_space(raw)
+
+
+def test_the_driver_reads_the_space_and_guards_it():
+    text = (Path(__file__).resolve().parents[1] / "scripts/chronos/chronos2_flow_cause_sweep.py").read_text()
+    assert '"--space"' in text and "sweep32.load_space(args.space)" in text and '"space_sha256": self.space.sha256' in text
+    assert "sweep32.CURRENT" not in text and "sweep32.suggest(trial, self.space)" in text
+
+
+# ------------------------------------------------------------------ review round 3
+
+
+
+# ------------------------------------------------------------------ no seed approach (owner 2026-12-18)
+def test_no_seed_machinery_is_left():
+    for name in ("noise_floor", "stability_targets", "floor_gate", "seed_fail_fast", "paired_seed_sd", "discrimination",
+                 "discrimination_passed", "pick_over_base", "NOISE_SEEDS", "untuned", "seed_value"):
+        assert not hasattr(sweep32, name), name
+    text = (Path(__file__).resolve().parents[1] / "scripts/chronos/chronos2_flow_cause_sweep.py").read_text()
+    for needle in ("seed_sd", "discrimination", "rescore_seed1", "confirm_seed2", "noise.json"):
+        assert needle not in text, needle
+
+
+def test_the_fallback_is_feasibility_only_and_the_early_stop_is_not_sticky(tmp_path):
+    import json
+    assert sweep32.fallback_trigger(2, 12) == {"trigger": True, "kind": "feasibility", "why": "2 feasible trials after 12"}
+    assert sweep32.fallback_trigger(3, 12)["trigger"] is False
+    early = sweep32.fallback_trigger(0, 6)
+    assert early["trigger"] is False and early["stop"] is True and early["kind"] == "early_infeasible"
+    assert sweep32.fallback_trigger(0, 5) == {"trigger": False} and sweep32.fallback_trigger(1, 6) == {"trigger": False}
+    f = tmp_path / "v.json"
+    for v, expect in (({"trigger": True, "kind": "feasibility"}, True), ({"trigger": True, "kind": "discrimination"}, False),
+                      ({"trigger": True}, False), (early, False), ({"trigger": False}, False)):
+        f.write_text(json.dumps(v))
+        assert (sweep32.sticky(f) is not None) is expect, v
+    assert sweep32.FALLBACK_KINDS == ("feasibility",) and sweep32.sticky(tmp_path / "none.json") is None
+
+
+def test_rescore_uses_block_a_from_the_search_and_block_p_once():
+    calls = []
+    t = {"number": 4, "params": {}, "attrs": {"value": 0.12, "feasible": True}}
+    bad = {"number": 6, "params": {}, "attrs": {"value": 0.30, "feasible": False}}
+
+    def run(trial):
+        calls.append(trial["number"])
+        return {"value": 0.08, "feasible": True}
+    scores = sweep32.rescore([t, bad], run, {})
+    assert scores == {"4": [0.12, 0.08], "6": [float("-inf"), 0.08]} and calls == [4, 6]
+    sweep32.rescore([t], run, scores)
+    assert calls == [4, 6]                                                       # resumable: not re-run
+
+
+def test_the_pick_is_the_best_worse_block_and_must_be_above_the_base():
+    chosen = sweep32.pick({4: [0.10, 0.08], 2: [0.03, 0.02], 7: [0.2, float("-inf")]})
+    assert chosen["order"] == [4, 2] and chosen["value"] == 0.08                 # 7 infeasible on block P: out
+    ok = sweep32.over_base(chosen, 0.03)
+    assert ok["beats_base"] is True and ok["eligible"] == [4]                    # 0.02 is not above 0.03
+    assert sweep32.over_base(chosen, 0.08)["eligible"] == []                     # equal is not above
+    assert sweep32.over_base(chosen, float("nan"))["beats_base"] is False         # no base score: fail closed
+    assert sweep32.over_base(chosen, None)["beats_base"] is False
+    assert sweep32.over_base(chosen, float("-inf"))["eligible"] == [4, 2]         # an infeasible base
+    with_base = sweep32.pick({4: [0.10, 0.08], 0: [0.09, 0.09]})
+    assert 0 not in sweep32.over_base(with_base, -1.0, base_number=0)["eligible"]
+
+
+def test_the_driver_rescores_on_block_p_and_has_no_confirm():
+    text = (Path(__file__).resolve().parents[1] / "scripts/chronos/chronos2_flow_cause_sweep.py").read_text()
+    rescore_branch = text[text.index('elif args.mode == "rescore":'):text.index("def summary(")]
+    assert 's.run_trial(t["params"], 0, s.dir / f"trial_{t[\'number\']:03d}" / "rescore_P", args.stride, "P")' in rescore_branch
+    assert "sweep32.over_base(chosen, base_min" in rescore_branch and "s.refuse_if_triggered()" in rescore_branch
+    assert '"confirm"' not in text and "confirm_with_fallback" not in text and not hasattr(sweep32, "confirm_with_fallback")
+    assert 'tr["max_epochs"] = int(self.space.max_epochs)' in text and 'out["min_epochs"] = int(self.space.min_epochs)' in text
+    search_fn = text[text.index("def search("):text.index("def main(")]
+    assert "sweep32.fallback_trigger(feas, fin)" in search_fn and "n_trials = args.n_trials or s.space.n_trials" in search_fn
+
+
+# ------------------------------------------------------------------ Optuna used as designed (2026-12-18)
+def test_the_sampler_comes_from_the_space_file():
+    optuna = pytest.importorskip("optuna")
+    import json
+    sp = sweep32.load_space()
+    assert sp.sampler["name"] == "tpe" and sp.sampler["n_startup_trials"] == 8
+    assert isinstance(sweep32.make_sampler(sp, 0), optuna.samplers.TPESampler)
+    raw = json.loads(sweep32.DEFAULT_SPACE_PATH.read_text())
+    raw["sampler"]["name"] = "gp"
+    assert isinstance(sweep32.make_sampler(sweep32.load_space(raw), 3), optuna.samplers.GPSampler)
+    for bad in ({"name": "cmaes", "n_startup_trials": 8, "seed": 1}, {"name": "gp", "n_startup_trials": 0, "seed": 1},
+                {"name": "gp", "n_startup_trials": 8}, None):
+        raw["sampler"] = bad
+        with pytest.raises(ValueError):
+            sweep32.load_space(raw)
+
+
+def test_constraints_use_optunas_api_and_gp_learns_from_them():
+    optuna = pytest.importorskip("optuna")
+    optuna.logging.set_verbosity(optuna.logging.WARNING)
+    sp = sweep32.load_space()
+    study = optuna.create_study(direction="maximize", sampler=sweep32.make_sampler(sp, 0))
+
+    def objective(trial):
+        p = sweep32.suggest(trial, sp)
+        feasible = p["weight_decay"] > 0.1
+        margins = [-1.0] * len(sweep32.CONSTRAINT_NAMES)
+        margins[1] = -0.01 if feasible else 0.05                       # oot_ratio
+        sweep32.set_constraints(trial, margins)
+        return p["dropout"]
+    study.optimize(objective, n_trials=11)                              # past the 8 start-up trials: GP runs
+    t = study.trials[-1]
+    assert set(t.constraints) == set(sweep32.CONSTRAINT_NAMES) and len(study.trials) == 11
+    assert all((max(x.constraints.values()) <= 0) == (x.params["weight_decay"] > 0.1) for x in study.trials)
+
+
+def test_crash_versus_interruption_and_corner_results():
+    rows = [{"params": {"a": 1}, "state": "FAIL", "attrs": {}},
+            {"params": {"b": 2}, "state": "FAIL", "attrs": {"error": "diverged"}},
+            {"params": {"c": 3}, "state": "FAIL", "attrs": {}}, {"params": {"c": 3}, "state": "WAITING", "attrs": {}},
+            {"params": {"d": 4}, "state": "COMPLETE", "attrs": {"feasible": True}}]
+    assert sweep32.interrupted_only(rows, {"a": 1}) is True                  # Ctrl-C: queue again
+    assert sweep32.interrupted_only(rows, {"b": 2}) is False                 # a real failure: decided
+    assert sweep32.interrupted_only(rows, {"c": 3}) is False                 # already queued again
+    assert sweep32.interrupted_only(rows, {"z": 0}) is False                 # never ran: skip_if_exists handles it
+    res = sweep32.corner_results(rows, [{"a": 1}, {"b": 2}, {"c": 3}, {"d": 4}, {"z": 0}])
+    assert res == [None, {"feasible": False, "infeasible_reasons": ["failed"]}, None, {"feasible": True}, None]
+
+
+def test_optunas_heartbeat_retries_a_killed_trial(tmp_path):
+    optuna = pytest.importorskip("optuna")
+    import time
+    optuna.logging.set_verbosity(optuna.logging.WARNING)
+    url = f"sqlite:///{tmp_path / 'h.db'}"
+    mk = lambda: optuna.storages.RDBStorage(url, heartbeat_interval=1, grace_period=1,
+                                            heartbeat_stale_trial_callback=optuna.storages.RetryHeartbeatStaleTrialCallback(max_retry=1))
+    study = optuna.create_study(study_name="h", storage=mk(), direction="maximize")
+    corner = dict(sweep32.CORNERS[0])
+    study.enqueue_trial(corner, skip_if_exists=True)
+    trial = study.ask()                                                      # RUNNING ...
+    study._storage.record_heartbeat(trial._trial_id)                         # ... with a heartbeat, then the process dies
+    time.sleep(2.5)
+    study = optuna.load_study(study_name="h", storage=mk())
+    study.enqueue_trial(corner, skip_if_exists=True)                         # no duplicate
+    ran = []
+    study.optimize(lambda t: ran.append(sweep32.suggest(t)) or 0.1, n_trials=1)
+    states = [t.state.name for t in study.trials]
+    assert states[0] == "FAIL" and ran == [corner] and states.count("COMPLETE") == 1 and len(states) == 2
+
+
+
+def test_the_pruner_short_circuits_losers_but_never_a_learning_trial():
+    optuna = pytest.importorskip("optuna")
+    import json
+    optuna.logging.set_verbosity(optuna.logging.WARNING)
+    sp = sweep32.load_space()
+    assert sp.pruner == {**sp.pruner, "name": "patient_median", "n_startup_trials": 5, "n_warmup_steps": 10, "patience": 3}
+    pr = sweep32.make_pruner(sp)
+    assert isinstance(pr, optuna.pruners.PatientPruner)
+    study = optuna.create_study(direction="maximize", pruner=pr)
+    good = lambda e: -1.0 + 0.01 * e                                      # higher is better
+    curves = {"good": good, "flat_bad": lambda e: -2.0 - 0.001 * e, "slow_learner": lambda e: -2.0 + 0.02 * e}
+
+    def run(kind):
+        def objective(trial):
+            for e in range(60):
+                trial.report(curves[kind](e), e)
+                if trial.should_prune():
+                    raise optuna.TrialPruned()
+            return curves[kind](59)
+        study.optimize(objective, n_trials=1)
+        return study.trials[-1]
+    for _ in range(5):
+        assert run("good").state.name == "COMPLETE"                       # start-up trials set the median
+    bad = run("flat_bad")
+    assert bad.state.name == "PRUNED" and bad.last_step == 10             # behind, no new best in 4 epochs: cut at 10
+    learner = run("slow_learner")
+    assert learner.state.name == "COMPLETE"                               # behind but still improving: runs all 60
+    raw = json.loads(sweep32.DEFAULT_SPACE_PATH.read_text())
+    raw["pruner"] = {"name": "none"}
+    assert isinstance(sweep32.make_pruner(sweep32.load_space(raw)), optuna.pruners.NopPruner)
+    for bad_cfg in ({"name": "hyperband"}, {"name": "median", "n_startup_trials": 5}, None):
+        raw["pruner"] = bad_cfg
+        with pytest.raises(ValueError):
+            sweep32.load_space(raw)

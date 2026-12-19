@@ -1,0 +1,130 @@
+{
+  "about": "Contract v3.2 settings sweep: the searched settings (owner 2026-12-18: the search space is config; add or change a setting here, no code change). Each setting: type (log | float | cat), low/high or choices, base (the base design, trial 0), writes (dotted paths: training.*, model.options.*, objective.weights.*, budget.* always, budget?.* only when the budget carries the key), optional values (a choice name -> the value written) and scaled (another path written as value x factor). search: max_epochs, min_epochs and n_trials of every sweep run. corners: full settings run right after the base, before the TPE trials (none feasible: stop and report). The file's sha256 is in the study guard: a changed space needs a new --study-dir.",
+  "settings": {
+    "learning_rate": {
+      "type": "log",
+      "low": 9e-05,
+      "high": 0.0009,
+      "base": 0.0003,
+      "writes": [
+        "training.learning_rate",
+        "budget.learning_rate"
+      ]
+    },
+    "lr_schedule": {
+      "type": "cat",
+      "choices": [
+        "cosine",
+        "linear",
+        "plateau"
+      ],
+      "base": "cosine",
+      "values": {
+        "cosine": {
+          "kind": "warmup_cosine",
+          "warmup_epochs": 1,
+          "min_fraction": 0.05
+        },
+        "linear": {
+          "kind": "warmup_linear",
+          "warmup_epochs": 1,
+          "min_fraction": 0.05
+        },
+        "plateau": {
+          "kind": "warmup_plateau",
+          "warmup_epochs": 1,
+          "factor": 0.5,
+          "plateau_patience": 3,
+          "min_fraction": 0.05,
+          "min_relative_improvement": 0.002
+        }
+      },
+      "writes": [
+        "training.lr_schedule",
+        "budget?.lr_schedule"
+      ],
+      "note": "each a 1-epoch warmup then down to 0.05 x the rate; plateau halves after 3 epochs without a 0.2% relative improvement per epoch (a fast step decay on a slow creep)"
+    },
+    "weight_decay": {
+      "type": "log",
+      "low": 0.01,
+      "high": 1.0,
+      "base": 0.01,
+      "writes": [
+        "training.weight_decay",
+        "budget.weight_decay"
+      ],
+      "note": "AdamW decoupled, weight matrices only (train.decay_groups)"
+    },
+    "dropout": {
+      "type": "float",
+      "low": 0.0,
+      "high": 0.3,
+      "base": 0.0,
+      "writes": [
+        "model.options.dropout"
+      ]
+    },
+    "lora_rank": {
+      "type": "cat",
+      "choices": [
+        4,
+        8,
+        16
+      ],
+      "base": 8,
+      "writes": [
+        "model.options.lora_rank"
+      ]
+    },
+    "vicreg_var": {
+      "type": "float",
+      "low": 0.1,
+      "high": 1.0,
+      "base": 0.3,
+      "writes": [
+        "objective.weights.vicreg_var"
+      ],
+      "scaled": {
+        "objective.weights.vicreg_cov": 0.1
+      }
+    }
+  },
+  "corners": [
+    {
+      "learning_rate": 0.0003,
+      "lora_rank": 4,
+      "vicreg_var": 0.3,
+      "dropout": 0.3,
+      "weight_decay": 1.0,
+      "lr_schedule": "cosine"
+    },
+    {
+      "learning_rate": 0.0009,
+      "lora_rank": 8,
+      "vicreg_var": 0.3,
+      "dropout": 0.2,
+      "weight_decay": 0.3,
+      "lr_schedule": "cosine"
+    }
+  ],
+  "search": {
+    "max_epochs": 40,
+    "min_epochs": 20,
+    "n_trials": 20,
+    "note": "owner 2026-12-18: the sweep's job is to find the settings that learn, not to prove generalization; each trial may run up to 40 epochs (min 20), the pruner cuts the clearly losing ones, early stopping (contract patience 8) ends one that stops improving; the chosen settings are then trained in full (60 epochs, every row) in the Stage A walk-forward, aimed at generalization"
+  },
+  "sampler": {
+    "name": "tpe",
+    "n_startup_trials": 8,
+    "seed": 20261217,
+    "note": "owner 2026-12-18: TPE (multivariate), which learns from pruned trials' curves; Optuna's benchmarks pair TPE with pruning. 'gp' is also accepted (Optuna: pruning works with GP only inefficiently)"
+  },
+  "pruner": {
+    "name": "patient_median",
+    "n_startup_trials": 5,
+    "n_warmup_steps": 10,
+    "patience": 3,
+    "note": "Optuna's MedianPruner wrapped in PatientPruner (owner 2026-12-18: short-circuit the losers, never stop one that is still learning): in epochs 10-19 (from n_warmup_steps to before search.min_epochs), a trial is pruned when its per-epoch validation score (forward + reverse, over the base trial's epoch 0) is below the median of earlier trials at the same epoch AND it has had no new best for 4 epochs; from epoch 20 early stopping ends a stalled trial instead, so it keeps its verdict (review: late prunes discarded nearly finished, often feasible trials); the first 5 completed trials set the median; the base and the corners are never pruned"
+  }
+}

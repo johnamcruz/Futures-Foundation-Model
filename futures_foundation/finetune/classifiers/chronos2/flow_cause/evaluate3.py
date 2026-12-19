@@ -468,7 +468,7 @@ def tail_improvement(history: list, max_epochs: int, tail_fraction: float) -> fl
     ``tail_fraction`` of ``max_epochs``: (best over the first ``ceil((1 - tail_fraction) x max_epochs)`` epochs - best
     over all) / |the former|. None when the run is shorter than that or a value is not finite."""
     head = int(np.ceil(round((1.0 - tail_fraction) * max_epochs, 9)))
-    vals = [h.get("val_ssl") for h in history]
+    vals = [h.get("val_ssl") for h in history]   # the validation loss (review round 3: the balanced metric loosened it)
     if head < 1 or len(vals) <= head or not all(isinstance(v, (int, float)) and np.isfinite(v) for v in vals):
         return None
     start, end = min(vals[:head]), min(vals)

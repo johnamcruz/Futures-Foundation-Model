@@ -312,7 +312,8 @@ def test_v32_changes_only_the_recorded_keys():
         assert v32["training"][key] == changed.get(key, v31["training"][key]), key
     assert set(v32["training"]) - set(v31["training"]) == {"epoch_rows_fraction", "budget_note", "lr_schedule",
                                                            "ema_tau_epochs", "min_epochs", "truncation_rule",
-                                                           "stability_note"}
+                                                           "stability_note", "checkpoint_selection",
+                                                           "checkpoint_selection_note"}
     assert v32["splits"]["train_stride_minutes"] == 1 and "train_stride_minutes" not in v32["training"]  # all minutes
     changes = v32["v32_changes"]
     assert changes and all({"change", "reason"} <= set(c) for c in changes)

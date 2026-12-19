@@ -847,16 +847,40 @@ One setting in every run: the noise floor, the sweep trials, the re-score, the c
 final run (`flow_cause/stability.py`; all from `training` in the contract, in every frozen budget and run identity):
 
 - **max_epochs 60**; early stopping on the EMA validation loss decides when a run ends.
-- **LR schedule**: a 1-epoch linear warmup, then reduce-on-plateau on the EMA validation loss (x0.5 after 3 epochs
-  without a new best, down to 0.05x the learning rate). A cosine schedule over 60 was rejected: early stopping would
-  end runs around epoch 30 before the rate had come down, adding seed noise.
+- **LR schedule** (searched, 2026-12-18 evening): a 1-epoch linear warmup, then one of cosine or linear decay to
+  0.05x the learning rate at epoch 60, or reduce-on-plateau (x0.5 after 3 epochs without a 0.2% relative improvement,
+  down to 0.05x). The base design uses the cosine. The first 60-epoch floor ran the plateau schedule with a 1e-6
+  improvement bar: the validation loss crept 0.1-0.5% per epoch, so the rate never dropped and both seeds ran at the
+  full rate to the cap (one cut short). The sweep now picks the schedule.
+- **Weight decay** (searched, log 0.01-1.0): AdamW on weight matrices only; none on the flow gate, biases or norms.
 - **EMA weights**: an exponential moving average of the trainable weights with a 2.5-epoch time constant (per-step
   decay 1 - 1/(2.5 x steps per epoch): 0.999 at fold B's ~400 steps, 0.9965 at the sweep block's 114), warmed up.
   Every evaluation (validation loss, readout, learning curves), the best-epoch selection and the saved state use the
   EMA weights; the optimizer steps the raw ones.
 - **Stop**: not before 20 epochs (`min_epochs`, fixed: it protects against plateau kills such as the seed above
-  without forcing long runs); then when the rate is at its floor AND 8 epochs passed without a new best (`patience`),
-  or at 60. Best-checkpoint selection is unchanged.
+  without forcing long runs); then when 8 epochs passed without a new best (`patience`; under the plateau schedule
+  also the rate at its floor), or at 60. Under a decay schedule the cut-short
+  rule below is a weak check (the last 20% of epochs carry ~3% of the rate); the train-vs-LIN underfit test stays.
+- **Sweep order** (2026-12-18 evening, owner): **no seed approach**: one fixed training seed, no config repeated
+  across seeds anywhere. The base, then two regularization corners (strongest decay and dropout; resumable), then
+  TPE: 20 trials over the settings in the space file (learning rate, LR schedule, weight decay, dropout, LoRA rank,
+  VICReg), multivariate TPE whose 8 start-up trials include the base and the corners, cost cap 96 h. If
+  neither corner meets the constraints the search stops and reports. Re-score: the top 5 and the base on the second
+  out-of-time block (2022-04..06); the pick is the best worse-block value, kept only above the base's. **Pruning**
+  (owner): every trial may train up to 40 epochs (the full runs stay at 60); Optuna's MedianPruner wrapped in PatientPruner cuts a trial from
+  epoch 10 when it is below the median of earlier trials at the same epoch and has had no new best for 4 epochs; a
+  trial still improving runs on; the base and the corners are never pruned; multivariate TPE learns from the pruned
+  curves. Sampler, pruner, epochs and trial count are in the space file. The chosen settings are then trained in
+  full (every row) in the Stage A walk-forward, which is the confirmation and the real test.
+- **Checkpoint selection** (`training.checkpoint_selection` balanced, review round 2): the checkpoint, patience and the
+  plateau count use the validation forward pinball plus the reverse loss, each over its epoch-0 value (both
+  directions count equally); the cut-short tail stays on the validation loss. Replayed on the two base runs it is
+  close to a no-op (the forward overfit is train vs out-of-time); the oot_ratio cap rests on the searched
+  regularization.
+- **Search space is config**: `configs/flow_cause/chronos2_flow_cause_sweep_space_v3_2.json` (or `--space <file>`)
+  lists each setting's type, range or choices, base value and the contract fields it writes, plus the corners. Add
+  or change a setting there; no code change. The file's hash is in the study guard (a changed space needs a new
+  `--study-dir`).
 - `budget_hours_per_run` 12.0 (was 8.0 at 40 epochs): the fold refusal bound follows the 60-epoch upper bound.
 
 "Cut short" (`best_at_cap`, `training.truncation_rule`): a run is cut short only if it reached max_epochs AND its
@@ -865,12 +889,8 @@ end; flagged and reported, expected to be rare). Contracts without the schedule 
 other underfit test is unchanged (FLOWD must beat LIN on its own training rows). Overfit guard: early stopping on
 the EMA validation loss, plus the unchanged train vs out-of-time gap constraint.
 
-The noise floor is re-run under a new study name (`flow_cause_v32_settings_s_*`) and reports, per seed, the value,
-its terms, the full-block skill in both directions, the best epoch, the stop reason and the tail improvement, and the
-seed SD of each direction (worst-2-month minus regime penalty) beside the objective's. Targets before any TPE trial
-(`sweep32.stability_targets`, `sweep32.floor_gate`): the objective's seed SD <= 0.05 and each direction's <= 0.05
-(a reverse SD above it with the forward within it means the reverse head is fixed first: loss weight or target
-scaling), no seed cut short, no seed stopped before its min epochs. A floor that misses a target stops the search.
+The first 60-epoch study's noise floor (the base design at several seeds) and its stability targets are removed
+(owner 2026-12-18: no seed approach); its two finished seeds are recorded in the contract's change log.
 
 ### Attempts (foldA_inner, seed 0 unless stated; stride 2; v3.1 budget 91 steps x 12 epochs)
 
