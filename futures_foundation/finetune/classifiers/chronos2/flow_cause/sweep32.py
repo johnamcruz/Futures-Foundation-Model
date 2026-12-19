@@ -125,7 +125,7 @@ def _check_setting(name: str, e) -> dict:
 
 def make_sampler(space: Space, n_existing: int):
     """The space's Optuna sampler (Optuna's design: GPSampler for small budgets; constraints come from
-    none: owner 2026-12-19, the objective alone ranks). A fresh seed per invocation (``sampler_seed``)."""
+    no constraints: owner 2026-12-19, the objective alone ranks). A fresh seed per invocation (``sampler_seed``)."""
     import optuna
     cfg = space.sampler
     seed = sampler_seed(cfg["seed"], n_existing)
@@ -304,19 +304,27 @@ def evaluate(*, forward: dict, reverse: dict, swap_forward: float, swap_reverse:
         cards = [forward[k] for k in keys] + [reverse[k] for k in keys]
     except (KeyError, TypeError):
         cards = [None]
-    nums = tuple(cards) + (swap_forward, swap_reverse, rank, oot_ratio_over_lin) + tuple(
-        g.get(k) for k in GATE_KEYS if k != "underfit")
+    diags = {"swap_forward": swap_forward, "swap_reverse": swap_reverse, "rank": rank,
+             "oot_ratio_over_lin": oot_ratio_over_lin} | {k: g.get(k) for k in GATE_KEYS if k != "underfit"}
     if set(GATE_KEYS) - set(g):
         reasons.append("gate items missing")
-    if not all(_finite(v) for v in nums):
-        reasons.append("a metric is missing or non-finite")
-    if not reasons and g["swap_floor"] <= 0:
-        reasons.append("swap floor must be positive (contract constant malformed)")
-    if not reasons and oot_ratio_over_lin <= 0:
-        reasons.append("non-positive out-of-time/train ratio (corrupted input)")
+    if not all(_finite(v) for v in cards):          # only the objective's own inputs can FAIL a trial
+        reasons.append("an objective metric is missing or non-finite")
     if reasons:
         return {"value": None, "feasible": False, "infeasible_reasons": reasons,
                 "constraints": [1.0] * len(CONSTRAINT_NAMES), "hit_cap": best_at_cap is not False}
+    bad = sorted(k for k, v in diags.items() if not _finite(v))
+    if not bad and g["swap_floor"] <= 0:
+        bad = ["swap_floor (must be positive)"]
+    if not bad and oot_ratio_over_lin <= 0:
+        bad = ["oot_ratio_over_lin (must be positive)"]
+    if bad:     # review 2026-12-19: a non-finite DIAGNOSTIC is recorded; the trial keeps its objective (no gate)
+        return {**objective_value(forward, reverse), "feasible": False,
+                "infeasible_reasons": [f"diagnostic not finite or malformed: {', '.join(bad)}"],
+                "constraints": [None] * len(CONSTRAINT_NAMES), "constraint_names": list(CONSTRAINT_NAMES),
+                "swap_forward": swap_forward, "swap_reverse": swap_reverse, "rank": rank, "best_at_cap": best_at_cap,
+                "hit_cap": best_at_cap is not False, "cap_enforced": bool(enforce_cap),
+                "oot_ratio_over_lin": oot_ratio_over_lin}
     strict = lambda x: float(-x) if x != 0 else 1e-9        # "> 0" items: a margin of exactly 0 is a failure
     margins = {
         "rank": float((rank_min - rank) / rank_min),          # relative, so it does not dominate the violation sum

@@ -64,6 +64,7 @@ def study_name(args) -> str:
     return f"{STUDY_BASE}_{args.design}"
 
 
+MAX_REPLACED_FAILS = 5                         # failed search trials replaced per run
 HEARTBEAT_SECONDS, GRACE_SECONDS = 60, 300     # Optuna's stale-trial detection (RDBStorage heartbeat)
 
 
@@ -200,6 +201,7 @@ class Sweep:
         return res
 
     def objective(self, trial):
+        import optuna
         params = sweep32.suggest(trial, self.space)
         out = self.dir / f"trial_{trial.number:03d}" / "search_seed0"
         first = dict(self.reference() or {})        # a common reference: the base trial's epoch 0 (review)
@@ -214,15 +216,16 @@ class Sweep:
             # review 2026-12-18: the pruner acts only before min_epochs (epochs 10-19), where it saves real time; after
             # that, early stopping ends a stalled trial and the trial keeps its objective and feasibility verdict
             if not protected and epoch + 1 < self.space.min_epochs and trial.should_prune():
-                import optuna
                 raise optuna.TrialPruned(f"pruned at epoch {epoch}")
         try:
             # 2026-12-18 23:30: "cut short" (best_at_cap) is recorded, not a constraint, in the sweep: its rule is written for
             # 60-epoch runs, and a 40-epoch search trial still learning at its cap is expected (the base: -2.6% over its
             # last 8 epochs); the 60-epoch training of the pick judges it (owner: the sweep only finds the settings)
             res = self.run_trial(params, 0, out, self.args.stride, "A", report, enforce_cap=False)
-        except RuntimeError as error:     # a real failure (decided); Ctrl-C leaves no "error" (interrupted, re-queued)
-            trial.set_user_attr("error", str(error)[:500])
+        except optuna.TrialPruned:
+            raise
+        except Exception as error:        # a real failure (decided); Ctrl-C leaves no "error" (interrupted, re-queued)
+            trial.set_user_attr("error", f"{type(error).__name__}: {error}"[:500])
             raise
         for k, v in json.loads(json.dumps(res, default=float)).items():       # plain JSON types (numpy -> float)
             trial.set_user_attr(k, v if not isinstance(v, float) or math.isfinite(v) else str(v))
@@ -267,14 +270,14 @@ def search(s: Sweep, args) -> None:
     finished = lambda: sum(t.state.name in ("COMPLETE", "PRUNED") for t in s.study.trials)
     waiting = lambda: sum(t.state.name == "WAITING" for t in s.study.trials)
     if not any(t["state"] == "COMPLETE" and t["params"] == s.space.base for t in s.trials()):
-        s.study.optimize(s.objective, n_trials=max(waiting(), 1), catch=(RuntimeError,))   # trial 0: the base design
+        s.study.optimize(s.objective, n_trials=max(waiting(), 1), catch=(Exception,))   # trial 0: the base design
     if not any(t["state"] == "COMPLETE" and t["params"] == s.space.base for t in s.trials()):
         raise SystemExit("the base design's trial did not complete: if it was killed, resume after the 5-minute "
                          "heartbeat grace; if it failed (an 'error' attribute), fix it, then use a new --study-dir")
     for c in s.space.corners:                            # the regularization corners, before the search trials
         enqueue(c)
     if waiting():
-        s.study.optimize(s.objective, n_trials=waiting(), catch=(RuntimeError,))
+        s.study.optimize(s.objective, n_trials=waiting(), catch=(Exception,))
     # owner 2026-12-19: no gates: the corners are recorded (report), never a stop; the objective ranks every trial
     (s.dir / "corners.json").write_text(json.dumps(sweep32.corner_results(s.trials(), s.space.corners), indent=1,
                                                    default=float))
@@ -286,7 +289,13 @@ def search(s: Sweep, args) -> None:
     if not cost["ok"] and not args.tiny:
         raise SystemExit(f"expected sweep time over the limit: {cost}; report back before starting the trials")
 
-    s.study.optimize(s.objective, n_trials=max(n_trials - finished(), 0), catch=(RuntimeError,))
+    # review 2026-12-19: run until n_trials have FINISHED (completed or pruned): a failed trial (any error) is recorded
+    # and replaced by a new TPE draw, at most MAX_REPLACED_FAILS times (a systematic bug cannot loop forever)
+    failed = lambda: sum(t.state.name == "FAIL" for t in s.study.trials)
+    fails_at_start = failed()
+    while finished() < n_trials and failed() - fails_at_start < MAX_REPLACED_FAILS:
+        s.study.optimize(s.objective, n_trials=n_trials - finished(), catch=(Exception,))
+    s.runner.log(f"sweep search done: {finished()} finished, {failed() - fails_at_start} failed in this run")
 
 
 def main() -> int:
@@ -305,8 +314,12 @@ def main() -> int:
         scores = json.loads(path.read_text()) if path.is_file() else {}
 
         def run(t):                                       # the second out-of-time block P (no seed approach)
-            return s.run_trial(t["params"], 0, s.dir / f"trial_{t['number']:03d}" / "rescore_P", args.stride, "P",
-                               enforce_cap=False)       # as the search: recorded, judged by the 60-epoch training
+            try:
+                return s.run_trial(t["params"], 0, s.dir / f"trial_{t['number']:03d}" / "rescore_P", args.stride,
+                                   "P", enforce_cap=False)   # as the search: recorded, judged by the 60-epoch training
+            except Exception as error:                    # review 2026-12-19: a failed block-P run scores -inf
+                s.runner.log(f"rescore: trial {t['number']} failed on block P: {type(error).__name__}: {error}")
+                return {"value": None, "error": f"{type(error).__name__}: {error}"[:500]}
         top = sweep32.top_trials(s.trials(), args.top)   # owner 2026-12-19: the objective alone ranks (no gate)
         if not top:                                       # review: report before training anything on block P
             (s.dir / "chosen.json").write_text(json.dumps({"beats_base": False, "eligible": [],

@@ -139,7 +139,7 @@ def test_the_cap_is_recorded_not_enforced_in_the_40_epoch_search_and_rescore():
     text = (Path(__file__).resolve().parents[1] / "scripts/chronos/chronos2_flow_cause_sweep.py").read_text()
     assert text.count("enforce_cap=False") == 2 and '"search_epochs": self.space.max_epochs' in text
     assert 'res = self.run_trial(params, 0, out, self.args.stride, "A", report, enforce_cap=False)' in text
-    assert '"rescore_P", args.stride, "P",\n                               enforce_cap=False)' in text
+    assert '"rescore_P", args.stride,\n                                   "P", enforce_cap=False)' in text
     assert "pruner=sweep32.make_pruner(space)" in text and "Hyperband" not in text
     assert "protected = params == self.space.base or params in self.space.corners" in text
     assert "sweep32.cost_gate(" in text and "if not cost[\"ok\"] and not args.tiny:" in text
@@ -184,12 +184,18 @@ def test_the_cost_gate_bounds_the_sweep_by_the_floor_hours():
         assert sweep32.cost_gate(bad, 15)["ok"] is False
 
 
-@pytest.mark.parametrize("kw", [{"rank": float("nan")}, {"swap_forward": None}, {"gate": {"skill_vs_lin": True}},
-                                {"oot_ratio_over_lin": 0.0}, {"max_ratio": float("inf")}, {"rank_min": None},
-                                {"gate": {"swap_floor": 0.0}}, {"forward": {"worst2_window": 0.1}}])
-def test_a_missing_metric_or_malformed_input_has_no_value(kw):
+@pytest.mark.parametrize("kw", [{"max_ratio": float("inf")}, {"rank_min": None}, {"forward": {"worst2_window": 0.1}}])
+def test_a_missing_objective_metric_or_malformed_constant_has_no_value(kw):
     r = _ev(**kw)
     assert r["value"] is None and not r["feasible"] and all(c > 0 for c in r["constraints"])
+
+
+@pytest.mark.parametrize("kw", [{"rank": float("nan")}, {"swap_forward": None}, {"gate": {"skill_vs_lin": True}},
+                                {"oot_ratio_over_lin": 0.0}, {"gate": {"swap_floor": 0.0}}])
+def test_a_bad_diagnostic_keeps_the_objective(kw):
+    r = _ev(**kw)                                     # review 2026-12-19: recorded only, never a FAIL
+    assert r["value"] is not None and math.isfinite(r["value"]) and not r["feasible"]
+    assert r["infeasible_reasons"][0].startswith("diagnostic not finite or malformed")
 
 
 def test_run_value_and_the_pick_use_the_objective_alone_and_the_worst_block():
@@ -340,7 +346,8 @@ def test_the_driver_runs_the_corners_first_and_has_no_stop_rules():
     text = (Path(__file__).resolve().parents[1] / "scripts/chronos/chronos2_flow_cause_sweep.py").read_text()
     search = text[text.index("def search("):text.index("def main(")]
     assert "noise_floor(" not in search and "floor_gate" not in search        # owner: no upfront repeat seeds
-    assert search.index("for c in s.space.corners:") < search.index("s.study.optimize(s.objective, n_trials=max(n_trials")
+    assert search.index("for c in s.space.corners:") < search.index("s.study.optimize(s.objective, n_trials=n_trials - finished()")
+    assert "catch=(RuntimeError,)" not in search                       # any failure is recorded, never an abort
     assert "skip_if_exists=not sweep32.interrupted_only(s.trials(), params)" in search
     assert "corners_verdict" not in search and "fallback_trigger" not in search and "callbacks=" not in search
     assert "sweep32.corner_results(s.trials(), s.space.corners)" in search              # recorded for the report
@@ -469,7 +476,7 @@ def test_the_pick_is_the_best_worse_block_and_must_be_above_the_base():
 def test_the_driver_rescores_on_block_p_and_has_no_confirm():
     text = (Path(__file__).resolve().parents[1] / "scripts/chronos/chronos2_flow_cause_sweep.py").read_text()
     rescore_branch = text[text.index('elif args.mode == "rescore":'):text.index("def summary(")]
-    assert 's.run_trial(t["params"], 0, s.dir / f"trial_{t[\'number\']:03d}" / "rescore_P", args.stride, "P",' in rescore_branch
+    assert 's.run_trial(t["params"], 0, s.dir / f"trial_{t[\'number\']:03d}" / "rescore_P", args.stride,' in rescore_branch
     assert "sweep32.over_base(chosen, base_min" in rescore_branch and "s.refuse_if_triggered()" in rescore_branch
     assert '"confirm"' not in text and "confirm_with_fallback" not in text and not hasattr(sweep32, "confirm_with_fallback")
     assert 'tr["max_epochs"] = int(self.space.max_epochs)' in text and 'out["min_epochs"] = int(self.space.min_epochs)' in text
@@ -582,3 +589,79 @@ def test_the_sweep_overfit_ceiling_is_config_and_the_driver_uses_it():
     assert "max_ratio=self.space.max_oot_ratio" in text and 'smoke_gate"]["max_oot_ratio_over_lin"]' not in text
     assert _ev(oot_ratio_over_lin=1.09, max_ratio=sp.max_oot_ratio)["feasible"]
     assert not _ev(oot_ratio_over_lin=1.16, max_ratio=sp.max_oot_ratio)["feasible"]
+
+
+# ------------------------------------------------------------------ review 2026-12-19: the sweep runs to completion
+def _script():
+    import importlib.util
+    path = Path(__file__).resolve().parents[1] / "scripts/chronos/chronos2_flow_cause_sweep.py"
+    spec = importlib.util.spec_from_file_location("flow_cause_sweep_script_run", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _fake_sweep(tmp_path, objective):
+    import types
+    optuna = pytest.importorskip("optuna")
+    optuna.logging.set_verbosity(optuna.logging.WARNING)
+    sp = sweep32.load_space()
+    s = types.SimpleNamespace(space=sp, dir=tmp_path, runner=types.SimpleNamespace(log=lambda *_: None),
+                              study=optuna.create_study(direction="maximize", sampler=sweep32.make_sampler(sp, 0)),
+                              refuse_if_triggered=lambda: None)
+    s.trials = lambda: _script().trial_rows(s.study)
+    s.objective = lambda trial: objective(trial, sweep32.suggest(trial, sp))
+    return s
+
+
+def test_search_replaces_failed_trials_until_n_trials_finish(tmp_path):
+    import types
+    mod = _script()
+    calls = {"n": 0}
+
+    def objective(trial, p):
+        calls["n"] += 1
+        if calls["n"] in (5, 7):                       # any exception type: recorded FAIL, replaced
+            raise ValueError("boom") if calls["n"] == 5 else RuntimeError("diverged")
+        trial.set_user_attr("hours", 0.01)
+        return p["dropout"]
+    s = _fake_sweep(tmp_path, objective)
+    mod.search(s, types.SimpleNamespace(design="primary", n_trials=10, tiny=False))
+    states = [t.state.name for t in s.study.trials]
+    assert states.count("COMPLETE") == 10 and states.count("FAIL") == 2       # all 10 finished despite 2 failures
+    assert (tmp_path / "corners.json").is_file() and not (tmp_path / "fallback.json").exists()
+
+
+def test_search_stops_replacing_after_max_failures(tmp_path):
+    import types
+    mod = _script()
+
+    def objective(trial, p):
+        if p == sweep32.load_space().base:
+            trial.set_user_attr("hours", 0.01)
+            return 0.1
+        raise KeyError("systematic bug")
+    s = _fake_sweep(tmp_path, objective)
+    mod.search(s, types.SimpleNamespace(design="primary", n_trials=10, tiny=False))
+    states = [t.state.name for t in s.study.trials]
+    assert states.count("COMPLETE") == 1 and 1 <= states.count("FAIL") <= 2 + mod.MAX_REPLACED_FAILS + 9
+
+
+def test_a_non_finite_diagnostic_is_recorded_not_a_failure():
+    r = _ev(swap_reverse=float("nan"))
+    assert r["value"] is not None and math.isfinite(r["value"]) and "swap_reverse" in r["infeasible_reasons"][0]
+    assert _ev(rank=float("inf"))["value"] is not None
+    assert _ev(gate={"swap_floor": float("nan")})["value"] is not None
+    bad = _ev(forward=dict(_card(), worst2_window=float("nan")))
+    assert bad["value"] is None                                       # the objective's own inputs still FAIL a trial
+
+
+def test_a_failed_block_p_run_scores_minus_inf_and_the_pick_proceeds():
+    t4 = {"number": 4, "params": {}, "attrs": {"value": 0.12}}
+    t5 = {"number": 5, "params": {}, "attrs": {"value": 0.20}}
+    scores = sweep32.rescore([t4, t5], lambda t: {"value": None, "error": "x"} if t["number"] == 5 else {"value": 0.1}, {})
+    assert scores == {"4": [0.12, 0.1], "5": [0.20, float("-inf")]}
+    assert sweep32.pick({int(k): v for k, v in scores.items()})["number"] == 4
+    text = (Path(__file__).resolve().parents[1] / "scripts/chronos/chronos2_flow_cause_sweep.py").read_text()
+    branch = text[text.index('elif args.mode == "rescore":'):text.index("def summary(")]
+    assert "except Exception as error:" in branch and 'return {"value": None, "error"' in branch
