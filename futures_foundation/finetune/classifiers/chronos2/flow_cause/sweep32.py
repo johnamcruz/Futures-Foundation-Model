@@ -89,6 +89,15 @@ class Space:
                 raise ValueError(f"sweep space: corner {c} must set exactly {sorted(sets)}")
             for name, v in c.items():
                 _in_range(name, self.settings[name], v)
+        self.chosen, self.chosen_source = None, None      # owner 2026-12-21: the trial the contract carries
+        if "chosen" in raw:
+            ch = raw["chosen"]
+            if not (isinstance(ch, dict) and isinstance(ch.get("params"), dict) and set(ch["params"]) == set(sets)
+                    and isinstance(ch.get("source"), dict) and ch["source"]):
+                raise ValueError(f"sweep space: chosen {ch!r} needs params setting exactly {sorted(sets)} and a source")
+            for name, v in ch["params"].items():
+                _in_range(name, self.settings[name], v)
+            self.chosen, self.chosen_source = dict(ch["params"]), dict(ch["source"])
         self.sha256 = hashlib.sha256(json.dumps(raw, sort_keys=True).encode()).hexdigest()
 
 

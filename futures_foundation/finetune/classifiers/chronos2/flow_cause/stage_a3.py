@@ -345,7 +345,8 @@ def smoke_gate_reasons_v32(contract: dict, power: dict) -> list[str]:
       point, the selection metric, is logged);
     - FLOWD s0 is underfit: its forward pinball on its training rows is above LIN's on the same rows, or its best
       epoch is the cap (stopped by the clock, not by patience);
-    - FLOWD s0 is overfit: its out-of-time / train pinball ratio over LIN's exceeds ``max_oot_ratio_over_lin``.
+    - FLOWD s0 is overfit: its out-of-time / train pinball ratio over LIN's exceeds ``max_oot_ratio_over_lin``,
+      unless ``oot_ratio_gating`` is exactly false (owner 2026-12-21: then the ratio is recorded, never a STOP).
     Fails closed: a missing, malformed (bool, string, None) or non-finite value, or a gate key not exactly set, is
     a STOP."""
     reasons = smoke_gate_reasons(contract, power)
@@ -354,6 +355,9 @@ def smoke_gate_reasons_v32(contract: dict, power: dict) -> list[str]:
         if rule.get("depth_shuf") is not True:
             return reasons + ["smoke gate: decision.smoke_gate.depth_shuf must be exactly true under contract v3.2 "
                               "(fail closed)"]
+        gating = rule.get("oot_ratio_gating", True)     # owner 2026-12-21: false = the ratio is recorded, not a STOP
+        if not isinstance(gating, bool):
+            raise TypeError(f"oot_ratio_gating {gating!r} must be exactly true or false")
         max_ratio = _number(rule["max_oot_ratio_over_lin"])
         if max_ratio < 1.0:
             raise ValueError(f"max_oot_ratio_over_lin {max_ratio!r} must be >= 1")
@@ -384,7 +388,7 @@ def smoke_gate_reasons_v32(contract: dict, power: dict) -> list[str]:
     if at_cap is not False:
         reasons.append(f"smoke gate: FLOWD seed 0 was cut short at the cap (still improving at the end, training.truncation_rule; "
                        f"underfit by the clock; flag {at_cap!r})")
-    if ratio > max_ratio:
+    if gating and ratio > max_ratio:
         reasons.append(f"smoke gate: FLOWD seed 0 out-of-time / train pinball over LIN's is {ratio:.4f} > "
                        f"{max_ratio:g} (overfit)")
     return reasons

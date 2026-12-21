@@ -42,7 +42,8 @@ def test_v32_gate_stops_when_the_depth_swap_fails_and_only_reports_depth_shuf():
 
 
 def test_v32_gate_stops_on_a_losing_window_underfit_or_overfit():
-    c = load_contract(V32)
+    c = copy.deepcopy(load_contract(V32))
+    c["decision"]["smoke_gate"]["oot_ratio_gating"] = True                           # the ratio as a STOP (pre-2026-12-21)
     cap = c["decision"]["smoke_gate"]["max_oot_ratio_over_lin"]
     assert smoke_gate_reasons_v32(c, _power(worst_lin=0.0, worst_ds=0.0, ratio=cap)) == []
     assert any("loses to LIN in an out-of-time window" in r for r in smoke_gate_reasons_v32(c, _power(worst_lin=-1e-6)))
@@ -52,6 +53,25 @@ def test_v32_gate_stops_on_a_losing_window_underfit_or_overfit():
     assert any("cut short at the cap" in r for r in smoke_gate_reasons_v32(c, _power(at_cap=True)))
     assert any("cut short at the cap" in r for r in smoke_gate_reasons_v32(c, _power(at_cap=None)))
     assert len(smoke_gate_reasons_v32(c, _power(worst_lin=-1, worst_ds=-1, underfit=True, ratio=9.0, at_cap=True))) == 4
+
+
+def test_v32_overfit_ratio_is_recorded_not_a_stop_when_not_gating():
+    """Owner 2026-12-21: the out-of-time / train ratio over LIN is recorded, never a STOP (as in the sweep, owner
+    2026-12-19): the 1.06 ceiling passed only a trial that learned nothing; early stopping, the losing-window and the
+    underfit items and the gating folds guard overfitting. A malformed ratio still fails closed."""
+    c = load_contract(V32)
+    assert c["decision"]["smoke_gate"]["oot_ratio_gating"] is False
+    assert smoke_gate_reasons_v32(c, _power(ratio=1.066)) == []
+    assert smoke_gate_reasons_v32(c, _power(ratio=9.0)) == []
+    for bad in (float("nan"), None, True, "1.0", 0, -5.0):
+        assert smoke_gate_reasons_v32(c, _power(ratio=bad))
+    for flag in (None, "false", 0, 1):
+        m = copy.deepcopy(c)
+        m["decision"]["smoke_gate"]["oot_ratio_gating"] = flag
+        assert smoke_gate_reasons_v32(m, _power()), flag                               # not exactly a bool: fail closed
+    m = copy.deepcopy(c)
+    m["decision"]["smoke_gate"].pop("oot_ratio_gating")
+    assert any("overfit" in r for r in smoke_gate_reasons_v32(m, _power(ratio=9.0)))  # absent: the ratio gates
 
 
 @pytest.mark.parametrize("power", [
@@ -269,8 +289,13 @@ def test_v32_changes_only_the_recorded_keys():
     depth_shuf item; observation, data, splits, arms, features and objective are v3.1's."""
     v31, v32 = load_contract(V31), load_contract(V32)
     assert v32["name"] == "chronos2_flow_cause_stage_a_v3_2" and v32["status"] == "frozen"
-    for key in ("observation", "arms", "parent", "features", "evaluation", "objective"):
+    for key in ("observation", "arms", "parent", "features", "evaluation"):
         assert v32[key] == v31[key], key
+    o31, o32 = copy.deepcopy(v31["objective"]), copy.deepcopy(v32["objective"])     # owner 2026-12-21: the sweep's
+    vv = o32["weights"].pop("vicreg_var")                                            # trial 16 moves only the VICReg
+    assert o32["weights"].pop("vicreg_cov") == pytest.approx(0.1 * vv) and 0.1 <= vv <= 1.0   # weights (cov = 0.1 x var)
+    o31["weights"].pop("vicreg_var"), o31["weights"].pop("vicreg_cov")
+    assert o32 == o31
     d31, d32 = dict(v31["data"]), dict(v32["data"])
     assert "1,240" in d32.pop("ofi_cache") and d31.pop("ofi_cache") and d32 == d31      # restated for the new universe
     assert v32["universe"] == v31["universe"] | {"data_start": "2020-12-01"}
@@ -285,6 +310,7 @@ def test_v32_changes_only_the_recorded_keys():
     gate = dec.pop("smoke_gate")
     assert gate.pop("depth_shuf") is True and gate.pop("depth_shuf_rule") and gate.pop("generalization_rule")
     assert gate.pop("max_oot_ratio_over_lin") >= 1.0 and gate.pop("max_oot_ratio_reason")
+    assert gate.pop("oot_ratio_gating") is False and "owner 2026-12-21" in gate.pop("oot_ratio_gating_reason")
     assert gate.pop("inner_fold") == "A" and gate.pop("inner_test_trading_days") == 63 and gate.pop("inner_rule")
     assert set(gate) == set(gate31) and gate["enabled"] is True     # same items; texts restated for foldA_inner
     assert all("foldA_inner" in gate[k] for k in ("rule", "disclosure"))
@@ -303,7 +329,10 @@ def test_v32_changes_only_the_recorded_keys():
     assert stops[:-1] == [s for s in ff31.pop("stops") if not s.startswith("after DEPTH_SHUF")] and ff == ff31
     v31dec.pop("fold_pass")
     assert dec == v31dec
-    changed = {"max_epochs": 60, "patience": 8, "budget_hours_per_run": 12.0}
+    from futures_foundation.finetune.classifiers.chronos2.flow_cause import sweep32
+    chosen = sweep32.load_space().chosen                     # owner 2026-12-21: the sweep's trial 16, an 80-epoch cap
+    changed = {"max_epochs": 80, "patience": 8, "budget_hours_per_run": 16.0,
+               "learning_rate": chosen["learning_rate"], "weight_decay": chosen["weight_decay"]}
     for key in v31["training"]:
         if key == "fail_fast":
             a, b = dict(v32["training"][key]), dict(v31["training"][key])
@@ -313,7 +342,7 @@ def test_v32_changes_only_the_recorded_keys():
     assert set(v32["training"]) - set(v31["training"]) == {"epoch_rows_fraction", "budget_note", "lr_schedule",
                                                            "ema_tau_epochs", "min_epochs", "truncation_rule",
                                                            "stability_note", "checkpoint_selection",
-                                                           "checkpoint_selection_note"}
+                                                           "checkpoint_selection_note", "settings_note"}
     assert v32["splits"]["train_stride_minutes"] == 1 and "train_stride_minutes" not in v32["training"]  # all minutes
     changes = v32["v32_changes"]
     assert changes and all({"change", "reason"} <= set(c) for c in changes)

@@ -24,9 +24,10 @@ torch_only = pytest.mark.skipif(os.environ.get("CHRONOS_TORCH_TESTS") != "1", re
 # ------------------------------------------------------------------ contract
 def test_the_v32_contract_carries_the_stability_settings():
     tr = load_contract(V32)["training"]
-    assert tr["patience"] == 8 and tr["max_epochs"] == 60 and tr["budget_hours_per_run"] == 12.0
-    assert stability.check_stability(tr) == {
-        "lr_schedule": {"kind": "warmup_cosine", "warmup_epochs": 1.0, "min_fraction": 0.05},   # 2026-12-18 evening
+    assert tr["patience"] == 8 and tr["max_epochs"] == 80 and tr["budget_hours_per_run"] == 16.0  # owner 2026-12-21
+    assert stability.check_stability(tr) == {                       # the sweep's trial 16 (owner 2026-12-21)
+        "lr_schedule": {"kind": "warmup_plateau", "warmup_epochs": 1.0, "factor": 0.5, "plateau_patience": 3,
+                        "min_fraction": 0.05, "min_relative_improvement": 0.002},
         "ema_tau_epochs": 2.5, "min_epochs": 20}
     assert evaluate3.truncation_rule(tr) == {"tail_fraction": 0.2, "min_relative_improvement": 0.01}
     reason = tr["truncation_rule"]["reason"]
@@ -43,7 +44,7 @@ def test_the_v32_contract_carries_the_stability_settings():
     lambda t: t.update(min_epochs=20.0), lambda t: t.update(min_epochs=-1), lambda t: t.update(min_epochs=True),
     lambda t: t["lr_schedule"].update(kind="cosine"), lambda t: t["lr_schedule"].update(min_fraction=0),
     lambda t: t["lr_schedule"].update(min_fraction=1.5), lambda t: t["lr_schedule"].update(warmup_epochs=-1),
-    lambda t: t["lr_schedule"].update(factor=0.5), lambda t: t["lr_schedule"].pop("warmup_epochs"),
+    lambda t: t["lr_schedule"].update(kind="warmup_cosine"), lambda t: t["lr_schedule"].pop("warmup_epochs"),
     lambda t: t.update(lr_schedule="cosine")])
 def test_malformed_stability_settings_fail_closed(mutate):
     tr = copy.deepcopy(load_contract(V32)["training"])

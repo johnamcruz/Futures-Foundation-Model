@@ -128,5 +128,23 @@
     "n_warmup_steps": 10,
     "patience": 3,
     "note": "Optuna's MedianPruner wrapped in PatientPruner (owner 2026-12-18: short-circuit the losers, never stop one that is still learning): in epochs 10-19 (from n_warmup_steps to before search.min_epochs), a trial is pruned when its per-epoch validation score (forward + reverse, over the base trial's epoch 0) is below the median of earlier trials at the same epoch AND it has had no new best for 4 epochs; from epoch 20 early stopping ends a stalled trial instead, so it keeps its verdict (review: late prunes discarded nearly finished, often feasible trials); the first 5 completed trials set the median; the base and the corners are never pruned"
+  },
+  "chosen": {
+    "params": {
+      "learning_rate": 0.0008070662809277734,
+      "lr_schedule": "plateau",
+      "weight_decay": 0.5255046445737874,
+      "dropout": 0.02936844235229723,
+      "lora_rank": 4,
+      "vicreg_var": 0.11742740953240528
+    },
+    "source": {
+      "study": "flow_cause_v32_settings_s_primary",
+      "trial": 16,
+      "value": 0.4439,
+      "forward_worst2_month": 0.095,
+      "reverse_worst2_month": 0.349,
+      "note": "owner 2026-12-21: stopped at convergence (21 trials; no gain above 0.01 over the last 11 finished); the contract carries these settings (sweep32.apply) with max_epochs 80; no block-P rescore"
+    }
   }
 }

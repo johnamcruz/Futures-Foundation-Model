@@ -3,6 +3,7 @@ hard constraints, the pick, and the iteration stride."""
 from __future__ import annotations
 
 import copy
+import json
 import math
 from pathlib import Path
 
@@ -38,16 +39,18 @@ def test_the_space_is_the_lead_spec_around_the_frozen_design():
     assert set(t.seen) == set(sweep32.SPACE) == {"learning_rate", "lora_rank", "vicreg_var", "dropout", "weight_decay",
                                                  "lr_schedule"}                   # patience not searched (20 epochs)
     assert t.seen["lr_schedule"] == ("cat", ("cosine", "linear", "plateau")) and sweep32.CURRENT["lr_schedule"] == "cosine"
-    assert sweep32.SCHEDULES[sweep32.CURRENT["lr_schedule"]] == load_contract(V32)["training"]["lr_schedule"]
+    chosen = sweep32.load_space().chosen                     # owner 2026-12-21: the contract carries the sweep's pick
+    assert sweep32.SCHEDULES[chosen["lr_schedule"]] == load_contract(V32)["training"]["lr_schedule"]
     from futures_foundation.finetune.classifiers.chronos2.flow_cause import stability
     for name, sched in sweep32.SCHEDULES.items():             # every choice is a valid contract schedule
         tr = {"lr_schedule": sched, "ema_tau_epochs": 2.5, "min_epochs": 20}
         assert stability.check_stability(tr)["lr_schedule"]["kind"] == sched["kind"], name
     assert sweep32.SCHEDULES["plateau"]["min_relative_improvement"] == 0.002
-    assert sweep32.CURRENT["weight_decay"] == load_contract(V32)["training"]["weight_decay"] == 0.01
+    assert sweep32.CURRENT["weight_decay"] == 0.01                            # the base design (trial 0)
+    assert load_contract(V32)["training"]["weight_decay"] == sweep32.load_space().chosen["weight_decay"]
     assert sweep32.N_TRIALS == 20 and sweep32.MAX_SWEEP_HOURS == 96.0
     c = load_contract(V32)
-    cur = sweep32.expand(sweep32.CURRENT)                 # the base design, expanded, is the contract's
+    cur = sweep32.expand(sweep32.load_space().chosen)     # the chosen trial, expanded, is the contract's (2026-12-21)
     assert cur["learning_rate"] == c["training"]["learning_rate"] and cur["lora_rank"] == c["model"]["options"]["lora_rank"]
     assert (cur["vicreg_var"], cur["vicreg_cov"]) == pytest.approx(
         (c["objective"]["weights"]["vicreg_var"], c["objective"]["weights"]["vicreg_cov"]))
@@ -68,12 +71,15 @@ def test_apply_moves_only_the_settings():
     params = {"learning_rate": 1e-4, "lora_rank": 16, "vicreg_var": 0.5, "dropout": 0.1, "weight_decay": 0.1,
               "lr_schedule": "plateau"}
     from futures_foundation.finetune.classifiers.chronos2.flow_cause.model3 import check_model_options
+    before = copy.deepcopy(c)
     c2, b2 = sweep32.apply(params, c, budget)
-    assert c["model"]["options"]["lora_rank"] == 8 and budget["learning_rate"] == 3e-4          # inputs not mutated
+    assert c == before and budget["learning_rate"] == 3e-4                                      # inputs not mutated
     check_model_options(c2["model"]["options"])
     assert (c2["model"]["options"]["lora_rank"], c2["model"]["options"]["dropout"], c2["model"]["options"]["depth_width"]) == (16, 0.1, 1.0)
-    assert b2["weight_decay"] == c2["training"]["weight_decay"] == 0.1 and c["training"]["weight_decay"] == 0.01
-    assert c2["training"]["lr_schedule"] == sweep32.SCHEDULES["plateau"] and c["training"]["lr_schedule"]["kind"] == "warmup_cosine"
+    assert b2["weight_decay"] == c2["training"]["weight_decay"] == 0.1 != c["training"]["weight_decay"]
+    assert c2["training"]["lr_schedule"] == sweep32.SCHEDULES["plateau"]
+    c4 = sweep32.apply(dict(params, lr_schedule="linear"), c, budget)[0]
+    assert c4["training"]["lr_schedule"] == sweep32.SCHEDULES["linear"] and c["training"]["lr_schedule"]["kind"] == "warmup_plateau"
     b3 = sweep32.apply(params, c, dict(budget, lr_schedule=dict(c["training"]["lr_schedule"])))[1]
     assert b3["lr_schedule"] == sweep32.SCHEDULES["plateau"]          # the frozen budget carries the trial's schedule
     b3["lr_schedule"]["factor"] = 0.9
@@ -356,17 +362,40 @@ def test_the_driver_runs_the_corners_first_and_has_no_stop_rules():
 
 # ------------------------------------------------------------------ review round 2: resumable corner stage (real optuna)
 # ------------------------------------------------------------------ the search space is config (owner 2026-12-18)
-def test_the_shipped_space_file_loads_and_matches_the_contract_base():
+def test_the_shipped_space_file_loads_and_the_contract_carries_its_chosen_trial():
+    """Owner 2026-12-21: the sweep stopped at convergence and its trial 16 is the contract's design; the base (trial 0)
+    stays the space's record of where the search started."""
     sp = sweep32.load_space()
     assert set(sp.settings) == {"learning_rate", "lr_schedule", "weight_decay", "dropout", "lora_rank", "vicreg_var"}
     assert (sp.max_epochs, sp.min_epochs, sp.n_trials) == (40, 20, 20)           # owner: up to 40, losers pruned
+    assert sp.base == {"learning_rate": 3e-4, "lr_schedule": "cosine", "weight_decay": 0.01, "dropout": 0.0,
+                       "lora_rank": 8, "vicreg_var": 0.3}
+    assert sp.chosen["lr_schedule"] == "plateau" and sp.chosen["lora_rank"] == 4
+    assert sp.chosen_source["trial"] == 16 and sp.chosen_source["value"] == pytest.approx(0.4439, abs=1e-4)
     c = load_contract(V32)
-    cb, _ = sweep32.apply(sp.base, c, {"lr_schedule": {}})
-    assert cb["training"]["learning_rate"] == c["training"]["learning_rate"]
-    assert cb["training"]["lr_schedule"] == c["training"]["lr_schedule"]
-    assert cb["model"]["options"]["lora_rank"] == c["model"]["options"]["lora_rank"]
-    assert cb["objective"]["weights"]["vicreg_cov"] == pytest.approx(c["objective"]["weights"]["vicreg_cov"])
+    cb, _ = sweep32.apply(sp.chosen, c, {"lr_schedule": {}})
+    for path in (("training", "learning_rate"), ("training", "weight_decay"), ("training", "lr_schedule"),
+                 ("model", "options", "lora_rank"), ("model", "options", "dropout"),
+                 ("objective", "weights", "vicreg_var"), ("objective", "weights", "vicreg_cov")):
+        a, b = cb, c
+        for k in path:
+            a, b = a[k], b[k]
+        assert a == b, path
+    assert c["training"]["max_epochs"] == 80 and c["training"]["budget_hours_per_run"] == 16.0   # owner: early stopping decides
     assert len(sp.sha256) == 64 and sp.sha256 == sweep32.load_space(str(sweep32.DEFAULT_SPACE_PATH)).sha256
+
+
+@pytest.mark.parametrize("chosen", [
+    {"params": {"learning_rate": 3e-4}, "source": {"trial": 1}},                                   # not every setting
+    {"params": dict(sweep32.load_space().base, lora_rank=32), "source": {"trial": 1}},            # out of range
+    {"params": dict(sweep32.load_space().base)},                                                   # no source
+    "trial 16",
+])
+def test_a_malformed_chosen_trial_fails_closed(chosen):
+    raw = json.loads(sweep32.DEFAULT_SPACE_PATH.read_text())
+    raw["chosen"] = chosen
+    with pytest.raises(ValueError):
+        sweep32.Space(raw)
 
 
 def test_a_new_setting_is_a_config_edit_only():
@@ -377,6 +406,7 @@ def test_a_new_setting_is_a_config_edit_only():
                                      "writes": ["training.batch_size", "budget.batch_size"]}
     for corner in raw["corners"]:
         corner["batch_size"] = 128
+    raw["chosen"]["params"]["batch_size"] = 128           # the chosen trial sets every setting too
     sp = sweep32.load_space(raw)
     t = _Trial()
     p = sweep32.suggest(t, sp)

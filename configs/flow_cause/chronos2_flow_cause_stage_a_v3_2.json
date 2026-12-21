@@ -114,8 +114,8 @@
     "weights": {
       "pinball": 1.0,
       "dz": 0.5,
-      "vicreg_var": 0.3,
-      "vicreg_cov": 0.03,
+      "vicreg_var": 0.11742740953240528,
+      "vicreg_cov": 0.01174274095324053,
       "vicreg_std_target": 1.0,
       "reverse": 1.0
     },
@@ -131,8 +131,8 @@
       "depth_levels": 0,
       "depth_linear_relative_minutes": 0,
       "hidden_touch_queue": false,
-      "lora_rank": 8,
-      "dropout": 0.0,
+      "lora_rank": 4,
+      "dropout": 0.02936844235229723,
       "depth_width": 1.0
     }
   },
@@ -143,14 +143,17 @@
       2
     ],
     "batch_size": 128,
-    "learning_rate": 0.0003,
-    "weight_decay": 0.01,
-    "max_epochs": 60,
+    "learning_rate": 0.0008070662809277734,
+    "weight_decay": 0.5255046445737874,
+    "max_epochs": 80,
     "patience": 8,
     "lr_schedule": {
-      "kind": "warmup_cosine",
+      "kind": "warmup_plateau",
       "warmup_epochs": 1,
-      "min_fraction": 0.05
+      "factor": 0.5,
+      "plateau_patience": 3,
+      "min_fraction": 0.05,
+      "min_relative_improvement": 0.002
     },
     "ema_tau_epochs": 2.5,
     "min_epochs": 20,
@@ -163,7 +166,7 @@
     "val_fraction": 0.1,
     "val_rows": 6000,
     "readout_rows": 8000,
-    "budget_hours_per_run": 12.0,
+    "budget_hours_per_run": 16.0,
     "steps_per_epoch_bounds": [
       50,
       3000
@@ -198,7 +201,8 @@
     "epoch_rows_fraction": 0.2,
     "budget_note": "v3.2 (owner 2026-12-17): max_epochs 40 and patience 5 (from 2026-12-18: max_epochs 60, patience 8 with reduce-on-plateau and min_epochs 20, budget_hours_per_run 12.0; stability_note) on the fit data's chronologically last validation tail, the best-validation-epoch state kept (not the last); every foldA_inner attempt at v3.1's cap of 12 had peaked at epoch 11 (underfit by the clock). An epoch covers epoch_rows_fraction (0.2) of the fold's training rows (stage_a3.fold_budget_v32, within steps_per_epoch_bounds). The fold refuses before training if max_epochs x (steps x the smoke's seconds per step + its evaluation and learning-curve seconds) + end-of-run seconds exceeds 1.5 x budget_hours_per_run (8.0 h): fold B (about 240-260k training rows, about 400 steps per epoch at about 1.5 s) is up to about 8 h at the cap, so the clock never binds before the cap. Frozen runs train on every decision minute (train_stride_minutes 1, enforced in dataset3.build_rows3)",
     "checkpoint_selection": "balanced",
-    "checkpoint_selection_note": "training.checkpoint_selection balanced (review round 2, 2026-12-18): the checkpoint, the patience count and the plateau count use the validation forward pinball plus the reverse loss at span 1, each over the run's own epoch-0 value (stability.balanced_select), for every arm with a flow encoder; arms without one keep the total EMA validation SSL loss; the cut-short tail stays on the validation SSL loss. Corrected by review round 3: replayed on the two 60-epoch base runs it is close to a no-op (best epochs 56 vs 59 and 58 vs 58; forward validation crept down to the end in both, so the forward overfit is train vs out-of-time, which no validation-only selection sees); it is kept as the principled direction-equal choice, NOT as the fix for the oot_ratio breach, which rests on the searched regularization (weight decay, dropout, LoRA rank) and is tested first by the corners"
+    "checkpoint_selection_note": "training.checkpoint_selection balanced (review round 2, 2026-12-18): the checkpoint, the patience count and the plateau count use the validation forward pinball plus the reverse loss at span 1, each over the run's own epoch-0 value (stability.balanced_select), for every arm with a flow encoder; arms without one keep the total EMA validation SSL loss; the cut-short tail stays on the validation SSL loss. Corrected by review round 3: replayed on the two 60-epoch base runs it is close to a no-op (best epochs 56 vs 59 and 58 vs 58; forward validation crept down to the end in both, so the forward overfit is train vs out-of-time, which no validation-only selection sees); it is kept as the principled direction-equal choice, NOT as the fix for the oot_ratio breach, which rests on the searched regularization (weight decay, dropout, LoRA rank) and is tested first by the corners",
+    "settings_note": "owner 2026-12-21: the settings sweep's trial 16 (study flow_cause_v32_settings_s_primary, 21 trials, stopped at convergence: no gain above 0.01 over the last 11 finished trials; objective 0.4439, forward worst2 0.095, reverse 0.349 on block A) written by sweep32.apply; max_epochs 80 (owner: early stopping decides, the cap only binds while still improving; every top trial peaked at epochs 36-39 of the sweep's 40); budget_hours_per_run 16 (12 x 80/60) so the clock never binds before the cap"
   },
   "splits": {
     "purge_trading_days": 5,
@@ -368,7 +372,9 @@
       "max_oot_ratio_reason": "set from the attempts before freezing: FLOWD, DEPTH_SHUF and FLOW's out-of-time / train pinball ratio over LIN's was 1.014-1.033 in all nine measured runs (fold_0inner FLOWD 1.020, DEPTH_SHUF 1.033, FLOW 1.017; foldA_inner FLOWD 1.024, DEPTH_SHUF 1.022, FLOW 1.019, LR5 FLOWD 1.014 and DEPTH_SHUF 1.016, Q FLOWD 1.018), every one with train and validation pinball falling together (no overfit). 1.06 allows about twice the largest excess gap seen (0.033) before calling a run overfit; at this project's skill scale a 6% relative out-of-time loss beyond LIN's is several times the effects being tested",
       "inner_fold": "A",
       "inner_test_trading_days": 63,
-      "inner_rule": "the smoke's power split is inside fold A's fit window (fit data only, through 2022-12-30; never 2023-2025): its last 63 trading days (about Oct-Dec 2022) are the out-of-time block, after the inner fit, its validation tail and the purge (stage_a3.inner_split_v32); every smoke arm trains on all inner-fit decision minutes"
+      "inner_rule": "the smoke's power split is inside fold A's fit window (fit data only, through 2022-12-30; never 2023-2025): its last 63 trading days (about Oct-Dec 2022) are the out-of-time block, after the inner fit, its validation tail and the purge (stage_a3.inner_split_v32); every smoke arm trains on all inner-fit decision minutes",
+      "oot_ratio_gating": false,
+      "oot_ratio_gating_reason": "owner 2026-12-21: the out-of-time / train ratio over LIN is recorded and reported, never a STOP (as in the sweep, owner 2026-12-19): the 1.06 ceiling passed only a corner that learned nothing and failed the trials that learned (1.066-1.09); early stopping on out-of-time validation, the losing-window and underfit items and the gating folds guard overfitting"
     },
     "data_scaling_check": "information only (gates nothing): on foldA_inner, FLOWD s0 and DEPTH_SHUF s0 trained on nested random 25%, 50% and 100% subsets of the inner-fit sessions (seed 20261217, stride 1); the out-of-time skill over LIN and over DEPTH_SHUF per size says whether about two years of fit is near plateau",
     "depth_swap": {
