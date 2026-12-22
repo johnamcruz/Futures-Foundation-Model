@@ -1,0 +1,15 @@
+{
+  "schema": "flow_cause_simple_walk_forward_v1",
+  "approved": "owner, 2026-12-21, before any 2023, 2024 or 2025 result of this design was seen: keep the proof simple",
+  "contract_version": "v3_2",
+  "checkpoint": "Ainner",
+  "folds": ["A", "B", "C"],
+  "arms": ["LIN", "FLOWD", "GEOM"],
+  "seed": 0,
+  "budget_hours_per_run": 24.0,
+  "why_geom": "GEOM is the same head on the same price embedding and context prices without flow or depth. The price embedding's parent was trained on bars to 2025-07-14, so beating GEOM is what shows order flow adds something beyond price.",
+  "checkpoint_rule": "the v3.2 smoke gate (stage_a3.smoke_gate_reasons_v32) on the block the settings were chosen on; GEOM and the fold rule are reported there",
+  "fold_rule": "PASS needs every one of: LIN and the non-inferiority baseline converged; FLOWD's features improved and did not collapse; forward skill over LIN and over GEOM with a one-sided 5% lower bound above 0; reverse skill over REV_PRICE with a lower bound above 0; non-inferiority forward (LIN_OFI_DEPTH_P) and reverse (REV_LIN); the depth swap test in both directions; not underfit and not cut short at the epoch cap. The first fold that does not pass ends the run.",
+  "not_run": "extra seeds, FLOW, SCALAR, DEPTH_SHUF, SHUF, PRICE and fold 0. One seed cannot rule out a lucky or unlucky run: the extra seeds run before real money depends on the model",
+  "no_retuning": "settings stay the contract's after any 2023, 2024 or 2025 result"
+}
