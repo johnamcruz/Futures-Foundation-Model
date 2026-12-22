@@ -10,6 +10,7 @@ import copy
 import json
 from pathlib import Path
 import shutil
+from unittest import mock
 
 from .flow_cause import GateStop, Refused, Runner, _atomic_json
 
@@ -165,4 +166,51 @@ def run_simple(runner: Runner, hooks, plan_path: Path, source: Path | None = Non
     except GateStop as stop:
         runner.log(f"stopped: {stop.reasons}")
         return stop.outcome
+    return "PASS"
+
+
+FINAL_HOLD_EVERY = 21          # 21 sessions apart walks through the weekdays (a donor day shares its row's weekday)
+
+
+def spread_split(fold: dict, calendar, usable, **_):
+    """The full training's split: every ``FINAL_HOLD_EVERY``-th usable session of the whole range is kept out for early
+    stopping and the learning-rate schedule, every other one trains, so each year is learned with the tested procedure.
+    The test block repeats the held-out days only because the trainer writes predictions for one: it is no evaluation."""
+    from futures_foundation.finetune.classifiers.chronos2.flow_cause.folds import FoldSplit
+    days = [d for d in sorted(calendar) if fold["fit_start"] <= d <= fold["fit_end"] and d in usable]
+    held = tuple(days[FINAL_HOLD_EVERY // 2::FINAL_HOLD_EVERY])
+    if len(held) < 20:
+        raise ValueError(f"full training: only {len(held)} held-out sessions (fail closed)")
+    return FoldSplit(fold=str(fold["id"]), train=tuple(d for d in days if d not in set(held)), validation=held, test=held)
+
+
+def run_final(runner: Runner, hooks, plan_path: Path) -> str:
+    """The full 2021-2025 model: FLOWD only, after every test year passed in this run id. Resumable."""
+    plan = load_plan(plan_path)
+    if runner.state.get("simple_plan") != plan:
+        raise Refused("this run id has no walk-forward under this plan")
+    failed = [f for f in [plan["checkpoint"], *plan["folds"]] if (runner.done(f"simple/{f}") or {}).get("outcome") != "PASS"]
+    if failed:
+        raise Refused(f"the full training needs every test year passed; not passed: {failed}")
+    contract = runner.contract("A")
+    runner.check_code()
+    from futures_foundation.finetune.classifiers.chronos2.flow_cause import folds as fc_folds
+    with mock.patch.object(fc_folds, "make_fold", spread_split):
+        builder, _, info, norm = hooks.builder(runner, contract, "final", None)
+    stage_dir = runner.run_dir / "stage_A"
+    _atomic_json(stage_dir / "fold_final" / "fold_info.json", info)
+    (stage_dir / "fold_final" / "normalizer.json").write_text(norm.to_json())
+    timed = copy.deepcopy(contract)
+    timed["training"]["budget_hours_per_run"] = plan["budget_hours_per_run"]
+    budget = hooks.fold_budget(hooks.budget(runner.done("smoke_A")), builder, timed)
+    runner.log(f"full training: {info['split']} sessions, {budget['steps_per_epoch']} steps per epoch, at most "
+               f"{budget['hours_upper']} h")
+    summary = runner.train_unit(contract, stage_dir, "final", "FLOWD", plan["seed"], builder, budget, info,
+                                trainer=hooks.trainer)
+    if summary.get("representation_not_improved") is not False:
+        runner.log("full training: the features did not improve; nothing exported")
+        return "STOP"
+    written = runner.export_fold_checkpoints(contract, stage_dir, "final", builder, norm, info, hooks, None)
+    runner.retention_after(contract)
+    runner.log(f"full training done: {written}")
     return "PASS"

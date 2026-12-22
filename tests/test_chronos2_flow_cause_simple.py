@@ -167,3 +167,50 @@ def test_an_unfinished_model_is_not_reused(tmp_path):
     (src / "state.json").write_text(json.dumps(state))
     with pytest.raises(KeyError):
         sw.reuse_finished(_Runner(tmp_path / "run"), src, sw.load_plan(PLAN))
+
+
+def _days(n=1200):
+    import numpy as np
+    return np.busday_offset("2020-12-01", np.arange(n), roll="forward").astype(str).tolist()
+
+
+def test_the_full_training_learns_every_year_and_keeps_spread_days_for_early_stopping():
+    days = _days()
+    usable = set(days) - {days[5]}
+    rec = {"id": "final", "fit_start": days[0], "fit_end": days[-1]}
+    s = sw.spread_split(rec, days, usable, purge=5, val_fraction=0.1)
+    assert set(s.train) | set(s.validation) == usable and not set(s.train) & set(s.validation)
+    assert s.test == s.validation and 0.04 < len(s.validation) / len(usable) < 0.06
+    assert {d[:4] for d in s.validation} == {d[:4] for d in days} == {d[:4] for d in s.train}
+    import datetime as dt
+    assert {dt.date.fromisoformat(d).weekday() for d in s.validation} == {0, 1, 2, 3, 4}
+    assert s.train[-1] == days[-1]
+    with pytest.raises(ValueError):
+        sw.spread_split(rec, days[:100], usable)
+
+
+def _final(tmp_path, monkeypatch, outcomes):
+    from futures_foundation.finetune.classifiers.chronos2.flow_cause import folds as fc_folds
+    r = _Runner(tmp_path)
+    r.state["simple_plan"] = sw.load_plan(PLAN)
+    r.state["units"] = {f"simple/{f}": {"outcome": o} for f, o in outcomes.items()} | {"smoke_A": {}}
+    r.exported, used = [], []
+    train = r.train_unit
+    monkeypatch.setattr(r, "train_unit", lambda *a, **k: train(*a, **k) or {"representation_not_improved": False})
+    r.export_fold_checkpoints = lambda c, d, f, *a: r.exported.append(f) or ["ckpt"]
+    hooks = _hooks([])
+    norm = SimpleNamespace(to_json=lambda: "{}")
+    hooks.builder = lambda run, c, f, o: (used.append((f, fc_folds.make_fold)) or "b", None, {"split": {}}, norm)
+    original = fc_folds.make_fold
+    out = sw.run_final(r, hooks, PLAN)
+    assert used == [("final", sw.spread_split)] and fc_folds.make_fold is original
+    return r, out
+
+
+def test_the_full_training_runs_only_after_every_year_passed(tmp_path, monkeypatch):
+    ok = dict.fromkeys(("Ainner", "A", "B", "C"), "PASS")
+    r, out = _final(tmp_path, monkeypatch, ok)
+    assert out == "PASS" and r.trained == [("final", "FLOWD", 0)] and r.exported == ["final"]
+    for bad in ({**ok, "C": "STOP"}, {k: v for k, v in ok.items() if k != "B"}):
+        with pytest.raises(Refused):
+            _final(tmp_path, monkeypatch, bad)

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The simple walk-forward of the frozen stage A v3.2 design (configs/flow_cause/simple_walk_forward.json): checkpoint, then
-test years 2023, 2024 and 2025. Resumable: re-run the same command. Exit codes: 0 PASS, 2 STOP, 4 refused, 1 error."""
+test years 2023, 2024 and 2025; --final trains the full model once all passed. Resumable: re-run the same command. Exit codes: 0 PASS, 2 STOP, 4 refused, 1 error."""
 from __future__ import annotations
 
 import argparse
@@ -16,7 +16,7 @@ if str(ROOT) not in sys.path:
 
 from futures_foundation.orchestration.flow_cause import EXIT, Refused, Runner, default_paths  # noqa: E402
 from futures_foundation.orchestration.flow_cause_cli import hooks_for  # noqa: E402
-from futures_foundation.orchestration.flow_cause_simple import load_plan, run_simple  # noqa: E402
+from futures_foundation.orchestration.flow_cause_simple import load_plan, run_final, run_simple  # noqa: E402
 
 PLAN = ROOT / "configs/flow_cause/simple_walk_forward.json"
 
@@ -27,6 +27,7 @@ def main() -> int:
     for name in ("--work-dir", "--data-dir", "--l1-parquet", "--base-snapshot", "--parent-dir"):
         p.add_argument(name, type=Path)
     p.add_argument("--reuse-run", type=Path, help="a run dir whose finished checkpoint LIN and FLOWD are reused")
+    p.add_argument("--final", action="store_true", help="the full 2021-2025 training, after every test year passed")
     p.add_argument("--reuse-cache-dir", type=Path, action="append", default=[])
     p.add_argument("--device", default="mps", choices=("mps", "cpu", "cuda"))
     args = p.parse_args()
@@ -41,7 +42,8 @@ def main() -> int:
         return EXIT["REFUSED"]
     try:
         runner.environment()
-        outcome = run_simple(runner, hooks_for("A", version), PLAN, args.reuse_run)
+        hooks = hooks_for("A", version)
+        outcome = run_final(runner, hooks, PLAN) if args.final else run_simple(runner, hooks, PLAN, args.reuse_run)
     except Refused as refused:
         runner.log(f"refused: {refused}")
         outcome = "REFUSED"
