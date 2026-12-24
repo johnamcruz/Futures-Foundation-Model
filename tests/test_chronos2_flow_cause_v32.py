@@ -793,7 +793,6 @@ def test_cli_reads_only_the_paths_it_is_given(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(builtins, "open", guard)
     monkeypatch.setattr(io, "open", guard)
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
-    monkeypatch.setenv("TRANSFORMERS_OFFLINE", "1")     # the runner sets it if absent; restore it for later tests
     for env in ("FFM_FLOW_DATA_DIR", "FFM_FLOW_L1_PARQUET", "FFM_FLOW_WORK_DIR", "FFM_FLOW_PRICE_CSV",
                 "FFM_FLOW_STORE_ROOT", "FFM_FLOW_PARENT", "FFM_FLOW_BASE_SNAPSHOT"):
         monkeypatch.delenv(env, raising=False)
