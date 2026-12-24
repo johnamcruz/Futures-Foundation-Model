@@ -189,14 +189,13 @@ def test_the_full_training_learns_every_year_and_keeps_spread_days_for_early_sto
         sw.spread_split(rec, days[:100], usable)
 
 
-def _final(tmp_path, monkeypatch, outcomes):
+def _final(tmp_path, monkeypatch, outcomes, reasons=()):
     from futures_foundation.finetune.classifiers.chronos2.flow_cause import folds as fc_folds
     r = _Runner(tmp_path)
     r.state["simple_plan"] = sw.load_plan(PLAN)
     r.state["units"] = {f"simple/{f}": {"outcome": o} for f, o in outcomes.items()} | {"smoke_A": {}}
     r.exported, used = [], []
-    train = r.train_unit
-    monkeypatch.setattr(r, "train_unit", lambda *a, **k: train(*a, **k) or {"representation_not_improved": False})
+    monkeypatch.setattr(sw, "final_reasons", lambda d, c: list(reasons) if d.name == "FLOWD_seed0" else ["wrong run"])
     r.export_fold_checkpoints = lambda c, d, f, *a: r.exported.append(f) or ["ckpt"]
     hooks = _hooks([])
     norm = SimpleNamespace(to_json=lambda: "{}")
@@ -214,3 +213,41 @@ def test_the_full_training_runs_only_after_every_year_passed(tmp_path, monkeypat
     for bad in ({**ok, "C": "STOP"}, {k: v for k, v in ok.items() if k != "B"}):
         with pytest.raises(Refused):
             _final(tmp_path, monkeypatch, bad)
+
+
+def test_an_unhealthy_full_model_is_not_exported(tmp_path, monkeypatch):
+    r, out = _final(tmp_path, monkeypatch, dict.fromkeys(("Ainner", "A", "B", "C"), "PASS"), reasons=["collapsed"])
+    assert out == "STOP" and r.exported == [] and r.retention == 0
+
+
+def _reasons(tmp_path, losses, *, zf=None, curves=True, improved=True):
+    import numpy as np
+    from futures_foundation.finetune.classifiers.chronos2.flow_cause.contract import load_contract
+    contract = load_contract(ROOT / "configs/flow_cause/chronos2_flow_cause_stage_a_v3_2.json")
+    curve = {"train_pinball_s1": 0.2, "validation_pinball_s1": 0.2} if curves else None
+    history = [{"epoch": i, "val_ssl": v, "best": v < min(losses[:i], default=9.0), "curves": curve}
+               for i, v in enumerate(losses)]
+    np.savez(tmp_path / "pred.npz", test_zf=np.random.default_rng(0).normal(size=(400, 32)) if zf is None else zf)
+    (tmp_path / "report.json").write_text(json.dumps({"history": history, "representation_not_improved": not improved}))
+    assert contract["training"]["max_epochs"] == 80
+    return sw.final_reasons(tmp_path, contract)
+
+
+def test_the_full_model_must_be_healthy(tmp_path):
+    import numpy as np
+    flat = [1.0 - 0.01 * i for i in range(30)] + [0.71] * 50              # used every epoch, flat at the end
+    falling = [1.0 - 0.005 * i for i in range(80)]                        # used every epoch, still falling
+    assert _reasons(tmp_path, flat) == [] and _reasons(tmp_path, flat[:40]) == []
+    assert "cut short" in _reasons(tmp_path, falling)[0]
+    assert "cut short" in _reasons(tmp_path, flat, curves=False)[0]
+    assert "did not improve" in _reasons(tmp_path, flat, improved=False)[0]
+    one = np.random.default_rng(0).normal(size=(400, 1)) * np.ones((1, 32))
+    assert "collapsed" in _reasons(tmp_path, flat, zf=one)[0]
+
+
+def test_changing_the_final_runs_code_changes_the_run_identity(monkeypatch):
+    from futures_foundation.orchestration import flow_cause as fc
+    seen = []
+    monkeypatch.setattr(fc.fx, "code_identity", lambda files: seen.extend(Path(f).name for f in files) or "x")
+    fc.Runner.code_sha(None)
+    assert {"flow_cause.py", "flow_cause_cli.py", "flow_cause_simple.py", "inference3.py"} <= set(seen)

@@ -22,6 +22,7 @@ jobs:
         if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
         # If you don't have a requirements file, install your test runner here:
         pip install pytest 
+        python -c "import pyarrow.parquet"   # shows the real error; pandas hides it
 
     - name: Run tests
         # Replace 'pytest' with 'python -m unittest' if you prefer the built-in library

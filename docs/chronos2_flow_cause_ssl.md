@@ -151,6 +151,12 @@ Consumers:
   mismatch, L1 gap, L1 parity, RTH clock check) raise `SessionMasked`. The report's top-level
   `fold_outcome` says whether that fold passed; `flow.fold_info` gives the train, validation and
   test dates, so a consumer can embed only days outside the fit window.
+- Flow and depth (contract v3 and later): the same `FlowCauseEncoder.load` returns `inference3.FlowCauseEncoder3`.
+  `.embed_day(..., span=1)` needs the raw L2 book (or a prebuilt `depth=day_depth(...)`, the slow part) and returns per
+  boundary, for the span that just closed: `z_flow` and `z_rev` (forward and reverse views), the 13 quantiles `q` of the
+  price move given the flow beside the move `r0` (sigma units), and the flow and depth totals `rev` expected from the
+  price path beside the totals `rev_y` (order `rev_targets`). It explains the closed span; it forecasts nothing. L2-gap
+  sessions also raise `SessionMasked`. The atlas's controls do not support these checkpoints and refuse them.
 
 ## Probe Atlas (report-only; gates nothing)
 
@@ -846,7 +852,7 @@ validation 0.503 against 0.42-0.43; its reverse skill 0.017 against 0.18-0.24).
 One setting in every run: the noise floor, the sweep trials, the re-score, the confirmation, the walk-forward and the
 final run (`flow_cause/stability.py`; all from `training` in the contract, in every frozen budget and run identity):
 
-- **max_epochs 60**; early stopping on the EMA validation loss decides when a run ends.
+- **max_epochs 60, 80 since the settings sweep** (the contract's value); early stopping on the EMA validation loss decides when a run ends.
 - **LR schedule** (searched, 2026-12-18 evening): a 1-epoch linear warmup, then one of cosine or linear decay to
   0.05x the learning rate at epoch 60, or reduce-on-plateau (x0.5 after 3 epochs without a 0.2% relative improvement,
   down to 0.05x). The base design uses the cosine. The first 60-epoch floor ran the plateau schedule with a 1e-6
@@ -1046,6 +1052,30 @@ nohup .venv/bin/python -I scripts/chronos/chronos2_ssl_flow_cause.py run --stage
 
 After the smoke read `power_A`: `depth_swap` (forward and reverse), `scorecard.pairs.LIN` (worst window and its
 interval), `generalization_FLOWD_seed0` (train vs out of time, best epoch, cap) and `collapse_FLOWD_seed0`.
+
+### The simple walk-forward and the full training (what was run)
+
+`configs/flow_cause/simple_walk_forward.json` fixes the plan: the contract's settings are the sweep's trial 16; per year
+only LIN, FLOWD and GEOM train, one seed; a year that does not pass ends the run. The dropped controls are listed under
+`not_run`.
+
+```bash
+.venv/bin/python -I scripts/chronos/chronos2_flow_cause_simple.py --run-id <RUN_ID> --reuse-run <CHECKPOINT_RUN_DIR> --work-dir <WORK_DIR> "${COMMON[@]}"
+# after 2023, 2024 and 2025 all passed, in the same run id: the full 2021-2025 model
+.venv/bin/python -I scripts/chronos/chronos2_flow_cause_simple.py --final --run-id <RUN_ID> --work-dir <WORK_DIR> "${COMMON[@]}"
+```
+
+| test year | skill over LIN | skill over price only | weakest half-month over LIN | test / train error | outcome |
+|---|---|---|---|---|---|
+| 2023 | 13.0% | 46.8% | 9.2% | 1.03 | PASS |
+| 2024 | 15.6% | 50.3% | 13.6% | 0.96 | PASS |
+| 2025 | 15.0% | 45.2% | 7.4% | 1.10 | PASS |
+
+Limits: one seed per year; the price-only parent saw prices up to mid-2025, so no year is fully unseen by the price side.
+The full model holds out every 21st session for early stopping. Those days lie between training days, so their loss picks
+the epoch and is not out-of-time evidence; the walk-forward is. The runner now exports it only if its features improved,
+did not collapse and it was not cut short (`final_reasons`). That rule was added after the first full run started, which
+checked only the first item: apply `final_reasons` to that run before using its checkpoint.
 
 ### Bring your own data
 

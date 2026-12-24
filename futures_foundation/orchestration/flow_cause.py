@@ -530,7 +530,7 @@ class Runner:
 
     # ------------------------------------------------------------------ stage
     def code_sha(self) -> str:
-        files = list(LIB.glob("*.py")) + [Path(__file__), Path(__file__).with_name("flow_cause_cli.py")]
+        files = list(LIB.glob("*.py")) + [Path(__file__).with_name(f"flow_cause{x}.py") for x in ("", "_cli", "_simple")]
         return fx.code_identity(files)
 
     def check_code(self) -> None:

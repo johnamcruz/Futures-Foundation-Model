@@ -174,14 +174,36 @@ FINAL_HOLD_EVERY = 21          # 21 sessions apart walks through the weekdays (a
 
 def spread_split(fold: dict, calendar, usable, **_):
     """The full training's split: every ``FINAL_HOLD_EVERY``-th usable session of the whole range is kept out for early
-    stopping and the learning-rate schedule, every other one trains, so each year is learned with the tested procedure.
-    The test block repeats the held-out days only because the trainer writes predictions for one: it is no evaluation."""
+    stopping and the learning-rate schedule, every other one trains, so every year is learned. The held-out days sit
+    between training days without a purge, unlike the walk-forward's later, purged block: their loss picks the epoch and
+    is no out-of-time evidence. The test block repeats them only because the trainer writes predictions for one."""
     from futures_foundation.finetune.classifiers.chronos2.flow_cause.folds import FoldSplit
     days = [d for d in sorted(calendar) if fold["fit_start"] <= d <= fold["fit_end"] and d in usable]
     held = tuple(days[FINAL_HOLD_EVERY // 2::FINAL_HOLD_EVERY])
     if len(held) < 20:
         raise ValueError(f"full training: only {len(held)} held-out sessions (fail closed)")
     return FoldSplit(fold=str(fold["id"]), train=tuple(d for d in days if d not in set(held)), validation=held, test=held)
+
+
+def final_reasons(run_dir: Path, contract: dict) -> list[str]:
+    """Why the full model is not exported (empty: export): the walk-forward's own health rules that need no baseline."""
+    import numpy as np
+    from futures_foundation.finetune.classifiers.chronos2.flow_cause.checks import collapse_check
+    from futures_foundation.finetune.classifiers.chronos2.flow_cause.evaluate3 import curve_flags, truncation_rule
+    report = json.loads((Path(run_dir) / "report.json").read_text())
+    col, tr = contract["evaluation"]["collapse"], contract["training"]
+    with np.load(Path(run_dir) / "pred.npz") as pred:
+        collapse = collapse_check(pred["test_zf"], rank_min=col["effective_rank_min"], std_min=col["std_min"],
+                                  std_frac=col["std_frac"])
+    curve = curve_flags(report.get("history", []), tr["max_epochs"], tr["patience"], truncation_rule(tr))
+    out = []
+    if report.get("representation_not_improved") is not False:
+        out.append("the features did not improve in training")
+    if collapse["ok"] is not True:
+        out.append(f"the features collapsed (effective rank {collapse['effective_rank']:.1f})")
+    if curve["best_at_cap"] is not False:
+        out.append("cut short: still improving at the epoch cap, or its learning curve is missing")
+    return out
 
 
 def run_final(runner: Runner, hooks, plan_path: Path) -> str:
@@ -205,10 +227,10 @@ def run_final(runner: Runner, hooks, plan_path: Path) -> str:
     budget = hooks.fold_budget(hooks.budget(runner.done("smoke_A")), builder, timed)
     runner.log(f"full training: {info['split']} sessions, {budget['steps_per_epoch']} steps per epoch, at most "
                f"{budget['hours_upper']} h")
-    summary = runner.train_unit(contract, stage_dir, "final", "FLOWD", plan["seed"], builder, budget, info,
-                                trainer=hooks.trainer)
-    if summary.get("representation_not_improved") is not False:
-        runner.log("full training: the features did not improve; nothing exported")
+    runner.train_unit(contract, stage_dir, "final", "FLOWD", plan["seed"], builder, budget, info, trainer=hooks.trainer)
+    reasons = final_reasons(stage_dir / "fold_final" / f"FLOWD_seed{plan['seed']}", contract)
+    if reasons:
+        runner.log(f"full training: STOP {reasons}; nothing exported")
         return "STOP"
     written = runner.export_fold_checkpoints(contract, stage_dir, "final", builder, norm, info, hooks, None)
     runner.retention_after(contract)

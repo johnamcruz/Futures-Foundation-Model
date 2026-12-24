@@ -148,6 +148,17 @@ def span_flow_scalars(corpus: ds.Corpus, s: np.ndarray, t: np.ndarray, spans: np
             "A": (bv - sv).sum(1), "V": vol.sum(1)}
 
 
+def valid_rows3(corpus: ds.Corpus, depth: dict, emb_valid: np.ndarray) -> tuple[np.ndarray, dict]:
+    """``[S, len(DECISIONS)]``: the decisions a session can serve on its own data (training and inference share this
+    rule; a row also needs its session outside the L2 gaps), and the span targets it was read from."""
+    pt = span_targets(corpus, depth, emb_valid)
+    own = ds.flow_valid(corpus) & pt["ok"] & depth_window_valid(depth)
+    if "ad" in depth:                       # OFI baselines and targets: AD > 0 over the longest span
+        ad_ok = np.stack([np.nan_to_num(depth["ad"][:, DECISIONS - k]) > 0 for k in range(1, MAX_SPAN + 1)], 0).all(0)
+        own &= ad_ok & np.isfinite(depth["ofi"][:, DECISIONS - 1])
+    return own, pt
+
+
 def build_rows3(corpus: ds.Corpus, depth: dict, split, *, emb_valid: np.ndarray, l2_gap_days,
                 eval_stride: int = 1, seed: int = 0) -> tuple[dict, dict]:
     """Rows per block and donor maps; a row is valid for every arm (paired).
@@ -157,13 +168,8 @@ def build_rows3(corpus: ds.Corpus, depth: dict, split, *, emb_valid: np.ndarray,
     for the donor at the same decision. Donors (DEPTH_SHUF, SHUF) are a same-weekday derangement inside
     the block over the sessions that have at least one valid row of their own (v2 ``derangement``).
     """
-    fv = ds.flow_valid(corpus)
-    pt = span_targets(corpus, depth, emb_valid)
-    gap = np.isin(corpus.days, sorted(l2_gap_days))
-    own = fv & pt["ok"] & depth_window_valid(depth) & ~gap[:, None]
-    if "ad" in depth:                       # OFI baselines and targets: AD > 0 over the longest span
-        ad_ok = np.stack([np.nan_to_num(depth["ad"][:, DECISIONS - k]) > 0 for k in range(1, MAX_SPAN + 1)], 0).all(0)
-        own &= ad_ok & np.isfinite(depth["ofi"][:, DECISIONS - 1])
+    own, pt = valid_rows3(corpus, depth, emb_valid)
+    own &= ~np.isin(corpus.days, sorted(l2_gap_days))[:, None]
     weekday = np.asarray([np.datetime64(d).astype("datetime64[D]").astype(int) % 7 for d in corpus.days])
     rng = np.random.default_rng(seed)
     rows, donors = {}, {}

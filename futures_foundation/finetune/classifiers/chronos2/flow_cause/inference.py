@@ -4,7 +4,8 @@ The checkpoint directory is a superset of the Mask checkpoint: its top-level PEF
 is the incumbent Mask adapter, so every existing OHLCV path
 (``_embed_worker.embed_window_chunks(checkpoint=<dir>)``, ffm-strategies'
 ``load_chronos2_encoder_spec``) loads it unchanged and returns the Mask REG embedding.
-Order flow adds ``flow/``; this module is the one entry point that reads it.
+Order flow adds ``flow/``; this module is the one entry point that reads it (a contract v3 or later
+checkpoint, with depth, is returned as ``inference3.FlowCauseEncoder3``).
 
     enc = FlowCauseEncoder.load(checkpoint_dir, report_path, base_snapshot, device="mps")
     out = enc.embed_day("2024-03-05", store_root=..., parquet_root=..., bars=load_csv_bars(...))
@@ -50,6 +51,11 @@ class FlowCauseEncoder:
         from .price_cache import load_price_model
         checkpoint = Path(checkpoint)
         report = verify_checkpoint(checkpoint, report_path)
+        from .inference3 import FlowCauseEncoder3, is_v3
+        if is_v3(checkpoint):                   # flow + depth (contract v3 and later): its own encoder and inputs
+            if cls is not FlowCauseEncoder:     # a subclass's overrides would be silently ignored
+                raise ValueError(f"{cls.__name__} does not support contract v3 checkpoints")
+            return FlowCauseEncoder3.from_verified(checkpoint, report, base_snapshot, device)
         revision = report["base_revision"]
         stage = "A" if report["stage"] == "flow_cause_masked" else "C"
         # price side: the checkpoint's own top-level adapter (byte copy of the Mask adapter)
