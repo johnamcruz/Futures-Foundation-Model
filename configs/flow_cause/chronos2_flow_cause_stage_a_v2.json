@@ -1,0 +1,235 @@
+{
+  "schema": "ffm_chronos2_flow_cause_contract_v1",
+  "name": "chronos2_flow_cause_stage_a_v2",
+  "stage": "A",
+  "status": "frozen",
+  "design": "DESIGN-OPTIONS v2.1 + v2.2 decisions (DESIGN-REVIEW-2 N1-N5, minors 1-9); v2 (2026-12-16, owner: fail fast): fail-fast run order and stops that only end work early (training.fail_fast, decision.fail_fast); pass rule, objective, data, splits and SESOI unchanged from v1",
+  "hypothesis": "NQ order flow's footprint (price-sorted ladder) and print sizes explain the price of the same 5-minute window, hidden from the price side, beyond linear impact (LIN) and beyond the scalar flow encoder (SCALAR, which also holds the touch sizes). Claims say 'explains', never 'causes'.",
+  "self_supervised": "Targets are the hidden window's own price (r0) and the frozen price embedding's change (dZ0). No label, state, regime or outcome class enters training, selection or the pass rule.",
+  "universe": {
+    "ticker": "NQ",
+    "timeframe": "1min",
+    "session": "RTH decisions 09:35-16:00 ET",
+    "data_start": "2021-05-03",
+    "data_end": "2025-11-30"
+  },
+  "observation": {
+    "price": "frozen Mask REG of the 256 1-min bars closing at or before t-5 (truncation, no masking)",
+    "flow": "minutes with open + 60 s <= t, the last 64: 59 context minutes (t-64, t-5] and 5 hidden minutes (t-5, t]",
+    "hidden_window_flow": "raw per-minute channels plus one order-free aggregate ladder centred on the hidden window's own vwap",
+    "shared_price_inputs_every_arm": "log sigma_{t-5} in ticks; hidden geometry high-vwap and vwap-low (ticks and sigma units); 59 context minutes' vwap/high/low offsets from the anchor vwap (sigma units)",
+    "end_block": "never read"
+  },
+  "data": {
+    "price_csv": "NQ_1min.csv (back-adjusted, manifest output_sha256 checked)",
+    "flow_store": "data/derived/NQ, flow format 5, tick 0.25",
+    "l1_parquet": "nq_l2_parquet/l1, store row group and session ranges, l1Kept parity",
+    "load_end_exclusive": "2025-12-01",
+    "masks": [
+      "store vs CSV contract mismatch (both roll tables)",
+      "L1 gap days",
+      "days without a store day file (quarantine)",
+      "L1 kept-count parity failure",
+      "RTH clock check: < 0.9 of minutes with matching range or volume ratio outside [0.9, 1.1]",
+      "any window with an absent, incomplete (sideless > 0), L1-less or touch-less minute"
+    ]
+  },
+  "parent": {
+    "tree_sha256": "de8dc18eedbb975c06847938365befa5fe0d527ec9d5ff8a96628c5ce3fe9547",
+    "adapter_sha256": "a5d31166f7cd36b3eb7f7d1242dd07d65c3eddda94d8c478e77a2e11307c1104",
+    "base_model": "autogluon/chronos-2-small",
+    "base_revision": "ddec01313e50b6bc58ebaa92ede81bc24a3d9f9a",
+    "retention_reference": "configs/flow_cause/retention_reference.json"
+  },
+  "features": {
+    "ladder_bins": 67,
+    "ladder": "1-tick bins to +-16, 2-tick to +-32, 4-tick to +-64, 2 overflow; channels buy at p, sell at p, sell at p-1 aligned at p",
+    "size_buckets": 6,
+    "size_bucket_fit": "per-fold volume quantiles of print size over 14 fine bins",
+    "channels": "log1p, winsorized at train 0.1/99.9 percentiles, standardized on train",
+    "n_slot": "per-fold train median volume per ET minute slot",
+    "whiten_dim": 128
+  },
+  "objective": {
+    "quantiles": [
+      0.01,
+      0.05,
+      0.1,
+      0.2,
+      0.3,
+      0.4,
+      0.5,
+      0.6,
+      0.7,
+      0.8,
+      0.9,
+      0.95,
+      0.99
+    ],
+    "weights": {
+      "pinball": 1.0,
+      "dz": 0.5,
+      "vicreg_var": 0.1,
+      "vicreg_cov": 0.01,
+      "vicreg_std_target": 1.0
+    }
+  },
+  "model": {
+    "flow_encoder": "LadderNet + MinuteEmbed -> Chronos-2 Small encoder (Mask adapter merged, frozen) + new LoRA 'flow' r8/alpha16 on self_attention q,k,v,o -> z_f 128",
+    "head": "g(Z, price) + tanh(alpha) f(Z, price, z_f); alpha init 0; temporary"
+  },
+  "training": {
+    "seeds": [
+      0,
+      1,
+      2
+    ],
+    "batch_size": 128,
+    "learning_rate": 0.0003,
+    "weight_decay": 0.01,
+    "max_epochs": 12,
+    "patience": 3,
+    "val_fraction": 0.1,
+    "val_rows": 6000,
+    "readout_rows": 8000,
+    "budget_hours_per_run": 1.0,
+    "steps_per_epoch_bounds": [
+      50,
+      3000
+    ],
+    "selection": "best validation SSL loss; native readout must improve over init (fail closed for FLOW)",
+    "lin": "LIN trains on the first 90% of train rows and selects on the chronological last 10% (held-out plateau); a non-converged LIN STOPs the fold",
+    "readout": "ridge on standardized [price-side, z] -> the SSL target, penalty chosen from (1e-4, 1e-3, 1e-2, 1e-1, 1, 10) x n on the chronological last 20% of the fit rows, then refit on all fit rows; scored on the validation tail (selection check) and on the test block (S6); a FLOW run whose readout does not improve over its untrained encoder STOPs the fold right after that run",
+    "backbone_mode": "the frozen Chronos backbone stays in eval mode (no dropout) while LoRA and the input modules train",
+    "fail_fast": {
+      "order": "LIN; FLOW seed 0; SCALAR seed 0; every other arm on secondary_seeds; then seeds 1-2 of FLOW and SCALAR only (the arms the pass rule needs per seed)",
+      "secondary_seeds": [
+        0
+      ],
+      "secondary_note": "secondary arms (Holm family and reported controls) train on seed 0 only and are paired with every candidate seed as a fixed control (as LIN is); their seed variance is not in those intervals",
+      "early_stopping": "per run: best validation SSL loss on the fit-internal validation tail, patience 3 epochs (improvement > 1e-6), within max_epochs and the smoke-frozen per-run budget (as v1)",
+      "per_epoch_history": "each run writes history.json after every epoch"
+    }
+  },
+  "splits": {
+    "purge_trading_days": 5,
+    "folds": [
+      {
+        "id": "0",
+        "fit_start": "2021-05-03",
+        "fit_end": "2021-12-31",
+        "test_start": "2022-01-01",
+        "test_end": "2022-12-31",
+        "role": "dev"
+      },
+      {
+        "id": "1",
+        "fit_start": "2021-05-03",
+        "fit_end": "2022-12-31",
+        "test_start": "2023-01-01",
+        "test_end": "2023-12-31",
+        "role": "dev"
+      },
+      {
+        "id": "2",
+        "fit_start": "2021-05-03",
+        "fit_end": "2023-12-31",
+        "test_start": "2024-01-01",
+        "test_end": "2024-12-31",
+        "role": "dev"
+      },
+      {
+        "id": "3",
+        "fit_start": "2021-05-03",
+        "fit_end": "2024-12-31",
+        "test_start": "2025-01-01",
+        "test_end": "2025-11-30",
+        "role": "confirm_once",
+        "report_split": "2025-07-14"
+      },
+      {
+        "id": "final",
+        "fit_start": "2021-05-03",
+        "fit_end": "2025-11-30",
+        "role": "final_no_evaluation"
+      }
+    ],
+    "eval_stride_minutes": 5,
+    "train_stride_minutes": 1,
+    "disclosures": [
+      "parent trained on bars to 2025-07-14 and early-stopped on windows after it",
+      "every L1 year has been read before; fold 3 is a one-shot confirmation, not a sealed holdout"
+    ]
+  },
+  "arms": {
+    "FLOW": "Z, price, F(full raw flow)",
+    "SCALAR": "Z, price, F without ladder and print-size buckets (keeps bv, sv, trades, touch, N_slot, flags)",
+    "LIN": "linear quantile regression: Z, price, per-minute and summed log1p bv/sv, log1p volume and N_slot, raw summed delta, sign*sqrt|delta|, delta/N_slot, raw summed bv and sv, sigma in ticks",
+    "PROXY": "as FLOW with all 64 minutes' flow replaced by price-derived stand-ins: volume split 50/50, uniform ladder over the real support centred on the real vwap, trades = fold mean trades per contract x volume, size buckets = fold mean profile x volume, touch = fold mean",
+    "SHUF": "as FLOW with each session's flow taken from another same-weekday session of the same block (derangement); price inputs stay real",
+    "GEOM": "Z and price, no flow (true price-only twin of g)",
+    "PRICE": "Z only (floor)",
+    "ORACLE": "Z, price and the hidden bars' OHLCV (dZ0 ceiling only)"
+  },
+  "evaluation": {
+    "alpha_one_sided": 0.05,
+    "bootstrap_draws": 2000,
+    "bootstrap": "day-block, seeds resampled with days",
+    "sesoi": {
+      "LIN": 0.02,
+      "SCALAR": 0.01
+    },
+    "power_min": 0.8,
+    "min_slice_n": 100,
+    "positive_control_spearman": 0.9,
+    "collapse": {
+      "effective_rank_min": 16,
+      "std_min": 0.1,
+      "std_frac": 0.9
+    },
+    "dz_var_min": 0.01,
+    "holm_family": [
+      "S1_vs_PROXY",
+      "S2_vs_SHUF",
+      "S3_vs_PRICE",
+      "S4_dz_vs_SCALAR",
+      "S5_dz_vs_LINinputs"
+    ],
+    "reported_only": [
+      "S7_matched_pairs",
+      "GEOM_vs_PRICE",
+      "FLOW_vs_GEOM",
+      "cross_seed_cka",
+      "dz_r2 with ORACLE ceiling"
+    ],
+    "pair_draws": 400000
+  },
+  "decision": {
+    "fold_pass": "positive control ok; no FLOW collapse; FLOW native readout improved; FLOW over LIN and over SCALAR with one-sided 5% lower bound > 0 and every seed positive (point reported vs SESOI); departure slices |A| top decile and |A| bottom tercile FLOW over SCALAR, lower bound > 0, n >= 100; S6 readout FLOW z_f over SCALAR z_f lower bound > 0",
+    "stop": "positive control failure, collapse, or FLOW native readout not improved -> STOP (pipeline)",
+    "inconclusive": "not PASS and a failing primary test has power < 0.8 at its SESOI -> INCONCLUSIVE: stops the stage, never a pass",
+    "smoke_power": "recorded only (v2.2 N2): power of each primary test at its SESOI from an inner chronological split of fold-0 fit data, SE also rescaled to the fold-0 test size; INCONCLUSIVE comes from each fold's own bootstrap SE",
+    "stage": "PASS only if folds 0, 1 and 2 all PASS; runs fold by fold and stops at the first non-PASS",
+    "promotion": "all dev folds pass, fold 3 passes on its single run, the S6 readout passes, the owner approves, plus the exception record and README/AGENTS change",
+    "early_stop": "a FLOW run whose readout did not improve STOPs the fold right after that run; a non-converged LIN STOPs the fold right after it",
+    "fail_fast": {
+      "rule": "fail-fast only ends work early: every stop condition implies the fold cannot PASS under the unchanged pass rule; it never turns a fail into a pass. A fail-fast stop is outcome STOP with reason 'fail-fast: ...' and ends the stage.",
+      "stops": [
+        "before training: a departure slice (inputs only) has n < min_slice_n (INSUFFICIENT is not PASS)",
+        "after FLOW seed k: its primary skill over LIN on the test rows has point < 0 (that seed's per_seed entry, so every-seed-positive fails), or its z collapsed",
+        "after SCALAR seed k: FLOW seed k over SCALAR seed k has point < 0",
+        "after SCALAR seed k: a departure slice with n >= min_slice_n has FLOW seed k below SCALAR seed k (point < 0)"
+      ],
+      "reported_not_stopping": "the interim 90% interval of each check (its upper bound below 0 alone does not imply a non-pass, so it does not stop)",
+      "folds": "fold 0, then 1, then 2; the stage stops at the first fold that is not PASS; the summary reports runs trained vs planned and hours saved (upper bound from the smoke)",
+      "v1_inconclusive": "a fold that fail-fast stops is outcome STOP (exit 2) with no metrics.json; under v1 the same fold would have been FAIL or INCONCLUSIVE (exit 3), which is not determinable after a stop: INCONCLUSIVE needs the fold's all-seed bootstrap SE (power at SESOI), which fail-fast does not train for. decision.json records 'v1_outcome' and the interim seed-level SE. Fold 3 never stops early, so its outcome keeps the v1 labels",
+      "scope": "development folds 0-2 only; fold 3 (the one-shot look) and final always run the full v2 plan, including past the v1 early stops (a non-converged LIN or a FLOW readout that did not improve), which on fold 3 become STOP at the decision after every run of the plan, so a stage C look always has stage A's encoders"
+    }
+  },
+  "reports_after_decision": [
+    "owner quadrant grid (input-defined effort x realized response, report only)",
+    "effect -> cause tools: flow-explained slope by move-size decile, occlusion",
+    "up/down day, L2-gap sessions, fold-3 halves"
+  ],
+  "supersedes": "chronos2_flow_cause_stage_a_v1"
+}

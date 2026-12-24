@@ -1,0 +1,612 @@
+{
+  "schema": "ffm_chronos2_flow_cause_contract_v1",
+  "name": "chronos2_flow_cause_stage_a_v3_2",
+  "stage": "A",
+  "status": "frozen",
+  "design": "Stage A v3.2 (2026-12-17): contract v3.1's observation, data rules, arms, SESOIs, thresholds and fold pass rule, on a walk-forward whose gating folds fit at least about two years (A: test 2023, B: test 2024; fold 0 reported; C the single look), from 2020-12-01 on the extended corpus; a generalization smoke gate on foldA_inner (DEPTH_SHUF trained in the smoke; scorecard, under/overfit checks); a rows-scaled budget; the paper-driven depth presentation levers, each an attempt (model.options holds the chosen values). Every change and its reason is in v32_changes",
+  "hypothesis": "FLOWD, an encoder of NQ order flow and order-book depth, learns the flow -> price relationship at 1 minute (including OFI and depth-scaled impact) well enough to use from its checkpoint: it is not worse than a linear OFI-with-depth model built from the same information, it beats every ablation (no depth, wrong depth, scalar flow, wrong session, price only, linear trade delta), its frozen representation carries the span's OFI and depth beyond the price embedding, and its predicted impact per unit OFI falls with depth like the realized impact; and in reverse, from the span's price it recovers the span's flow, depth and OFI. Claims say 'explains', never 'causes'.",
+  "self_supervised": "Targets are the hidden span's own price (r0_s), the frozen price embedding's change (dZ_s) and, in reverse, the span's own flow and depth totals. No label, state, regime or outcome class enters training, selection or the pass rule. Every fitted quantity (normalizers, depth scales, reverse-target and LIN scales, cutpoints, ridge) is refit per fold on training sessions or rows only.",
+  "universe": {
+    "ticker": "NQ",
+    "timeframe": "1min",
+    "session": "RTH decisions 09:35-16:00 ET",
+    "data_start": "2020-12-01",
+    "data_end": "2025-11-30"
+  },
+  "observation": {
+    "rows": "decision boundaries t = 09:35..16:00 ET; span s in {1, 2, 3, 5}; hidden span = minutes (t-s, t] (opens t-s..t-1); token window always the 64 minutes t-64..t-1, the last s hidden",
+    "row_validity": "valid for every arm (paired): v2 flow_valid (64 minutes present, complete, L1, touch); every span's price target valid (sigma_s > 0, finite r0_s, Zw valid at t and at t-s for every s, the span's bars finite, its trade aggregate present); depth valid at all 64 minutes; the session not an L2-gap day; the same for the donor at the same decision",
+    "price": "z0 = Zw(t-s): the frozen Mask REG of the 256 bars closing at or before t-s, PCA-whitened per fold",
+    "shared_price_inputs_every_arm": "v2 layout with HIDDEN = s (PRICE_DIM 182): log sigma_s ticks; the span geometry columns (high-vwap, vwap-low) are ZERO (gate below); the 59 context minutes t-s-59..t-s-1 as vwap/high/low offsets from the anchor vwap scal[t-s-1] (sigma units)",
+    "flow_tokens": "FLOW, FLOWD, SCALAR, DEPTH_SHUF, SHUF: v2 per-minute channels for all 64 minutes (fold FoldNormalizer), hidden flag and token type per row (types: context, hidden, aggregate, masked), auction flag; per-minute ladders zeroed in hidden minutes; the aggregate token's trade ladder is ZERO (gate below)",
+    "depth_inputs": {
+      "arms": "FLOWD, DEPTH_SHUF, SHUF only; FLOW and SCALAR have no depth module at all",
+      "bins_per_minute": "[8, 67]: book_end bid/ask, obs_end bid/ask, flux bid add/rem, ask add/rem (minute-vwap frame); zero in hidden minutes",
+      "rel_per_minute": "[6, 16] by tick distance from the same side's touch: book_rel_end bid/ask, flux_rel bid add/rem, ask add/rem; zero in hidden minutes",
+      "touch_series_per_minute": "[10, 12] 5-second steps (bid/ask size, same-level add/rem, touch-level changes, buy/sell aggressor volume); zero in hidden minutes",
+      "scaling": "log1p of sizes/volumes divided by a per-channel std fitted on the fold's training minutes (like v2 ladder_scale); obs_end raw",
+      "leak_rationale": "see leak_rule; the shift and up/down tests still hold trivially (no hidden depth), and test_hidden_span_price_never_reaches_forward_inputs and test_no_lookahead_minutes_at_or_after_t_never_reach_a_row check the rest of the forward view",
+      "no_lookahead": "depth arrays use events with ts < each minute's end; rows read no minute >= t (test_no_lookahead_minutes_at_or_after_t_never_reach_a_row)",
+      "hidden_minutes": "no depth input of a hidden minute reaches the forward view: FLOWD's depth is the context minutes' depth, including the book at the span start (the last context minute's book_end); the span's geometry and its aggregate trade ladder are not inputs either (gate)",
+      "leak_rule": {
+        "pre_registered": "owner decision 2026-12-16, before the measurement: flux_rel at distance >= 1 from the touch is dropped in hidden minutes (levels behind the touch are consumed BECAUSE price traverses them: the effect showing up in the inputs, not the cause); the distance-0 channels (flux_rel d=0, same-level touch add/rem, buy/sell aggressor volume: refill and absorption at the touch, the cause we want) are kept only if their standalone R^2 of r0_1 < 0.05 AND their gain over [delta + 5-second aggressor volumes] < 0.01, measured on fold-0 fit sessions only; otherwise every hidden-minute depth block is zeroed",
+        "measurement": "fold-0 fit sessions 2021-05-03..2021-12-31, chronological 70/30 inner split (101 train / 45 held-out sessions, 37778 / 15272 rows), span 1, ridge (stats.ridge_fit_cv) on train, R^2 on held-out: flux_rel d>=1 alone 0.3840; d=0 channels standalone 0.4645; delta + aggressor 0.5604, + d=0 channels 0.6358 (gain 0.0755)",
+        "branch": "zero all hidden-minute depth (0.4645 >= 0.05 and 0.0755 >= 0.01)",
+        "test": "test_no_hidden_minute_depth_reaches_any_depth_arm (mutation: keeping hidden flux_rel fails it)",
+        "reverse": "in the reverse direction the span's depth stays a TARGET (recovering what happened in the book from the price is the point)",
+        "review_extension": "after the adversarial review the same pre-registered gate (same split, same thresholds) was applied to the other span-derived inputs: the span-1 aggregate trade ladder (it is the hidden minute's own ladder re-centred on its vwap) standalone R^2 0.5987, gain 0.0521 -> zeroed; the span geometry (high-vwap, vwap-low, ticks and sigma units) standalone 0.2716, gain 0.0439 -> zeroed in every arm. Kept: the hidden minutes' v2 trade channels (bv, sv, trades, print sizes: the flow under study) and L1 touch sizes (reviewer: R^2 0.002 alone, +0.001 over the gate baseline). test_hidden_span_price_shape_never_reaches_forward_inputs perturbs the span's shape (close, high, vwap, aggregate ladder), not only its level",
+        "trade_channels": "review round 2 measured the hidden minutes' v2 print-size buckets on the gate split: standalone R^2 0.4453, gain 0.0263 over delta + 5-second aggressor volumes. Decision: KEPT. The gate is for inputs that can carry the move as an effect (book consumption behind the touch, snapshots, the span's price range and price-located trade ladder); print sizes are signed trade aggression decomposed by print size, the same cause channel as the kept bv/sv (the hidden delta is the gate's own baseline) and the v2 footprint hypothesis (SCALAR, which drops them, is a gating control, and FLOW keeps them too, so FLOWD vs FLOW is unaffected). Its gain over linear delta is the nonlinear/size structure of aggression the model is meant to learn. Cleared by the reviewer (gain <= 0.001): trades and auction flag, hidden L1 touch sizes, the last context minute's ladder; the hidden flag is a function of s; sigma uses context bars only Stated for the record (review round 3): (a) FLOWD's gating comparisons against SCALAR, LIN, LIN_OFI_DEPTH_P and PRICE can include this +0.026, because none of them sees print sizes; only FLOWD vs FLOW and vs DEPTH_SHUF are unaffected; (b) the 'cause vs effect' line was drawn after the pre-registered gate, which itself zeroed the hidden minutes' 5-second buy/sell aggressor volumes (also trade aggression) as part of the depth touch series"
+      }
+    },
+    "end_block": "never read"
+  },
+  "data": {
+    "price_csv": "NQ_1min.csv (back-adjusted, manifest output_sha256 checked)",
+    "flow_store": "data/derived/NQ, flow format 5, tick 0.25",
+    "l1_parquet": "nq_l2_parquet/l1, store row group and session ranges, l1Kept parity",
+    "load_end_exclusive": "2025-12-01",
+    "masks": [
+      "store vs CSV contract mismatch (both roll tables)",
+      "L1 gap days",
+      "days without a store day file (quarantine)",
+      "L1 kept-count parity failure",
+      "RTH clock check: < 0.9 of minutes with matching range or volume ratio outside [0.9, 1.1]",
+      "any window with an absent, incomplete (sideless > 0), L1-less or touch-less minute",
+      "v3 rows only: L2-gap sessions and windows with any depth-invalid minute (session masks unchanged, so the v2 feature and price caches are reused)"
+    ],
+    "depth": "per-minute depth cache (depth_features.DEPTH_VERSION chronos2_flow_cause_depth_v1) of the candidate days, identity = store manifest, depth/book/features/store code, days; reused read-only from --reuse-cache-dir when the identity matches",
+    "ofi": "ofi.py: per minute on the 08:00-16:00 ET grid, from the store day file's L1 row group (the stream the depth replay reads; quotes forward-filled as best bid/ask price and size, trades dropped), Cont, Kukanov & Stoikov (2014) e_n summed over events with t_m <= ts < t_m + 60 s, and AD = time-weighted mean of (qb + qa)/2 sampled each second at t_m + k + 0.5 s; cache keyed by its own identity (version, store manifest, ofi/depth_book/store/features code, days); rows need AD > 0 over the span minutes. Baselines and targets only, never model inputs",
+    "ofi_cache": "per day, keyed by its own identity (ofi.py version, store manifest, ofi/depth_book/store/features code, days); built once per universe with --workers processes and reused read-only by identity (--reuse-cache-dir); under v3.2's 2020-12-01 start the extended corpus's cache root holds the 1,240-session caches"
+  },
+  "parent": {
+    "tree_sha256": "de8dc18eedbb975c06847938365befa5fe0d527ec9d5ff8a96628c5ce3fe9547",
+    "adapter_sha256": "a5d31166f7cd36b3eb7f7d1242dd07d65c3eddda94d8c478e77a2e11307c1104",
+    "base_model": "autogluon/chronos-2-small",
+    "base_revision": "ddec01313e50b6bc58ebaa92ede81bc24a3d9f9a",
+    "retention_reference": "configs/flow_cause/retention_reference.json"
+  },
+  "features": {
+    "ladder_bins": 67,
+    "ladder": "1-tick bins to +-16, 2-tick to +-32, 4-tick to +-64, 2 overflow; channels buy at p, sell at p, sell at p-1 aligned at p",
+    "size_buckets": 6,
+    "size_bucket_fit": "per-fold volume quantiles of print size over 14 fine bins",
+    "channels": "log1p, winsorized at train 0.1/99.9 percentiles, standardized on train",
+    "n_slot": "per-fold train median volume per ET minute slot",
+    "whiten_dim": 128,
+    "whitening_anchor": "PCA whitening fitted on training rows' Zw(t-1) anchors (span 1, the headline)"
+  },
+  "objective": {
+    "quantiles": [
+      0.01,
+      0.05,
+      0.1,
+      0.2,
+      0.3,
+      0.4,
+      0.5,
+      0.6,
+      0.7,
+      0.8,
+      0.9,
+      0.95,
+      0.99
+    ],
+    "forward": "pinball on r0_s (13 quantiles) + weighted MSE on dZ_s = Zw(t) - Zw(t-s) + VICReg on z_f",
+    "reverse": {
+      "view": "the same row with every hidden minute's flow and depth inputs zeroed (token channels, per-minute ladders, depth blocks), the aggregate token's ladder zeroed, those tokens typed 'masked'; context unchanged; same encoder (one call over both views)",
+      "head_inputs": "[Zw(t), price inputs, span price path (per span minute (open, high, low, close - anchor close)/sigma, padded to 5 with a present flag: 25 dims), z_rev]; volume is flow and never a reverse input",
+      "targets": [
+        "log1p_buy_volume",
+        "log1p_sell_volume",
+        "log1p_trades",
+        "log1p_flux_rel_bid_add",
+        "log1p_flux_rel_bid_rem",
+        "log1p_flux_rel_ask_add",
+        "log1p_flux_rel_ask_rem",
+        "depth_change_bid",
+        "depth_change_ask",
+        "ofi"
+      ],
+      "target_detail": "span sums; flux_rel summed over distance; depth change per side = sum(book_rel_end at minute t-1) - sum(book_rel_end at minute t-s-1), signed; ofi = the paper's OFI (ofi.py) summed over the span (a target, never an input)",
+      "standardization": "per span, fold-train mean/std (decision: per span, so the span's length is not a free signal the head learns from the path mask)",
+      "loss": "per-row mean squared error over the 9 targets"
+    },
+    "weights": {
+      "pinball": 1.0,
+      "dz": 0.5,
+      "vicreg_var": 0.11742740953240528,
+      "vicreg_cov": 0.01174274095324053,
+      "vicreg_std_target": 1.0,
+      "reverse": 1.0
+    },
+    "total": "forward + reverse * reverse MSE; both views every step (two encoder views in one call; the smoke measures the cost)"
+  },
+  "model": {
+    "flow_encoder": "LadderNet + MinuteEmbed -> Chronos-2 Small encoder (Mask adapter merged, frozen) + new LoRA 'flow' r8/alpha16 on self_attention q,k,v,o -> z_f 128; token types per row (4: context, hidden, aggregate, masked); FLOWD/DEPTH_SHUF/SHUF add a depth module (bin conv net + linear rel and touch blocks) whose per-minute embedding is added to the minute token; the depth module is constructed after the head, so FLOW is FLOWD with the depth module removed under one seed",
+    "head": "g(Z, price) + tanh(alpha) f(Z, price, z_f); alpha init model.options.alpha_init (v3: 0); temporary; reverse head R(Zw(t), price, path, z_rev) -> 9 (MLP), flow-encoder arms only; temporary",
+    "options": {
+      "alpha_init": 1.0,
+      "token_linear_delta": true,
+      "depth_relative_minutes": 0,
+      "depth_levels": 0,
+      "depth_linear_relative_minutes": 0,
+      "hidden_touch_queue": false,
+      "lora_rank": 4,
+      "dropout": 0.02936844235229723,
+      "depth_width": 1.0
+    }
+  },
+  "training": {
+    "seeds": [
+      0,
+      1,
+      2
+    ],
+    "batch_size": 128,
+    "learning_rate": 0.0008070662809277734,
+    "weight_decay": 0.5255046445737874,
+    "max_epochs": 80,
+    "patience": 8,
+    "lr_schedule": {
+      "kind": "warmup_plateau",
+      "warmup_epochs": 1,
+      "factor": 0.5,
+      "plateau_patience": 3,
+      "min_fraction": 0.05,
+      "min_relative_improvement": 0.002
+    },
+    "ema_tau_epochs": 2.5,
+    "min_epochs": 20,
+    "truncation_rule": {
+      "tail_fraction": 0.2,
+      "min_relative_improvement": 0.01,
+      "reason": "lead 2026-12-18: a run reaching max_epochs (60) while still improving is cut short; with the cosine schedule and early stopping that should be rare and is flagged and reported. best_at_cap = the run used every epoch AND its running-best validation loss (EMA weights) fell by more than 1% relative over the last 20% of the epochs (from the best over the first ceil(0.8 x max_epochs) epochs to the end); otherwise not cut short. (A best epoch near the end is not by itself truncation; truncation = still descending at the end.) Contracts without an lr_schedule keep the patience-window rule. The other underfit test is unchanged (FLOWD's pinball on its own training rows must beat LIN's)"
+    },
+    "stability_note": "lead and owner 2026-12-18, from the sweep's noise floor (base design, 4 seeds, 20 epochs): objective seed SD 0.143; full-block seed SD 0.039 forward and 0.101 reverse beside 0.041 and 0.103 for the worst-2-month statistic, so the noise is training noise, not window sampling; three seeds peaked at the cap (epoch 19 of 20, cut mid-descent) and one was stopped by patience 5 on a temporary plateau (best epoch 7, stopped at 12, validation 0.503 against 0.42-0.43). One setting in every run (the schedule and patience are the sweep trial's; the base design and the frozen runs use the contract's) (noise floor, sweep trials, re-score, confirmation, walk-forward, final; flow_cause/stability.py): max_epochs 60; lr_schedule (from 2026-12-18 evening) = a 1-epoch linear warmup, then a cosine to 0.05 x learning_rate at epoch 60 (warmup_cosine); it replaced reduce-on-plateau, which never fired in the 60-epoch floor (the EMA validation loss crept 0.1-0.5% per epoch, a new best in 55 and 58 of 60 epochs, so both seeds ran at the full rate to the cap and one was cut short: tail improvement 1.26% > 1%); the earlier objection to a cosine (early stopping ending runs un-annealed) did not occur in the two base seeds at lr 3e-4 (neither stopped before the cap); it may for faster trials, which is reported; ema_tau_epochs = an EMA of the trainable weights with a time constant of 2.5 epochs (per-step decay 1 - 1/(2.5 x steps_per_epoch): 0.999 at fold B's ~400 steps per epoch, 0.9965 at the sweep block's 114), warmed up as min(decay, (1+n)/(10+n)); every evaluation, the best-epoch selection and the saved state read the EMA weights; min_epochs 20 (fixed: protects against plateau kills without forcing long runs); stop = after min_epochs, patience 8 epochs without a new best (cosine: no rate-floor condition), or max_epochs. Best-checkpoint selection unchanged (best EMA validation loss, improvement > 1e-6). budget_hours_per_run 12.0 (was 8.0 at 40 epochs): the fold refusal bound scales with the 60-epoch upper bound (fold B about 12 h at the cap). Plateau schedule only: the count of epochs without a new best is not reset by a rate reduction. Disclosed (review 2026-12-18): under a fixed-shape decay the last 20% of epochs carry ~3% of the learning-rate mass, so the cut-short rule is a weak underfit check there (the other one, train pinball vs LIN, stays); runs that early-stop near min_epochs end un-annealed (the per-trial stop_reason and best epoch are reported). Weight decay (v3.2): AdamW on weight matrices only (ndim >= 2; train.decay_groups), none on the flow gate alpha, biases or norm gains",
+    "val_fraction": 0.1,
+    "val_rows": 6000,
+    "readout_rows": 8000,
+    "budget_hours_per_run": 16.0,
+    "steps_per_epoch_bounds": [
+      50,
+      3000
+    ],
+    "span_weights": {
+      "1": 0.55,
+      "2": 0.15,
+      "3": 0.15,
+      "5": 0.15
+    },
+    "span_draw": "categorical per training row, numpy generator seeded from (seed, epoch, step); span weights ride in the frozen budget (in every run identity)",
+    "selection": "best validation loss at span 1 = the trained objective (forward pinball + dz + reverse MSE, both views) on the fit-internal validation tail; native readout (ridge r0_1 <- frozen [Zw(t-1), price_1, z_f]) must improve over init (fail closed for FLOWD). Decision: the selection loss includes the reverse term because the reverse direction is a primary of the pass rule",
+    "lin": "one deterministic unit 'LIN' (first in every fold) fits on training rows only, each at spans 1 and 5 (one model per span): LIN, LIND, LIN_OFI, LIN_OFI_DEPTH, LIN_OFI_P, LIN_OFI_DEPTH_P (linear quantile regression, v2 fit_lin), and REV_LIN and REV_PRICE (ridge, stats.ridge_fit_cv)",
+    "lin_inputs": "v2 LIN generalised to span s: per-minute log1p bv/sv of the span zero-padded to 5, span sums, log1p volume and N_slot, raw delta, sign*sqrt|delta|, delta/N_slot, raw bv/sv sums, sigma ticks, Zw(t-s), price",
+    "lind_inputs": "LIN inputs + log1p of the last context minute's flux_rel totals per channel (4), same-level touch add/rem (4) and book_rel_end inside the ~10-level view (2 x 10): context only, the depth information FLOWD has. Decision: no hidden-minute depth (leak rule); distances >= 10 are unobserved and near-constant (train std ~0.006), which standardization turns into 200-sigma outliers",
+    "rev_lin_inputs": "price inputs, span price path, log sigma, the last context minute's v2 channels (bv, sv, trades) and its flux_rel totals (log1p), and Zw(t). Decision (review): Zw(t) embeds the span's OHLCV bar including its volume and the reverse head reads it, so REV_LIN gets it too (parity for the reverse non-inferiority); REV_PRICE stays [Zw(t), Zw(t-s)]",
+    "rev_price_inputs": "[Zw(t), Zw(t-s)] (the price-only embedding readout)",
+    "readout": "ridge on standardized [price-side, z] -> r0_1, penalty chosen from (1e-4, 1e-3, 1e-2, 1e-1, 1, 10) x n on the chronological last 20% of the fit rows, then refit on all fit rows; scored on the validation tail (selection check) and on the test block (S6); a FLOW run whose readout does not improve over its untrained encoder STOPs the fold right after that run",
+    "backbone_mode": "the frozen Chronos backbone stays in eval mode (no dropout) while LoRA and the input modules train",
+    "price_scale": "price-input column scales fitted on training rows at all four spans (the mix the model sees)",
+    "fail_fast": {
+      "order": "LIN unit (LIN, LIND, LIN_OFI, LIN_OFI_DEPTH, LIN_OFI_P, LIN_OFI_DEPTH_P, REV_LIN, REV_PRICE); FLOWD seed 0; FLOW seed 0; SCALAR seed 0; DEPTH_SHUF, SHUF, GEOM, PRICE on secondary_seeds; then seeds 1-2 of FLOWD, FLOW, SCALAR",
+      "secondary_seeds": [
+        0
+      ],
+      "secondary_note": "DEPTH_SHUF, SHUF, GEOM and PRICE train on seed 0 only and are paired with every FLOWD seed as fixed controls (as LIN is)",
+      "early_stopping": "per run: best validation SSL loss (EMA weights) on the fit-internal validation tail (checkpoint: improvement > 1e-6); the LR schedule is the contract's (base: cosine) or the sweep trial's (cosine, linear, or reduce-on-plateau x0.5 after 3 epochs without a 0.2% relative improvement, floor 0.05 x); stop after at least 20 epochs (min_epochs) when patience 8 (v3.2) epochs passed without a new best (plateau schedule: and the rate at its floor), or at max_epochs 60, within the smoke-frozen per-run budget (as v1)",
+      "per_epoch_history": "each run writes history.json after every epoch"
+    },
+    "lin_ofi_inputs": "LIN inputs + the span's paper OFI sum (LIN_OFI); + OFI/AD and OFI*|OFI|/AD with AD = mean of the span minutes' AD (LIN_OFI_DEPTH). REFERENCE CEILING only: the paper's OFI moves with the in-span touch price and queue events, which the leak rule removed from FLOWD's forward view",
+    "lin_ofi_parity_inputs": "parity variants, the non-inferiority baseline (owner, 2026-12-16: information parity): only what FLOWD's forward view has. LIN_OFI_P = LIN inputs + qofi_P, the touch queue change from the tokens' end-of-minute L1 touch sizes ((bid_end[t-1] - bid_end[t-s-1]) - (ask_end[t-1] - ask_end[t-s-1]), sizes only, no price); LIN_OFI_DEPTH_P = LIN_OFI_P + delta/AD_P, delta*|delta|/AD_P, qofi_P/AD_P with delta the span's trade-signed flow (aggressor volume, as LIN) and AD_P = the span-start depth (mean of the last context minute's time-weighted bid and ask touch sizes, a token channel). Pinned by test_parity_baselines_read_only_what_the_forward_view_gives_flowd",
+    "epoch_rows_fraction": 0.2,
+    "budget_note": "v3.2 (owner 2026-12-17): max_epochs 40 and patience 5 (from 2026-12-18: max_epochs 60, patience 8 with reduce-on-plateau and min_epochs 20, budget_hours_per_run 12.0; stability_note) on the fit data's chronologically last validation tail, the best-validation-epoch state kept (not the last); every foldA_inner attempt at v3.1's cap of 12 had peaked at epoch 11 (underfit by the clock). An epoch covers epoch_rows_fraction (0.2) of the fold's training rows (stage_a3.fold_budget_v32, within steps_per_epoch_bounds). The fold refuses before training if max_epochs x (steps x the smoke's seconds per step + its evaluation and learning-curve seconds) + end-of-run seconds exceeds 1.5 x budget_hours_per_run (8.0 h): fold B (about 240-260k training rows, about 400 steps per epoch at about 1.5 s) is up to about 8 h at the cap, so the clock never binds before the cap. Frozen runs train on every decision minute (train_stride_minutes 1, enforced in dataset3.build_rows3)",
+    "checkpoint_selection": "balanced",
+    "checkpoint_selection_note": "training.checkpoint_selection balanced (review round 2, 2026-12-18): the checkpoint, the patience count and the plateau count use the validation forward pinball plus the reverse loss at span 1, each over the run's own epoch-0 value (stability.balanced_select), for every arm with a flow encoder; arms without one keep the total EMA validation SSL loss; the cut-short tail stays on the validation SSL loss. Corrected by review round 3: replayed on the two 60-epoch base runs it is close to a no-op (best epochs 56 vs 59 and 58 vs 58; forward validation crept down to the end in both, so the forward overfit is train vs out-of-time, which no validation-only selection sees); it is kept as the principled direction-equal choice, NOT as the fix for the oot_ratio breach, which rests on the searched regularization (weight decay, dropout, LoRA rank) and is tested first by the corners",
+    "settings_note": "owner 2026-12-21: the settings sweep's trial 16 (study flow_cause_v32_settings_s_primary, 21 trials, stopped at convergence: no gain above 0.01 over the last 11 finished trials; objective 0.4439, forward worst2 0.095, reverse 0.349 on block A) written by sweep32.apply; max_epochs 80 (owner: early stopping decides, the cap only binds while still improving; every top trial peaked at epochs 36-39 of the sweep's 40); budget_hours_per_run 16 (12 x 80/60) so the clock never binds before the cap"
+  },
+  "splits": {
+    "purge_trading_days": 5,
+    "folds": [
+      {
+        "id": "0",
+        "fit_start": "2020-12-01",
+        "fit_end": "2021-12-31",
+        "test_start": "2022-01-01",
+        "test_end": "2022-12-31",
+        "role": "dev_reported"
+      },
+      {
+        "id": "A",
+        "fit_start": "2020-12-01",
+        "fit_end": "2022-12-31",
+        "test_start": "2023-01-01",
+        "test_end": "2023-12-31",
+        "role": "dev_gating"
+      },
+      {
+        "id": "B",
+        "fit_start": "2020-12-01",
+        "fit_end": "2023-12-31",
+        "test_start": "2024-01-01",
+        "test_end": "2024-12-31",
+        "role": "dev_gating"
+      },
+      {
+        "id": "C",
+        "fit_start": "2020-12-01",
+        "fit_end": "2024-12-31",
+        "test_start": "2025-01-01",
+        "test_end": "2025-11-30",
+        "role": "confirm_once",
+        "report_split": "2025-07-14"
+      },
+      {
+        "id": "final",
+        "fit_start": "2020-12-01",
+        "fit_end": "2025-11-30",
+        "role": "final_no_evaluation"
+      }
+    ],
+    "eval_stride_minutes": 1,
+    "train_stride_minutes": 1,
+    "disclosures": [
+      "parent trained on bars to 2025-07-14 and early-stopped on windows after it",
+      "every L1 year has been read before; fold 3 is a one-shot confirmation, not a sealed holdout"
+    ],
+    "eval_rows": "validation and test rows at stride 1 (every decision; no subsampling). If compute ever needs it, the rule is every k-th decision from 09:35 with k here",
+    "fit_start": "2020-12-01",
+    "fit_start_note": "v3.2: the first fit day of every fold (overrides each fold record's fit_start; contract.fold_record, ISO date, not before universe.data_start). The frozen v3.2 runs start at 2020-12-01 on the extended corpus (bars built from prints for 2020-12-01..2021-04-30, validated against the CSV; branch research/orderflow-data-ext): fold A fits 25 months, B 37, fold 0 13. Every gating fold must fit at least min_gating_fit_calendar_days (stage_a3.fold_plan_v32). The data paths are CLI arguments and every cache is keyed by its own identity (days, store manifest, code), so a new start means new caches and a new run id",
+    "walk_forward": "expanding fit windows from splits.fit_start (2020-12-01). Gating folds fit at least about two years: A (fit to 2022-12-31, tests 2023) and B (fit to 2023-12-31, tests 2024); PASS needs A then B to pass, then fold C (fit to 2024-12-31, tests 2025-01..11) on its single look after freezing (run separately, like v3's fold 3: deferred for v3.x contracts). Fold 0 (fit 2020-12-01..2021-12-31, tests 2022) is a reported, non-gating 'data-starved' diagnostic run after the gating folds. Then the final all-data run with the frozen design",
+    "min_gating_fit_calendar_days": 700,
+    "min_gating_train_sessions": 400
+  },
+  "arms": {
+    "LIN": "linear quantile regression at span s (inputs in training.lin_inputs)",
+    "LIND": "LIN plus the span's depth sums (training.lind_inputs); reported, not gating",
+    "FLOWD": "Z, price, F(full raw flow + depth): the candidate",
+    "FLOW": "Z, price, F(full raw flow), no depth module",
+    "SCALAR": "Z, price, F without ladder, print-size buckets or depth (v2 SCALAR semantics), same objective",
+    "DEPTH_SHUF": "as FLOWD with the depth (every block) taken from the donor session at the same minute indices; flow and price real",
+    "SHUF": "as FLOWD with flow and depth both from the donor session (v2 SHUF plus depth); price real",
+    "GEOM": "Z(t-s) and the price inputs (whose span geometry columns are zero by the gate: so GEOM is the head on Z(t-s) and the context price); forward only. The name is kept from v2",
+    "PRICE": "Z(t-s) only; forward only",
+    "REV_LIN": "reverse baseline: ridge on training.rev_lin_inputs",
+    "REV_PRICE": "reverse baseline: ridge on [Zw(t), Zw(t-s)]",
+    "donors": "same-weekday derangement inside the block over the sessions with at least one valid row of their own (v2 derangement); a row also needs its donor valid at the same decision"
+  },
+  "evaluation": {
+    "alpha_one_sided": 0.05,
+    "bootstrap_draws": 2000,
+    "bootstrap": "day-block, seeds resampled with days",
+    "headline_span": 1,
+    "secondary_span": 5,
+    "sesoi": {
+      "forward": {
+        "LIN": 0.02,
+        "FLOW": 0.005,
+        "DEPTH_SHUF": 0.005,
+        "SCALAR": 0.01,
+        "PRICE": 0.05,
+        "SHUF": 0.02
+      },
+      "reverse": {
+        "REV_PRICE": 0.02,
+        "FLOW": 0.005,
+        "DEPTH_SHUF": 0.005,
+        "SHUF": 0.02,
+        "SCALAR": 0.01
+      }
+    },
+    "power_min": 0.8,
+    "min_slice_n": 100,
+    "positive_control_spearman": 0.9,
+    "collapse": {
+      "effective_rank_min": 16,
+      "std_min": 0.1,
+      "std_frac": 0.9
+    },
+    "dz_var_min": 0.01,
+    "departure_slices": "span-1 inputs, fold cutpoints: strong effort |A_1| above the fit top decile, weak effort |A_1| at or below the fit bottom tercile; FLOWD over FLOW",
+    "holm_family": [
+      "FLOWD_vs_GEOM",
+      "FLOWD_vs_LIND",
+      "dz_FLOWD_vs_FLOW",
+      "span5_FLOWD_vs_LIN",
+      "span5_FLOWD_vs_SCALAR",
+      "span5_FLOWD_vs_FLOW"
+    ],
+    "lind_decision": "LIND (LIN + the last context minute's depth) is a Holm secondary, not gating",
+    "zero_move_share": "the share of rows with r0_1 == 0 (tick discreteness at 1 minute) is reported in the smoke (training rows), the power split and every fold's metrics",
+    "reported_only": [
+      "reference_ceiling: FLOWD vs LIN_OFI, LIN_OFI_DEPTH (paper OFI; information FLOWD does not have), LIN_OFI_P, LIN_OFI_DEPTH_P, and every baseline's skill over climatology",
+      "impact_control_PRICE",
+      "cross_seed_cka",
+      "mean pinball and reverse MSE per arm",
+      "linear fits"
+    ],
+    "layer2_bootstrap_draws": 1000,
+    "sesoi_note": "SESOIs set the power for INCONCLUSIVE and are reported beside each point; the gate is the lower bound. Decision: LIN 0.02 and SCALAR 0.01 as v2; FLOW and DEPTH_SHUF 0.005 (depth is a refinement over flow); SHUF 0.02 (another session's flow should be clearly worse); PRICE 0.05 (a flow model that is not clearly better than price alone has not learned flow); reverse REV_PRICE 0.02",
+    "noninferiority": {
+      "forward_baseline": "LIN_OFI_DEPTH_P",
+      "reverse_baseline": "REV_LIN",
+      "fraction": 0.02,
+      "rule": "lower bound (one-sided 5%) of FLOWD's relative skill over the baseline > -delta, delta = 0.02 x S_b; forward S_b = 1 - sum L_baseline / sum L_climatology (pinball; climatology = the unconditional training quantiles of r0_1) on the same test rows; reverse S_b = 1 - sum L_REV_LIN / sum L_train_mean (MSE; the training-mean target vector). delta <= 0 is FAIL; a non-pass with < 0.8 power at a true skill of 0 is INCONCLUSIVE. Beating the baseline (lower bound > 0) is reported as a bonus, never required An interval wholly below -delta (upper bound < -delta) is FAIL (confidently inferior), whatever the power.",
+      "parity": "the forward baseline uses only information FLOWD's forward view has (training.lin_ofi_parity_inputs); the paper's OFI models are a reference ceiling (reference_ceiling in metrics)"
+    },
+    "learned_it": {
+      "rule": "on test rows, ridge (stats.ridge_fit_cv) fit on the run's fit rows only: (a) span OFI and (b) span AD from FLOWD's frozen forward z_f against the same ridge from the price-only Mask embedding Zw(t) on the same fit rows (both 128-d); (c) the reverse head's recovered span OFI against REV_PRICE's; gate: R^2 difference, day-block bootstrap with seeds resampled, one-sided 5% lower bound > 0. Reported, not gating (review): OFI and AD from the reverse-view z_rev against the context-only Zw(t-1) (z_rev sees no span minute, so Zw(t) is not a fair control: it made the item unpassable), and FLOWD's z_f against FLOW's z_f. Answered, not changed (review finding: span-1 AD equals the hidden token's time-weighted touch sizes, so (b) is close to an input passthrough): the item asks whether the checkpoint's z carries OFI and depth for downstream use, which a passthrough legitimately satisfies; whether depth ADDS to the readout is the reported FLOWD-vs-FLOW comparison",
+      "impact": "within the fit AD quintiles (span-1 AD of training rows), realized slope = OLS of the span price change in ticks on span OFI; model slope = OLS of FLOWD's predicted median change (seed-mean q50 x sigma / tick) on OFI in the same rows; gate: Spearman over the 5 bins >= 0.8 and median |log(model / realized)| <= log 2 and every bin's ratio > 0 (review: a wrong-signed bin fails outright, it no longer only counts as infinite in the median). Thresholds pre-registered before any real data. Control: the PRICE arm's median (reported). Layer 2 plots slope vs bin mean AD (the 1/depth curve)",
+      "ad_from_zf": "reported"
+    }
+  },
+  "decision": {
+    "fold_pass": "v3.2 (stage_a3 / decision3 with contract_version v3.2): v3.1's fold rule with one change to the depth control. STOP if: positive control fails; any FLOWD z collapses; any FLOWD_seed<k> report is missing or its native readout did not improve; LIN or LIN_OFI_DEPTH_P not converged; any required run, metric or key is missing (fail closed). PASS needs ALL of: non-inferiority forward (FLOWD over LIN_OFI_DEPTH_P) and reverse (FLOWD over REV_LIN) at delta = 2% of the baseline's own skill; superiority (one-sided 5% lower bound > 0 and every FLOWD seed positive; seed-0 controls paired with every FLOWD seed) forward over LIN, FLOW, SCALAR, PRICE, SHUF and reverse over REV_PRICE, FLOW, SHUF, SCALAR; the depth swap test (decision.depth_swap); FLOWD not confidently worse than the trained DEPTH_SHUF (forward and reverse); departure slices FLOWD over FLOW; S6 readout FLOWD z over FLOW z; learned it (v3.1's gating set) and the impact slopes",
+    "inconclusive": "not PASS, every failing item is an underpowered primary (superiority: power < 0.8 at its SESOI; non-inferiority: power < 0.8 at a true skill of 0) and nothing else failed -> INCONCLUSIVE; otherwise FAIL",
+    "stop": "pipeline conditions in fold_pass -> STOP",
+    "smoke_power": "recorded, from foldA_inner (fold A's fit data, its last 63 trading days out of time): every linear baseline's R^2 (median) and pinball at span 1 and REV_LIN / REV_PRICE R^2 per target, seed-0 power of forward FLOWD vs LIN, SCALAR, FLOW, DEPTH_SHUF and reverse vs REV_PRICE, the seed-0 non-inferiority tests, the zero-move share, the scorecard and the generalization diagnostics (decision.smoke_gate)",
+    "stage": "PASS only if fold A and then fold B pass (stopping at the first non-PASS), then fold C on its single look. Fold 0 is reported, never gating",
+    "promotion": "all dev folds pass, fold 3 passes on its single run, the S6 readout passes, the owner approves, plus the exception record and README/AGENTS change",
+    "fail_fast": {
+      "rule": "fail-fast only ends work early: every stop condition implies the fold cannot PASS under the unchanged pass rule; it never turns a fail into a pass. A fail-fast stop is outcome STOP with reason 'fail-fast: ...' and ends the stage.",
+      "stops": [
+        "before training: a departure slice (span-1 inputs) has n < min_slice_n",
+        "after FLOWD seed k: forward skill over LIN point < 0, or reverse skill over REV_PRICE point < 0 (that seed's per_seed entry), or its z collapsed",
+        "after the last FLOWD seed: the fold's own non-inferiority tests (forward and reverse; same rows, seeds, draws, bootstrap seed as the decision) are FAIL (an underpowered INCONCLUSIVE one is left to the decision)",
+        "after FLOW seed k: FLOWD k over FLOW k (forward or reverse) point < 0, or a departure slice with n >= min_slice_n point < 0",
+        "after SCALAR seed k: FLOWD k over SCALAR k (forward or reverse) point < 0",
+        "after SHUF (forward and reverse) and PRICE (forward), seed 0: FLOWD seed 0 over it point < 0; v3.2: after FLOWD seed k a depth swap point <= 0 (forward or reverse); the trained DEPTH_SHUF stops nothing"
+      ],
+      "v1_early_stops_kept": "LIN not converged and a FLOWD run whose native readout did not improve stop a development fold right after that run (v2 behaviour, candidate = FLOWD)",
+      "reported_not_stopping": "the interim 90% interval of each check (its upper bound below 0 alone does not imply a non-pass, so it does not stop)",
+      "scope": "v3.2: the gating folds A and B and the reported fold 0 (fold C and the final run always run the full plan; deferred for v3.x contracts)",
+      "v32": "contract v3.2: the DEPTH_SHUF stop is removed (the trained DEPTH_SHUF is reported and fails a fold only when FLOWD is confidently worse over all seeds, which one seed cannot establish); after FLOWD seed k a depth swap point <= 0 (forward or reverse) stops the fold (every seed must be positive); the scope is the gating folds A and B and the reported fold 0"
+    },
+    "smoke_gate": {
+      "enabled": true,
+      "rule": "v3.1's items, on foldA_inner under v3.2: STOP, terminal for the run id, if FLOWD seed 0's forward pinball skill over LIN on the out-of-time block (point) is below 0, or its z_f collapsed (evaluation.collapse: effective rank below effective_rank_min = 16, or the std rule). Runs before the smoke-only return and on every resume; a missing, malformed or non-finite value is a STOP",
+      "disclosure": "v3.2's configuration was chosen on these foldA_inner rows (attempts in docs/chronos2_flow_cause_ssl.md, v3.2), so the gate is a necessary check, not an unbiased estimate; the gating folds decide",
+      "depth_shuf": true,
+      "depth_shuf_rule": "the smoke trains DEPTH_SHUF seed 0 on foldA_inner right after FLOWD seed 0; it is REPORTED (power_A.tests.DEPTH_SHUF, gating false). The depth claim is gated by the depth swap test on FLOWD seed 0 (decision.depth_swap): STOP before any fold, terminal for the run id, if, forward or reverse, the swap skill's point or one-sided 5% lower bound is not above 0. Runs with v3.1's items (rule), before the smoke-only return and on every resume; a missing, malformed or non-finite value is a STOP",
+      "generalization_rule": "on the out-of-time block the scorecard of FLOWD seed 0 over LIN, DEPTH_SHUF and FLOW seed 0 per half-month window (n days, n rows, bootstrap 90% interval; a window under 5 trading days merged into its neighbour) and per regime slice (causal-sigma terciles, open hour / midday / last hour, up / down rows) is logged with the train vs out-of-time forward pinball of FLOWD, DEPTH_SHUF and FLOW seed 0 (and LIN's on the same rows) and their per-epoch learning curves. STOP if, against LIN, any window's 90% interval is wholly below 0 (an informative loss; a window whose interval spans 0 is uninformative, neither pass nor fail; the worst window's point is the selection metric and is logged), if FLOWD seed 0 is underfit (its train pinball above LIN's on the same training rows, or it was cut short at the cap: still improving by more than 1% relative over its last 20% of epochs, training.truncation_rule), or if its out-of-time / train pinball ratio over LIN's exceeds max_oot_ratio_over_lin. Not gated: validation rising after the best epoch while train falls (that is what early stopping selects against)",
+      "max_oot_ratio_over_lin": 1.06,
+      "max_oot_ratio_reason": "set from the attempts before freezing: FLOWD, DEPTH_SHUF and FLOW's out-of-time / train pinball ratio over LIN's was 1.014-1.033 in all nine measured runs (fold_0inner FLOWD 1.020, DEPTH_SHUF 1.033, FLOW 1.017; foldA_inner FLOWD 1.024, DEPTH_SHUF 1.022, FLOW 1.019, LR5 FLOWD 1.014 and DEPTH_SHUF 1.016, Q FLOWD 1.018), every one with train and validation pinball falling together (no overfit). 1.06 allows about twice the largest excess gap seen (0.033) before calling a run overfit; at this project's skill scale a 6% relative out-of-time loss beyond LIN's is several times the effects being tested",
+      "inner_fold": "A",
+      "inner_test_trading_days": 63,
+      "inner_rule": "the smoke's power split is inside fold A's fit window (fit data only, through 2022-12-30; never 2023-2025): its last 63 trading days (about Oct-Dec 2022) are the out-of-time block, after the inner fit, its validation tail and the purge (stage_a3.inner_split_v32); every smoke arm trains on all inner-fit decision minutes",
+      "oot_ratio_gating": false,
+      "oot_ratio_gating_reason": "owner 2026-12-21: the out-of-time / train ratio over LIN is recorded and reported, never a STOP (as in the sweep, owner 2026-12-19): the 1.06 ceiling passed only a corner that learned nothing and failed the trials that learned (1.066-1.09); early stopping on out-of-time validation, the losing-window and underfit items and the gating folds guard overfitting"
+    },
+    "data_scaling_check": "information only (gates nothing): on foldA_inner, FLOWD s0 and DEPTH_SHUF s0 trained on nested random 25%, 50% and 100% subsets of the inner-fit sessions (seed 20261217, stride 1); the out-of-time skill over LIN and over DEPTH_SHUF per size says whether about two years of fit is near plateau",
+    "depth_swap": {
+      "rule": "contract v3.2 fold pass, replacing the trained DEPTH_SHUF arm as the gating depth control: the depth swap test on the fold's test rows (evaluate3.swap_test). Each trained FLOWD seed is evaluated with its real depth and with the donor's depth (another session, same decision minute; the DEPTH_SHUF donor rule); skill = 1 - L(real) / L(swapped), forward (pinball of r0_1) and reverse (MSE of the span's targets), day-block bootstrap with seeds resampled. PASS needs, in both directions, the one-sided 5% lower bound > 0 AND every FLOWD seed's skill > 0, and the forward point >= the contract's DEPTH_SHUF forward SESOI (0.005; a size floor, since the swap's SE is small). The swap skill per half-month window is reported. The trained DEPTH_SHUF arm stays, with all its runs, and is REPORTED: the fold FAILs if FLOWD is confidently worse than it (the one-sided 5% upper bound of FLOWD's skill over DEPTH_SHUF below 0, forward or reverse); it no longer gates on its point at seed 0. Fail-fast: after FLOWD seed k a swap point <= 0 (forward or reverse) stops the fold; the trained DEPTH_SHUF stops nothing; reported beside it (evaluate3.swap_diagnostics): the SHIFTED swap (the same session's own depth 30 minutes earlier: near 0 while the donor swap is positive means a session fingerprint, not minute content), and FLOW (same seed) against FLOWD fed the donor's depth (FLOWD with wrong depth worse than FLOW with none is a mismatch penalty, not content); and the DEPTH_SHUF-trained model fed real depth (a pipeline check)",
+      "reason": "lead decision 2026-12-17, adjudicated by the independent review (round 3). What it measures: RELIANCE, i.e. the trained FLOWD's loss rises when its depth is replaced by another session's at the same minute; the trained DEPTH_SHUF measured information value (a model with real depth beats one that adapted to not having it). They are different estimands and the swap is the narrower claim: it excludes a model that ignores depth or uses only its presence (skill exactly 0), but it cannot by itself exclude a session/regime fingerprint (the donor is another session) or a penalty for depth inconsistent with the tokens (FLOWD never saw mismatched depth), and its reverse direction is near-mechanical (context depth gives the span-start book that the depth-change target subtracts). Hence the reported shifted swap and mismatch decomposition, and FLOWD over FLOW (information value) still gates. Why the trained DEPTH_SHUF no longer gates on its own: on 2021 data FLOWD vs a separately trained DEPTH_SHUF was +0.017 [-0.000, +0.033] on fold_0inner and -0.022 [-0.039, -0.007] on fold 0's Dec-2021 validation tail; these pairs differ in rows and period as well as training, so they suggest but do not isolate training variance (not measured on the same rows with re-seeded DEPTH_SHUF runs: the owner froze one design before that run, so the claim is suggestive only). Disclosure: this replaces a pre-registered primary after flow-v3b's fold-0 loss to DEPTH_SHUF (-0.024); it is not claimed to be a more precise test of the same claim"
+    }
+  },
+  "rationale_1_minute": "absorption, refills and translation play out in seconds to a minute; a 5-minute aggregate nets an absorption episode and its breakout into one number; 1-minute decisions at stride 1 give about 5x more evaluation rows than v2's 5-minute stride. Spans 2, 3 and 5 in training keep the encoder's view of multi-minute spans; span 5 is a secondary report (comparable with v2)",
+  "disclosures": [
+    "parent trained on bars to 2025-07-14 and early-stopped on windows after it",
+    "every L1 year has been read before; fold 3 is a one-shot confirmation, not a sealed holdout",
+    "the reverse head, REV_PRICE and REV_LIN all read Zw(t), the Mask embedding of OHLCV bars that include the hidden span's volume bar (the span path itself has no volume)",
+    "v2 token channels kept in hidden minutes include the L1 touch sizes at each minute's end (v2 layout, every flow arm alike); the depth touch-size series are zeroed in hidden minutes",
+    "first real-data check (70 sessions 2021-05..08): hidden-minute flux_rel at distances >= 1 alone explained r0_1 with R^2 0.54, as much as the hidden delta; this led to the pre-registered leak rule (observation.depth_inputs.leak_rule), whose fold-0 measurement zeroed all hidden-minute depth",
+    "baseline bar before any training (fold-0 inner split as the smoke's power split: 100 train / 46 held-out sessions, 37392 / 15658 rows; span 1; R^2 of the median / pinball skill over climatology): LIN 0.584 / 0.444; LIN_OFI_P 0.583 / 0.441; LIN_OFI_DEPTH_P (the non-inferiority baseline) 0.581 / 0.442; reference ceiling LIN_OFI 0.676 / 0.519, LIN_OFI_DEPTH 0.658 / 0.518. The parity OFI terms add nothing over LIN's trade delta; the paper's in-span touch events add about 0.09 R^2, which FLOWD's forward view cannot see by the leak rule. Reverse, R^2 per target REV_LIN / REV_PRICE: buy volume 0.79 / 0.69, flux_rel totals about 0.92 / 0.51, depth change about 0.0 / 0.0, OFI 0.47 / 0.44",
+    "review round 1 (independent Opus reviewer, diff vs 3e6ddbd): confirmed findings fixed: (1) z_rev learned-it items unpassable vs Zw(t) -> reported vs Zw(t-1), not gating; (2) aggregate trade ladder and span geometry fail the leak gate -> zeroed; (3) the level-shift test could not see a shape leak -> shape test; (4) reverse non-inferiority tilted by Zw(t) -> REV_LIN gets Zw(t); (6) impact rule passed wrong-signed bins -> every bin same sign; (7) fail-fast turned INCONCLUSIVE non-inferiority into STOP -> stops on FAIL only; minor: no-labels guard covers ofi, depth cache key is the session list. Answered: (5) AD learned-it is close to a passthrough (see evaluation.learned_it); fitted_sha256 covers the normalizer, depth, reverse and LIN scales (whitening sha recorded separately)",
+    "review round 2 (same reviewer, b9d2d75): every round-1 fix confirmed correct and complete, nothing new broken; one new measurement (hidden print-size buckets fail the gate's thresholds) answered by the kept-as-cause decision in observation.depth_inputs.leak_rule.trade_channels",
+    "v3.1: alpha_init, the delta channel and the objective weights were selected on fold_0inner (fold-0 fit data 2021-05-03..2021-12-31, inner test 2021-10-20..2021-12-31); the 2022 test year was not read while choosing"
+  ],
+  "reports_after_decision": [
+    "layer 2 at the top of each fold REPORT.md and SUMMARY.md, span 1, FLOWD beside FLOW: did it learn it well enough to use (non-inferiority, superiority, learned it with R^2 values, impact slopes by AD quintile and the 1/depth plot, the paper-OFI reference ceiling); absorption vs translation; vacuum; effect -> cause on big moves; leak diagnostic; learning curves"
+  ],
+  "supersedes": "nothing (stage A v2 stays the record for 5-minute flow without depth)",
+  "headline": "Did the model learn the relationship well enough to use it? (flow + depth -> price at 1 minute, and price -> flow + depth, usable from the checkpoint; beating the paper's linear OFI model is not required)",
+  "v31_changes": [
+    {
+      "change": "model.options.alpha_init 1.0 (v3: 0; tanh(alpha) 0.76 at the start)",
+      "reason": "flow-v3a: tanh(alpha) stayed at about 0.027 in FLOWD, FLOW and SCALAR; f grew its raw output 12-15x to compensate and the forward gradient into the shared encoder was scaled by ~0.03 against the unscaled reverse head. Alone (attempt A1, fold_0inner seed 0) FLOWD's skill over LIN went from -0.237 to -0.005 and its rank from 10.2 to 14.2"
+    },
+    {
+      "change": "model.options.token_linear_delta true: one token channel per minute, (bv - sv) / N_slot over its fold-train std",
+      "reason": "the v2 token channels are log1p/winsorized/standardized bv and sv, so no channel is linear in the signed delta; a ridge on the hidden token's channels explains r0_1 with R^2 0.436 against 0.542 for the raw delta (LIN's own form). Same information as the kept bv/sv channels, in LIN's form (no new indicator); every flow arm gets it (paired); zeroed in the reverse view. With alpha 1.0 (attempt C1): skill over LIN +0.045 [0.035, 0.054]; unclipped (no winsorization: every fold_0inner attempt measured the unclipped channel), divided by max(N_slot, 1)"
+    },
+    {
+      "change": "objective.weights vicreg_var 0.3 (v3: 0.1) and vicreg_cov 0.03 (v3: 0.01)",
+      "reason": "every v3 arm's z_f sat at effective rank about 10 with the variance hinge at about 0.7 (std about 0.3 of its target): the regulariser was not binding. fold_0inner seed 0 with alpha 1.0 + delta: v3 weights (C1) rank 14.8, skill +0.045; cov 0.1 alone (C2) shrank z (var hinge up, stopped at epoch 3); var 1.0 + cov 0.1 (C3) rank 37.6 but skill +0.004 [-0.008, 0.015]; var 0.3 + cov 0.03 (C4, chosen: the smallest tried that clears rank 16 with a positive lower bound) rank 21.5, skill +0.016 [0.003, 0.029], reverse vs REV_LIN +0.028. The collapse threshold (16) is unchanged"
+    },
+    {
+      "change": "decision.smoke_gate (new, stricter): STOP before any fold if FLOWD s0 vs LIN on fold_0inner is below 0 or its z collapsed",
+      "reason": "flow-v3a's smoke showed FLOWD s0 at -0.237 vs LIN and rank 10.2 on fold_0inner and still started fold 0 (about 1 h lost)"
+    },
+    {
+      "change": "evaluation.learned_it.ad_from_zf = reported (not gating)",
+      "reason": "span-1 AD equals the hidden token's own time-weighted touch sizes (dataset3.span_ad; the forward view keeps that minute's touch twm channels), so the item is a near-passthrough: it can fail only with a collapsed or uninformative z_f, which the collapse check and the smoke gate already stop. Not informative as a gate. ofi_from_zf keeps gating; noted (not changed) that its control, ridge from Zw(t), is tilted because Zw(t) embeds the span's own bar"
+    },
+    {
+      "change": "tests pinning z0 = Zw(t-s) and sigma's window (t-s-64 .. t-s-1)",
+      "reason": "audit: both mutations (z0 = Zw(t-1); sigma window ending at t) passed every v3 test"
+    },
+    {
+      "change": "training budget unchanged (max_epochs 12, patience 3, budget_hours_per_run 1.0)",
+      "reason": "with alpha 1.0 the run reached patience at epoch 10 (A1) or flattened from epoch 7 (C1 val terms); the v3 cap was binding only because alpha 0 slowed learning"
+    }
+  ],
+  "v32_changes": [
+    {
+      "change": "universe.data_start and splits.fit_start 2020-12-01 (v3.1: 2021-05-03): the extended corpus (bars built from prints for 2020-12-01..2021-04-30 and validated against the CSV; data dir and caches passed on the command line)",
+      "reason": "owner 2026-12-17: every gating fold trains on at least about two years; with the extension fold A fits 25 months"
+    },
+    {
+      "change": "walk-forward folds: A (fit 2020-12-01..2022-12-31, test 2023) and B (fit to 2023-12-31, test 2024) gate, in order; fold 0 (fit 2020-12-01..2021-12-31, about 13 months, test 2022) is reported, never gating; C (fit to 2024-12-31, test 2025-01..11) is the single look; splits.min_gating_fit_calendar_days 700, and the corpus must reach back to fit_start (stage_a3.fold_plan_v32, check_corpus_start); each gating fold needs at least splits.min_gating_train_sessions (400) training sessions",
+      "reason": "owner: 2021 alone is not enough to learn from; 2022 was seen in flow-v3a/flow-v3b; a data dir that starts later must not silently shorten the gating folds"
+    },
+    {
+      "change": "decision.smoke_gate on foldA_inner (fold A's fit window, its last 63 trading days out of time): DEPTH_SHUF s0 trained in the smoke and reported; STOP on the depth swap test failing on FLOWD s0 (forward or reverse, with the forward size floor), a window whose 90% interval is wholly below 0 against LIN, underfit (train pinball above LIN's on the same rows, or the cap ended the run), or out-of-time/train ratio over LIN's above max_oot_ratio_over_lin; every gate value strictly typed",
+      "reason": "flow-v3b reached fold 0 and lost to DEPTH_SHUF (-0.024); the owner requires generalization (no over/underfit) checked before any fold; selection never reads 2023-2025"
+    },
+    {
+      "change": "scorecard and train vs out-of-time diagnostics in power_A (per half-month window with n and 90% interval, regime slices, per-epoch learning curves; StageA32Family only, v3/v3.1 unchanged)",
+      "reason": "owner: one clear measure of what generalizes; the worst window's point is the selection metric"
+    },
+    {
+      "change": "training.epoch_rows_fraction 0.2 (stage_a3.fold_budget_v32), max_epochs 40 (v3.1: 12), patience 5 (3), budget_hours_per_run 8.0 (1.0); a fold whose upper bound exceeds 1.5 x the budget refuses before training",
+      "reason": "foldA_inner: every attempt's best epoch sat at v3.1's cap (11 of 12; train and validation pinball still falling together): underfit by the clock; owner 2026-12-17: 40 epochs, patience 5, the clock never binding before the cap; the gating folds have 2-3x fold 0's rows"
+    },
+    {
+      "change": "model.options gains the depth presentation keys (depth_relative_minutes, depth_levels, depth_linear_relative_minutes: all 0, i.e. v3.1's presentation; hidden_touch_queue must be false): the frozen design is v3.1's C4 configuration with the depth module as is",
+      "reason": "owner 2026-12-17: one design, with depth, fully trained. The swap test showed the base design reads depth content out of time (+0.015 [0.008, 0.023]); H0 found no 2021->2022 shift (training variance), removing the main reason for relative depth; every base attempt was cut at the 12-epoch cap. Research applied records each lever: LR5 tested and not kept, R30 and L5 not pursued, Q refused"
+    },
+    {
+      "change": "lever Q (hidden-minute same-level queue flow at the touch) measured and excluded: check_model_options and Builder3 refuse it; every hidden-minute depth input stays zero",
+      "reason": "fails the pre-registered leak gate (standalone R^2 0.365, gain 0.091); the independent review adjudicated it an effect: it exists only while the touch persists, its signed imbalance scales with the ticks moved, rem mixes fills already in delta, and it would break every parity baseline"
+    },
+    {
+      "change": "depth claim gated by the within-model depth swap test (decision.depth_swap) on every fold and in the smoke; the trained DEPTH_SHUF arm reported, failing the fold only if FLOWD is confidently worse",
+      "reason": "see decision.depth_swap.reason: training variance (about 0.02) exceeds the depth effect for a single-seed trained control; the swap test holds the model fixed"
+    },
+    {
+      "change": "training stability (lead and owner 2026-12-18): max_epochs 60 everywhere; a 1-epoch warmup then reduce-on-plateau (x0.5 after 3 epochs without a new best, floor 0.05 x); EMA of the trainable weights (ema_tau_epochs 2.5) for every evaluation, the selection and the saved state; min_epochs 20; stop at the rate floor with patience 8 or at 60; truncation_rule: a run is cut short only if still descending (> 1% relative) over its last 20% of epochs at the cap; budget_hours_per_run 12.0",
+      "reason": "the sweep's noise floor (base design, 4 seeds, 20 epochs): objective seed SD 0.143, full-block seed SD 0.039 forward and 0.101 reverse (training noise, not window sampling); three seeds peaked at the cap mid-descent and one was stopped by patience on a temporary plateau (training.stability_note)"
+    },
+    {
+      "change": "2026-12-18 evening, after the first 60-epoch noise floor (2 of 4 seeds; stopped by the owner's request to make the sweep generalize): (1) training.lr_schedule warmup_cosine replaces warmup_plateau (stability.cosine_factor; stop = patience after min_epochs); (2) the sweep space gains weight_decay log [0.01, 0.3] and dropout widens to [0, 0.3]; (3) an early stop when no trial is feasible after 6. The gates, the objective, the oot_ratio cap and the truncation rule are unchanged",
+      "reason": "seeds 0 and 1 of the base design: the LR scale stayed 1.0 for all 60 epochs (a new best in 55 and 58 epochs: the 1e-6 improvement bar never let the plateau count reach 3), stop_reason cap for both, seed 1 cut short (tail 1.26% > 1%), so the floor would refuse at its stability target with 2 seeds still to run (about 9 h). Both seeds were infeasible on oot_ratio (1.117, 1.109 > 1.06): forward train skill 0.197/0.185 vs out-of-time 0.103/0.096; the forward validation pinball was flat from epoch ~28 (0.1015 -> 0.1003) while train kept falling (0.0962 -> 0.0917) and the reverse kept learning, so the space needed a regularization lever that reaches the forward path; the 6-trial early stop bounds the cost if it still cannot (the 12-trial fallback alone would spend ~55 h first). Objective seed agreement was good (0.444 vs 0.435)"
+    },
+    {
+      "change": "2026-12-18 evening (owner: the sweep must search the learning-rate approach, weight decay, LoRA and the rest): settings_sweep.space gains lr_schedule {cosine, linear, plateau with a 0.2% relative bar}; stability gains warmup_linear and the plateau's optional min_relative_improvement; N_TRIALS 16 -> 20, multivariate TPE with 8 start-up trials, cost cap 72 -> 96 h. The contract's own schedule (the base design) is the cosine",
+      "reason": "the schedule had been chosen by hand twice (plateau, then cosine) and the first never fired; the owner asked that the sweep find the setup that generalizes over the schedule, weight decay, LoRA rank, dropout, learning rate and VICReg together, so six interacting settings get a multivariate sampler and more trials"
+    },
+    {
+      "change": "2026-12-18 evening, independent review round 1 fixes: the early stop is its own verdict kind (never the fallback, never sticky); regularization corners before the noise floor; per-seed fail-fast in the floor; weight decay on matrices only, range log [0.01, 1.0]; stale schedule text fixed; the cut-short rule's weakness under a decay schedule disclosed",
+      "reason": "review: the early stop reused the sticky fallback verdict (it would have told the operator to run the 2023 fallback); 5 random trials cannot show the constraints are unreachable; decoupled decay below ~0.1 barely moves the weights at lr <= 3e-4 and the single param group decayed the flow gate alpha toward zero"
+    },
+    {
+      "change": "2026-12-18 evening (owner): no upfront noise floor (the 3 repeat seeds of the base design are dropped); trials start right after the base and the corners; patience {5, 8, 12} joins the searched settings; the seed SD and the discrimination check move to the re-score (paired seeds of the top trials and the base); the cost gate uses the base trial's measured hours",
+      "reason": "owner: the sweep's time goes to trying different settings (learning rate, schedule, weight decay, early stopping, LoRA, dropout), not to repeating one design; the re-score already reruns the top trials at a second seed, which measures seed noise on the configs that matter"
+    },
+    {
+      "change": "2026-12-18 evening, review round 2 fixes: training.checkpoint_selection balanced (checkpoint, patience and plateau on forward + reverse validation each over epoch 0, flow arms); the corner stage is resumable (sweep32.run_corners); the re-score's pairs are deduped and the discrimination spread uses the untuned trials only; discrimination_passed requires separates; the fallback and statistics text updated; oot_ratio decision recorded; plateau and patience semantics disclosed",
+      "reason": "review round 2: a kill during corner 0 deadlocked the corner stage; the total-loss checkpoint is irreversible after the sweep; the base could be paired twice; TPE's clustered trials shrink the spread; a failed discrimination passed require_discrimination"
+    },
+    {
+      "change": "2026-12-18 evening: the search space moves to configs/flow_cause/chronos2_flow_cause_sweep_space_v3_2.json (sweep32.load_space, --space, space sha in the study guard); review round 3 fixes: the discrimination spread uses the first 8 COMPLETE trials (sweep32.untuned), a FAILed corner is decided (not retrained on each resume), the cut-short tail stays on the validation loss, the selection and oot_ratio notes corrected",
+      "reason": "owner: any search parameter must be changeable or addable without code; review round 3: a kill or failure among trials 0-7 would leave the discrimination check with 7 values (no pick after the whole sweep), a failed corner retrained on every resume, the balanced tail loosened the cut-short bar, and the notes overclaimed what the balanced selection fixes"
+    },
+    {
+      "change": "2026-12-18 evening (owner): no seed approach in the sweep. Removed: the noise floor, the seed-SD estimate from re-score pairs, the discrimination check and its fallback trigger, the 2 x seed-SD margin over the base, the seed-1 re-score and seed-2 confirmation. Now: one fixed seed; the re-score runs the top 5 and the base on block P only (block A from the search); the pick is the best worse-block value above the base's; the confirmation runs the pick on every training row (stride 1)",
+      "reason": "owner: 'we are no longer doing the seed approach; we sweep every parameter; anything that uses seed should be deleted'"
+    },
+    {
+      "change": "2026-12-18 evening (owner): a short search. Every sweep run trains search.max_epochs 20 and min_epochs 10 from the space file (the LR schedule spans the 20); the in-sweep confirmation is removed (the Stage A walk-forward's full training is the confirmation); patience leaves the search space; n_trials moves to the space file",
+      "reason": "owner: the sweep's only job is to find the settings; once found they are trained in full (60 epochs, all data) to confirm"
+    },
+    {
+      "change": "2026-12-18 evening: Optuna used as designed (v5.1 docs): GPSampler from the space file (TPE's documented budget is 100-1000 trials; GP's covers a 20-trial search and supports categorical and constrained), constraints via trial.set_constraint (constraints_func is deprecated in v5), base and corners via enqueue_trial(skip_if_exists=True), killed trials via the RDBStorage heartbeat + RetryHeartbeatStaleTrialCallback; the hand-rolled corner/zombie logic is removed (only a Ctrl-C FAIL, which Optuna does not retry, is re-queued)",
+      "reason": "owner: look up Optuna's documentation and use it the way it is designed, not reinvent it"
+    },
+    {
+      "change": "2026-12-18 evening (owner): up to 40 epochs per sweep trial (the space file's search.max_epochs; the full runs stay at 60) with Optuna pruning (MedianPruner wrapped in PatientPruner; base and corners exempt): clearly losing trials are cut from epoch 10, trials still improving run in full; sampler back to multivariate TPE (learns from pruned trials); the fallback's feasibility count uses completed trials",
+      "reason": "owner: short-circuit the trials that are not working, run the full 60 for the ones that are, and never stop a trial that is still learning"
+    },
+    {
+      "change": "2026-12-18 evening, final review fixes (driver only): the pruner acts only in epochs 10-19; fail_stale_trials at the start of every search (a hard-killed last corner no longer sticks); the tiny check's re-score runs without feasible trials; a real re-score with no feasible trial stops before training",
+      "reason": "final review: late prunes (epoch 20+) discarded nearly finished, often feasible trials; a kill during the last corner left the study stuck; the pre-launch check could never pass its re-score"
+    }
+  ],
+  "research_applied": [
+    {
+      "paper": "Cont, Kukanov & Stoikov 2014 (arXiv 1011.6402)",
+      "says": "short-interval price change is about linear in the order-flow imbalance at the best quotes, slope inversely proportional to best-level depth; it holds when only events that do not change the best price are counted",
+      "drove": "OFI/AD as baselines and reverse targets, never inputs; the parity baselines LIN_OFI_P / LIN_OFI_DEPTH_P from the forward view only, the paper's in-span OFI a reported ceiling; the learn-it-don't-beat-it non-inferiority rule; the 1/depth impact-slope check by AD quintile; the time-bin alignment checks; v3.2 lever Q (the exclusion test)",
+      "tested": "lever Q on fold-0 fit data: hidden-minute same-level queue flow standalone R^2 0.365, gain 0.091 over [hidden delta + 5-s aggressor] (fails the pre-registered leak gate), gain 0.071 over that plus the zeroed path information; foldA_inner attempt (12 epochs, patience stopped at epoch 7) FLOWD vs LIN -0.024 [-0.033, -0.016]",
+      "kept": "baselines, non-inferiority, impact slope and alignment checks kept; Q refused: the independent review adjudicated it a path-conditioned effect (it exists only while the touch persists, its signed imbalance scales with ticks moved, rem mixes fills already in delta, it breaks every parity baseline)"
+    },
+    {
+      "paper": "atsez/lob-order-flow-imbalance replication",
+      "says": "reproduces the OFI regression and scales impact by depth relative to normal (OFI over a causal trailing 300-second mean of best-level depth)",
+      "drove": "v3.2 levers R30 (each depth size over its causal trailing 30-minute level, log) and LR5 (best-level sizes over their trailing 5-minute level, linear)",
+      "tested": "inputs only: the 2022 near-touch book sat 0.79 SD below 2021 under the 2021 scale, 0.11 SD relative to its trailing level. LR5 attempt (foldA_inner, 12 epochs): FLOWD vs DEPTH_SHUF -0.016 [-0.026, -0.007], vs LIN -0.000, vs FLOW +0.008; R30 not completed",
+      "kept": "not kept (LR5 lost to its trained DEPTH_SHUF; R30 not pursued: H0 found the fold-0 loss was training variance, not the 2021->2022 shift R30 targets; owner decision to freeze one design)"
+    },
+    {
+      "paper": "Gould & Bonart 2016 (arXiv 1512.03492)",
+      "says": "best-queue imbalance predicts the next mid move, the power concentrated at extreme imbalance",
+      "drove": "no hand-made imbalance feature; the best-level sizes reach the model linearly (LR5) so it can form it",
+      "tested": "LR5 above",
+      "kept": "not kept (LR5); the touch sizes reach the model through the v2 token channels and the depth module as before"
+    },
+    {
+      "paper": "multi-level OFI (Xu, Gould & Howison)",
+      "says": "levels beyond the first add explanatory power with sharply diminishing returns; most is in the first few",
+      "drove": "v3.2 lever L5: depth restricted to the first 5 levels per side plus the touch series (fewer effective inputs)",
+      "tested": "not run (queue stopped by the owner's freeze decision before its attempt)",
+      "kept": "not pursued; the frozen design keeps the depth module as is"
+    }
+  ],
+  "settings_sweep": {
+    "protocol": "Optuna, used as designed (v5.1 docs): the sampler and pruner from the space file (multivariate TPE, which learns from pruned trials; MedianPruner wrapped in PatientPruner; seed 20261217 + existing trials), constraints via trial.set_constraint, the base and corners via enqueue_trial(skip_if_exists=True), interrupted trials via the RDBStorage heartbeat and RetryHeartbeatStaleTrialCallback, on the blocks of settings_sweep.blocks.primary: fit from 2020-12-01 with the purge; nothing from 2023 on. scripts/chronos/chronos2_flow_cause_sweep.py, logic in flow_cause/sweep32.py, space and search budget in configs/flow_cause/chronos2_flow_cause_sweep_space_v3_2.json. search.n_trials (20) at stride 2: trial 0 the base design, then the regularization corners, then TPE. Then the top 5 feasible trials and the base on block P (re-score); the pick is the best worse-block value (block A from the search, block P), kept only if above the base's. owner 2026-12-18: the sweep only SEARCHES. Every sweep run may train up to the space file's search.max_epochs (40; min_epochs 20) at stride 2, cut short by the pruner when it is clearly losing; the chosen settings are then trained in full (60 epochs, every row) in the Stage A walk-forward, which is the confirmation; there is no confirmation run inside the sweep. Disclosed: a 20-epoch search can favour settings that learn fast; the full training and the 2023/2024 walk-forward are the check. NO SEED APPROACH: one fixed training seed; no config is repeated across seeds",
+    "space": {
+      "learning_rate": "log [9e-5, 9e-4] (0.3x-3x of 3e-4)",
+      "lora_rank": [
+        4,
+        8,
+        16
+      ],
+      "vicreg_var": [
+        0.1,
+        1.0
+      ],
+      "dropout": [
+        0.0,
+        0.3
+      ],
+      "fixed": "vicreg_cov = 0.1 x vicreg_var; depth_width 1.0; span1_weight 0.55 (lead 2026-12-18: narrower space; owner 2026-12-18 evening: 20 trials over 7 settings with multivariate TPE: the LR schedule, weight_decay and patience added, dropout widened to 0.3; the base design is inside it)",
+      "weight_decay": "log [0.01, 1.0] (AdamW decoupled, on weight matrices only; the review's shrink table: below ~0.1 it is nearly inert at lr <= 3e-4; the base design's 0.01 is the low end)",
+      "lr_schedule": "categorical {cosine, linear, plateau} (owner 2026-12-18 evening: the sweep picks the learning-rate approach); each a 1-epoch warmup then down to 0.05 x the rate: cosine and linear reach it at epoch 60 (patience 8 after min_epochs stops earlier), plateau halves after 3 epochs without a 0.2% relative improvement (sweep32.SCHEDULES; the base design is cosine). Disclosed (review round 2): the plateau bar is per epoch against the moving best, so a steady creep under 0.2% per epoch halves the rate every 3 epochs (a fast step decay on the measured 0.1-0.5% curve), not a cumulative torch-style plateau",
+      "patience": "not searched (owner 2026-12-18: at the 20-epoch search budget patience cannot express what it does at 60); the full runs use training.patience 8"
+    },
+    "objective": "Sweep objective = out-of-time generalization (worst month, worst regime, worst period), both directions: per direction the mean of the two worst calendar months' skill on the out-of-time block (forward over LIN, reverse over REV_LIN; months of at least 5 sessions) minus max(0, -(mean of the two worst regime slices with at least 10% of the block's rows: causal-sigma terciles, open hour / midday / last hour, up / down r0)); the value is the sum over the two directions, always finite when the metrics are (a missing metric FAILs the trial). The hard minima are reported. The depth swap is a constraint only (rewarding it would pay for fragility to wrong depth). The re-score adds a second out-of-time block from another period and the pick is the best MINIMUM over the two blocks",
+    "hard_constraints": "a run is HARD-feasible only if every constraint margin is satisfied (settings_sweep.constraints); infeasible runs keep their finite objective value for the constrained TPE but are never selected: top_feasible, the re-score (a run that is not feasible scores -inf), the pick and the confirmation use hard feasibility; the cut-short constraint (training.truncation_rule) is enforced in every run",
+    "status": "model.options (lora_rank, dropout, depth_width), training.learning_rate / span_weights and objective.weights vicreg_var / vicreg_cov hold the base design (v3.1 C4) until the sweep's confirmed pick is written here, with the study summary in docs/chronos2_flow_cause_ssl.md (v3.2); that edit changes the contract sha and needs a new run id",
+    "preregistration": "the walk-forward (smoke, folds A and B, fold 0 reported, then fold C's single look and the final run) runs ONCE on the chosen settings; no retuning after any 2023, 2024 or 2025 result is seen",
+    "bias": "every sweep trial may run up to the space file's search.max_epochs (40) with the same schedule family, EMA and min_epochs 20; the pruner acts only in epochs 10-19",
+    "confirmation": "none inside the sweep (owner 2026-12-18): the re-score runs the top 5 feasible trials and the base once on block P (2022-04..06) at the search budget; each trial's score is the minimum of its block-A search value and its block-P value (-inf unless HARD-feasible); the pick is the best minimum, kept only if above the base's minimum; the pick's settings are written to the contract and trained in full in the Stage A walk-forward",
+    "resume": "one directory per phase per trial (search_seed0, rescore_P); the study's settings guard (design, stride, search epochs, contract, code, blocks, space sha256) refuses a resume with anything changed; the TPE sampler seed is 20261217 + the number of existing trials",
+    "constraints": "Optuna constrained TPE (sweep32.constraints_func): continuous margins, each <= 0 when satisfied: rank_min - rank; out-of-time/train ratio over LIN - cap; -skill over LIN; -worst half-month window upper bound vs LIN; floor - forward swap and -forward swap lower bound; -reverse swap lower bound and -reverse swap; -reverse skill over REV_PRICE; underfit 1/0; collapse 1/0; cap 1/0 (training.truncation_rule) in every run. top_feasible, the re-score, the pick and the confirmation select only fully feasible runs",
+    "pruning": "owner 2026-12-18 (replaces 'none'): Optuna's MedianPruner wrapped in PatientPruner, from the space file: in epochs 10-19 (before min_epochs 20; from 20 early stopping ends a stalled trial, which keeps its verdict), a trial is pruned when its per-epoch validation score (forward + reverse over the base trial's epoch 0) is below the median of earlier trials at the same epoch AND it has had no new best in the last 4 epochs (PatientPruner patience 3); the first 5 completed trials set the median; the base and the corners are never pruned. A trial still improving is never pruned and runs up to the search's 40 epochs; one that stops improving ends by early stopping (patience 8 after min_epochs 20). TPE learns from pruned trials' curves. The fallback's feasibility count uses completed trials only",
+    "noise_and_discrimination": "REMOVED (owner 2026-12-18: no seed approach). The selection rests on out-of-time generalization measured twice per finalist (blocks A and P, the worse one counts), the base as the bar, and the stride-1 confirmation; no seed-noise estimate is made",
+    "ranges_reason": "the foldA_inner/fold_0inner attempts moved the model over these ranges: VICReg var/cov (0.1/0.01 -> 1.0/0.1 moved the rank 14.8 -> 37.6 and the skill +0.045 -> +0.004), the alpha/learning-rate scale (v3 -> A1 moved skill -0.24 -> -0.005); there is no evidence on dropout, LoRA rank, depth width or the span-1 weight that the ranges are too narrow, so they stay as specified. Narrowed (lead 2026-12-18): 16 trials over the learning rate, VICReg var (cov tied at 0.1 x var, the base design's ratio), dropout and LoRA rank; depth width and the span-1 weight fixed at the base design's values",
+    "blocks": {
+      "primary": {
+        "A": {
+          "fit_end": "2022-09-30",
+          "test_start": "2022-10-01",
+          "test_end": "2022-12-31"
+        },
+        "P": {
+          "fit_end": "2022-03-31",
+          "test_start": "2022-04-01",
+          "test_end": "2022-06-30"
+        },
+        "first_untouched_fold": "A"
+      },
+      "fallback": {
+        "A": {
+          "fit_end": "2023-06-30",
+          "test_start": "2023-07-01",
+          "test_end": "2023-12-31"
+        },
+        "P": {
+          "fit_end": "2022-12-31",
+          "test_start": "2023-01-01",
+          "test_end": "2023-03-31"
+        },
+        "first_untouched_fold": "B"
+      }
+    },
+    "fallback": "pre-registered 2026-12-17 before any sweep result; the seed-based discrimination trigger removed 2026-12-18 (owner: no seed approach). Trigger: fewer than 3 HARD-feasible trials after 12 finished (the corners counted). Then the sweep moves to blocks.fallback (fit 2020-12-01..2023-06 with the purge, out of time 2023-07..12; the re-score's second block 2023-01..03 trained to 2022-12), under a new study name (the old study stays in the DB). Consequence for the walk-forward, written in advance: fold A (test 2023) becomes REPORTED, because 2023 was used for selection; the gating folds become fold B (test 2024) and fold C (test 2025, still one look, now gating). 2024 and 2025 are never touched by the sweep in either design; using 2024 in the sweep is not allowed (it would leave only 2025 clean). The fold-role change is a contract edit made only if the fallback triggers",
+    "statistics_disclosure": "owner 2026-12-18: no seed approach, so there is no estimate of run-to-run noise; disclosed: a pick can beat the base on its worse block by training noise alone (the earlier floor measured an objective seed SD of about 0.01 at 60 epochs on two seeds and 0.143 at 20 epochs); the guards are the worse-of-two-blocks score, the hard constraints on both blocks, the stride-1 confirmation, and the 2023/2024 walk-forward afterwards",
+    "early_infeasible_stop": "2026-12-18 evening (reviews 1-2): (a) right after the base, the two regularization corners (sweep32.CORNERS: lr 3e-4 rank 4 dropout 0.3 wd 1.0; lr 9e-4 rank 8 dropout 0.2 wd 0.3; cosine, patience 8) run BEFORE the TPE trials (sweep32.run_corners: resumable; a corner without a completed run is 'not decided', never 'infeasible'); if neither is HARD-feasible the search stops and reports (corners.json); (b) no feasible trial after 6 finished stops and reports (early_stop.json; unreachable once a corner is feasible, kept for --tiny). Neither is the fallback (sweep32.FALLBACK_KINDS); the oot_ratio cap is NOT changed",
+    "trials_and_cost": "the space file's search.n_trials (20: trial 0 the base, then the corners) with multivariate TPE (8 start-up trials) and the pruner; cost gate MAX_SWEEP_HOURS 96 (the remaining trials x the base trial's measured hours, ~4.6 h at 60 epochs: an upper bound, since pruned trials end near epoch 10-15)",
+    "oot_ratio_note": "decision 2026-12-18 evening (review rounds 1-3, finding 4a): oot_ratio_over_lin = (1 - skill_oot) / (1 - skill_train) can be met by fitting train less as well as by generalizing better; kept unchanged at 1.06 (not fitted to the observed 1.11), because the objective is out-of-time skill (a trial that learns less out of time scores lower) and the underfit (train must beat LIN) and skill-over-LIN constraints bound the damage. Reaching it rests on the searched regularization; the corners (strongest decay and dropout) test that within ~14 h of launch; the balanced checkpoint selection does not address it (review round 3)",
+    "space_file": "configs/flow_cause/chronos2_flow_cause_sweep_space_v3_2.json (owner 2026-12-18: the search space is config: each setting's type, range or choices, base value and the fields it writes, plus the corners; the sweep reads it, or any file passed with --space; its sha256 is in the study guard). The 'space' entries below describe the shipped file"
+  }
+}
