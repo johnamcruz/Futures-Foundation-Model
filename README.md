@@ -246,6 +246,13 @@ continuous-contract construction, temporal identity, and source manifests.
 Tick, quote, order-book, and unfinished higher-timeframe data are outside the
 current foundation contract.
 
+## Contributing a training stage
+
+Every model in this repository is trained self-supervised: the target is computed from the market data itself, never from a
+trade or a strategy. The rule, the existing stages and the steps a new stage must follow are in
+[`docs/SSL_STAGES.md`](docs/SSL_STAGES.md). Coding agents and assistants of any kind should read [`AGENTS.md`](AGENTS.md)
+first (`CLAUDE.md` carries the same notes).
+
 ## Repository map
 
 ```text
