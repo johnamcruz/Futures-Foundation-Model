@@ -250,8 +250,9 @@ current foundation contract.
 
 Every model in this repository is trained self-supervised: the target is computed from the market data itself, never from a
 trade or a strategy. The rule, the existing stages and the steps a new stage must follow are in
-[`docs/SSL_STAGES.md`](docs/SSL_STAGES.md). Coding agents and assistants of any kind should read [`AGENTS.md`](AGENTS.md)
-first (`CLAUDE.md` carries the same notes).
+[`docs/SSL_STAGES.md`](docs/SSL_STAGES.md). The development process every experiment follows is
+[`docs/ML_DEVELOPMENT_PROCESS.md`](docs/ML_DEVELOPMENT_PROCESS.md). Every contributor, human or coding agent on any tool,
+starts with the engineering contract in [`AGENTS.md`](AGENTS.md) (`CLAUDE.md` carries the same rule).
 
 ## Repository map
 

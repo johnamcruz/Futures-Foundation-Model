@@ -1,7 +1,8 @@
 # Self-supervised stages: the rule and the template
 
 This page is for anyone adding or changing a training stage in this repository. It records decisions that were otherwise
-explained again each time.
+explained again each time. The engineering process every experiment follows is
+[`ML_DEVELOPMENT_PROCESS.md`](ML_DEVELOPMENT_PROCESS.md); this page covers what a stage may learn from and how a stage is laid out.
 
 ## What this repository is for
 
