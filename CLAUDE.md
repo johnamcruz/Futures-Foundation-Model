@@ -1,7 +1,7 @@
 # CLAUDE.md
 
-Working notes for coding agents in this repository. `AGENTS.md` states the same rules for agents and assistants on any other tool. The engineering contract is `docs/ML_DEVELOPMENT_PROCESS.md`; read it before
-changing data, models or checkpoints.
+Working notes for coding agents in this repository. `AGENTS.md` states the same rules for agents and assistants on any other
+tool. Read `docs/SSL_STAGES.md` before changing data, models or checkpoints.
 
 ## Foundation models: self-supervised only
 
