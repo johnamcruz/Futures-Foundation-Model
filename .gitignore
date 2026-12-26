@@ -265,4 +265,3 @@ experiments/
 # fractal-zigzag backtest handoff (local-only)
 HANDOFF_fractal_zigzag_backtest.md
 HANDOFF_*.md
-AGENTS.md
